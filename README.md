@@ -136,6 +136,8 @@ You can still control the camera and phone in the devtool panel similar to VR.
 
 For contributions and AI-assisted work, follow the [development flow](docs/development-flow.md) and [review and merge guidelines](docs/review-guidelines.md). The default integration branch is `dev`; newly authored collaboration content uses [English](docs/development-flow.md#collaboration-language).
 
+The [Android AR architecture decision and prototype](docs/ar-architecture.md) describe the proposed Device and Scene views and the work remaining for [#71](https://github.com/takahirox/WebXR-emulator-extension/issues/71). The [AR controls above](#how-to-control) describe the current extension.
+
 Use the [Issue template](.github/ISSUE_TEMPLATE/issue.md) and [PR template](.github/pull_request_template.md). AI contributors should start with [AGENTS.md](AGENTS.md).
 
 Choose checks using the [testing and CI performance principles](docs/development-flow.md#testing-and-ci-performance-principles).
