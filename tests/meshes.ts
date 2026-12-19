@@ -140,6 +140,7 @@ export async function meshCases(mode: SessionMode) {
     const geometry=screen.geometry.clone(), positions=geometry.getAttribute('position');
     positions.setXYZ(0,-1,-1,-2).setXYZ(1,1,-1,-2).setXYZ(2,0,1,-2).setXYZ(3,4,1,-2);
     geometry.setIndex([0,1,2]);
+    geometry.setDrawRange(0,3); // The fourth vertex is only used by the edited index.
     geometry.computeBoundingBox();
     const material=new pointer.material.constructor({color:0xff0000});
     virtualRoom.hall=new screen.constructor(geometry,material);
@@ -162,8 +163,14 @@ export async function meshCases(mode: SessionMode) {
       await comparePixel(0,true,'initial triangle');
       for(let i=0;i<positions.count;i++) positions.setX(i,positions.getX(i)+6);
       await comparePixel(6,true,'unversioned position edit');
-      geometry.index.setX(2,3);
-      await comparePixel(6,false,'unversioned index edit');
+      const index=geometry.index;
+      geometry.setIndex(null);
+      await comparePixel(6,true,'non-indexed triangle');
+      index.setX(2,3);
+      geometry.setIndex(index);
+      await comparePixel(6,false,'unversioned index edit while detached');
+      index.setX(2,2);
+      await comparePixel(6,true,'unversioned index edit');
     } finally {
       virtualRoom.hall=room;
       geometry.dispose();

@@ -30651,36 +30651,53 @@ void main() {
       return hits.sort((a, b) => a.distance - b.distance);
   }
 
-  function syncBuffer(attribute, previous) {
-      const buffer = 'data' in attribute ? attribute.data : attribute;
-      const array = buffer.array;
-      if (previous && previous.length === array.length && array.every((value, i) => value === previous[i]))
-          return previous;
-      if (previous) {
-          buffer.clearUpdateRanges();
-          buffer.needsUpdate = true;
+  class RenderBuffers {
+      constructor() {
+          this.contents = new WeakMap();
+          this.positions = new WeakMap();
       }
-      return array.slice();
-  }
-  function syncGeometry(geometry, buffers) {
-      const previous = buffers.get(geometry);
-      const attribute = geometry.getAttribute('position');
-      const position = attribute && syncBuffer(attribute, previous === null || previous === void 0 ? void 0 : previous.position);
-      const index = geometry.index ? syncBuffer(geometry.index, previous === null || previous === void 0 ? void 0 : previous.index) : undefined;
-      if (position !== (previous === null || previous === void 0 ? void 0 : previous.position)) {
+      syncBuffer(buffer) {
+          const previous = this.contents.get(buffer);
+          const array = buffer.array;
+          if (previous && previous.length === array.length && array.every((value, i) => value === previous[i]))
+              return previous;
+          if (previous) {
+              buffer.clearUpdateRanges();
+              buffer.needsUpdate = true;
+          }
+          const contents = array.slice();
+          this.contents.set(buffer, contents);
+          return contents;
+      }
+      syncGeometry(geometry) {
+          if (geometry.index)
+              this.syncBuffer(geometry.index);
+          const attribute = geometry.getAttribute('position');
+          if (attribute) {
+              const { itemSize, count, normalized } = attribute;
+              const stride = 'data' in attribute ? attribute.data.stride : itemSize;
+              const offset = 'data' in attribute ? attribute.offset : 0;
+              const contents = this.syncBuffer('data' in attribute ? attribute.data : attribute);
+              const previous = this.positions.get(geometry);
+              if ((previous === null || previous === void 0 ? void 0 : previous.attribute) === attribute && previous.contents === contents &&
+                  previous.itemSize === itemSize && previous.count === count && previous.normalized === normalized &&
+                  previous.stride === stride && previous.offset === offset)
+                  return;
+              this.positions.set(geometry, { attribute, contents, itemSize, count, normalized, stride, offset });
+          }
+          else if (!this.positions.delete(geometry))
+              return;
           if (geometry.boundingSphere)
               geometry.computeBoundingSphere();
           if (geometry.boundingBox)
               geometry.computeBoundingBox();
       }
-      buffers.set(geometry, { position, index });
   }
   class RoomFrame {
       constructor(hall, buffers) {
           hall.updateWorldMatrix(true, true);
           this.sources = roomMeshes(hall).map(mesh => {
-              if (buffers)
-                  syncGeometry(mesh.geometry, buffers);
+              buffers === null || buffers === void 0 ? void 0 : buffers.syncGeometry(mesh.geometry);
               return meshSource(mesh);
           });
       }
@@ -30727,7 +30744,7 @@ void main() {
   class VirtualRoom {
       constructor() {
           this.root = new Group();
-          this.buffers = new WeakMap();
+          this.buffers = new RenderBuffers();
           this.asset = null;
           this.generation = 0;
           this.disposed = false;
