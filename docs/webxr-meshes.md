@@ -20,7 +20,7 @@ Spaces belong to their session. Membership is copied per frame, while tracked ob
 
 ## Geometry and partition limits
 
-[Independent fixture measurements](../tests/environment.ts) reconstruct indexed and nonindexed rectangles, sloped/transformed rectangles and degenerate input directly from source buffers and published vertices/indices plus meshSpace. They validate finite metre coordinates, indices, normal-aligned +Y and world agreement within `1e-4 m`. Degenerate triangles are omitted. Expected points and normals do not come from `roomSurfaces`.
+[Independent fixture measurements](../tests/environment.ts) reconstruct indexed and nonindexed rectangles, sloped/transformed rectangles and degenerate input directly from source buffers and published vertices/indices plus meshSpace. They validate finite metre coordinates, indices, normal-aligned +Y and world agreement within `1e-4 m`. Degenerate triangles are omitted. Expected points and normals come directly from source buffers and world transforms.
 
 The packaged `hall_empty.glb` contains **100 sensed triangles**, excluding the decorative sky. Independent source area is **675.8218116500444 m²**, published area **675.8218040290562 m²**, coverage ratio **0.9999999887233764**. Maximum vertex disagreement is **4.368218393774939e-7 m** and maximum normal-vector error **2.5840784579215407e-8**. Triangle partitions preserve the source coverage without filling openings or aggregating walls. Centroids and normals describe each triangle, not a universally reconstructed physical surface. Semantic labels remain null. Existing plane coverage, mesh hit intersections and CPU-depth calibration assertions also pass in `test:environment`.
 

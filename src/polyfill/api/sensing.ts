@@ -128,14 +128,15 @@ export class XRCPUDepthInformation extends XRDepthInformation {
   private samples: Float32Array | Uint16Array;
   constructor(frame: XRFrame, view: XRView) {
     super(frame, view); this.samples = this.rawValueToMeters === 1 ? new Float32Array(this.width * this.height) : new Uint16Array(this.width * this.height);
+    const room = frame.session._device.roomFrame;
     const projection = rayProjection(projectionData(view), view._worldMatrix);
-    if (!projection) return; // Unknown depth for a singular projection.
+    if (!room || !projection) return; // Unknown depth for a singular projection.
     for (let y = 0; y < this.height; y++) for (let x = 0; x < this.width; x++) {
       const ray = unprojectRay(projection, (x + 0.5) / this.width, (y + 0.5) / this.height);
       if (!ray) continue;
-      const hit = frame.session._device.arScene!.getHitTestResults(projection.origin, ray.direction)[0];
-      if (hit) {
-        const depth = hit.distance * ray.depthScale;
+      const distance = room.depthDistance(projection.origin, ray.direction);
+      if (distance !== null) {
+        const depth = distance * ray.depthScale;
         // Millimeters in 16 bits; zero means unknown, including out-of-range.
         const raw = Math.round(depth / this.rawValueToMeters);
         this.samples[y * this.width + x] = this.rawValueToMeters === 1 ? depth : raw > 0 && raw <= 65535 ? raw : 0;

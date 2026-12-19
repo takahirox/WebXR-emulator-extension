@@ -202,7 +202,7 @@ export async function runConformance(page: Page, mode: SessionMode, handheld: bo
                 check(!!info && info.rawValueToMeters === 0.001 && info.data.byteLength === info.width * info.height * 2, `${format}: millimeter buffer for every eye`);
                 const raw = new Uint16Array(info.data);
                 check(Math.abs(info.getDepthInMeters(0.5, 0.5) - raw[16 * info.width + 16] * 0.001) < 1e-6, `${format}: decoded meters match typed buffer`);
-                const hit = depthSession._device.arScene!.getHitTestResults([0, 1.6, 0], [0, 0, -1])[0];
+                const hit = depthSession._device.room.raycastSource([0, 1.6, 0], [0, 0, -1])[0];
                 check(!!hit && raw.some(value => value > 0 && value < 65535), `${format}: actual room depth is represented`);
                 retained = info;
               }
@@ -516,15 +516,15 @@ export async function runConformance(page: Page, mode: SessionMode, handheld: bo
           check(frame.detectedPlanes.has(geometry.plane) && frame.detectedMeshes.has(geometry.mesh), 'detected objects retain identity between frames');
           check(geometry.plane.lastChangedTime === geometry.changed && geometry.mesh.lastChangedTime === geometry.meshChanged, 'unchanged room retains change timestamps');
         });
-        const scene = session._device.arScene!, room = scene.room;
+        const scene = session._device.room, room = scene.hall;
         try {
-          scene.room = null;
+          scene.hall = null;
           await nextFrame(frame => {
             check(frame.detectedPlanes.size === 0 && frame.detectedMeshes.size === 0, 'room removal clears detection');
             check(frame.getPose(geometry.plane.planeSpace, reference) === null && frame.getPose(geometry.mesh.meshSpace, reference) === null, 'removed geometry loses tracking');
             check(geometry.planes.has(geometry.plane), 'old frame retains detection membership');
           });
-        } finally { scene.room = room; }
+        } finally { scene.hall = room; }
         const newPlane = await nextFrame(frame => {
           check(frame.detectedPlanes.size > 0 && !frame.detectedPlanes.has(geometry.plane), 'room reacquisition uses new identities');
           return [...frame.detectedPlanes][0];

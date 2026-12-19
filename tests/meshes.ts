@@ -54,8 +54,8 @@ export async function meshCases(mode: SessionMode) {
       for(const realm of [w,other]) {check(Object.getOwnPropertyDescriptor(realm.XRMeshSet.prototype,'size')!.get!.call(empty)===0,'borrowed cross-realm size');throws(()=>realm.XRMeshSet.prototype.forEach.call(empty,42),'TypeError','empty callback conversion');}
     });
     const deadline=Date.now()+20000;
-    while(!session._device.arScene?.room) {if(Date.now()>deadline)throw new Error('room timeout');await new Promise(r=>setTimeout(r,30));}
-    room=session._device.arScene.room;
+    while(!session._device.room.hall) {if(Date.now()>deadline)throw new Error('room timeout');await new Promise(r=>setTimeout(r,30));}
+    room=session._device.room.hall;
     const hit=await session.requestHitTestSource({space:await session.requestReferenceSpace('viewer'),entityTypes:['mesh']});
     const first=await frame(session,(f,t)=>{
       const set=f.detectedMeshes,meshes=[...set],mesh=meshes[0];
@@ -127,14 +127,72 @@ export async function meshCases(mode: SessionMode) {
     const provider=first.space.matrixProvider;first.space.matrixProvider=()=>null;
     await frame(session,f=>{check(f.detectedMeshes.has(first.mesh) && f.getPose(first.space,reference)===null,'tracked membership with unavailable pose');});first.space.matrixProvider=provider;
     const peer=sessions.find(s=>s!==session),foreign=await peer.requestReferenceSpace('viewer');
-    session._device.arScene.room=null;
+    session._device.room.hall=null;
     await frame(session,f=>{
       check(f.detectedMeshes.size===0 && f.getPose(first.space,reference)===null,'removal/incomplete world: empty and null old pose');
       throws(()=>f.getPose(first.space,foreign),'InvalidStateError','foreign base rejected before null tracking');
       check(first.set.has(first.mesh),'old frame membership snapshot');
       throws(()=>f.detectedMeshes.forEach(null),'TypeError','empty removal callback validated');
     });
-    session._device.arScene.room=room;
+    // Reuse the extension's renderer and Three.js realm for a known red triangle.
+    const {arScene,room:virtualRoom}=session._device;
+    const {renderer,screen,pointer}=arScene, camera=arScene.camera.clone();
+    const geometry=screen.geometry.clone(), positions=geometry.getAttribute('position');
+    positions.setXYZ(0,-1,-1,-2).setXYZ(1,1,-1,-2).setXYZ(2,0,1,-2).setXYZ(3,4,1,-2);
+    geometry.setIndex([0,1,2]);
+    geometry.setDrawRange(0,3); // The fourth vertex is only used by the edited index.
+    geometry.computeBoundingBox();
+    const material=new pointer.material.constructor({color:0xff0000});
+    virtualRoom.hall=new screen.constructor(geometry,material);
+    camera.quaternion.identity();
+    const gl=renderer.getContext(), pixel=new Uint8Array(4);
+    async function comparePixel(x:number, expected:boolean, label:string) {
+      await frame(session,()=>{
+        camera.position.set(x,0,0);
+        renderer.render(virtualRoom.root,camera);
+        gl.readPixels(gl.drawingBufferWidth>>1,gl.drawingBufferHeight>>1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+        const red=pixel[0]>240 && pixel[1]<10 && pixel[2]<10;
+        const snapshot=session._device.roomFrame, origin=[x,0,0], direction=[0,0,-1];
+        check(red===expected,label+' rendered pixel');
+        check(snapshot.hitTest(origin,direction,['mesh']).length===Number(red),label+' mesh hit');
+        check((snapshot.hitTest(origin,direction,['plane']).length>0)===red,label+' plane hit');
+        check(snapshot.depthDistance(origin,direction)===(red?2:null),label+' depth');
+        check(virtualRoom.raycastSource(origin,direction).length===Number(red),label+' source bounds');
+      });
+    }
+    try {
+      await comparePixel(0,true,'initial triangle');
+      for(let i=0;i<positions.count;i++) positions.setX(i,positions.getX(i)+6);
+      await comparePixel(6,true,'unversioned position edit');
+      const index=geometry.index;
+      geometry.setIndex(null);
+      await comparePixel(6,true,'non-indexed triangle');
+      index.setX(2,3);
+      geometry.setIndex(index);
+      await comparePixel(6,false,'unversioned index edit while detached');
+      index.setX(2,2);
+      await comparePixel(6,true,'unversioned index edit');
+
+      // Both triangles stay in the frustum so culling cannot hide a stale vertex binding.
+      const {InterleavedBuffer,InterleavedBufferAttribute}=await import(`${location.origin}/three.core.js`);
+      // Firefox runs this test in a separate realm. Use the renderer's Float32Array.
+      const data=new InterleavedBuffer(new positions.array.constructor([
+        -1,-1,-2, 0,-1,-2,
+         1,-1,-2, 2,-1,-2,
+         0, 1,-2, 1, 1,-2,
+      ]),6);
+      const position=new InterleavedBufferAttribute(data,3,0);
+      geometry.setAttribute('position',position);
+      await comparePixel(0,true,'initial interleaved position');
+      position.offset=3;
+      await comparePixel(0,false,'in-place position offset moves triangle away');
+      position.offset=0;
+      await comparePixel(0,true,'in-place position offset restores triangle');
+    } finally {
+      virtualRoom.hall=room;
+      geometry.dispose();
+      material.dispose();
+    }
     const fresh=await frame(session,f=>{check(f.detectedMeshes.size>0 && !f.detectedMeshes.has(first.mesh),'reacquisition fresh identity/nonmember false');return [...f.detectedMeshes][0];});
     await session.end();
     check(session._environment.snapshot().meshes.size===0 && fresh.meshSpace._update()===null,'shutdown retires tracking');
@@ -145,7 +203,7 @@ export async function meshCases(mode: SessionMode) {
     const childSession=await request({requiredFeatures:['mesh-detection','plane-detection']},other);sessions.push(childSession);
     const childLayer=await layer(childSession,other),childReference=await childSession.requestReferenceSpace('local');
     const childDeadline=Date.now()+20000;
-    while(!childSession._device.arScene?.room) {if(Date.now()>childDeadline)throw new Error('child room timeout');await new Promise(r=>setTimeout(r,30));}
+    while(!childSession._device.room.hall) {if(Date.now()>childDeadline)throw new Error('child room timeout');await new Promise(r=>setTimeout(r,30));}
     const childFirst=await frame(childSession,f=>{
       const set=f.detectedMeshes,meshes=[...set],planes=f.detectedPlanes;
       check(meshes.length>0 && planes.size>0,'populated child-realm AR mesh and plane collections');
@@ -186,5 +244,5 @@ export async function meshCases(mode: SessionMode) {
     await frame(disabled,f=>check(f.detectedMeshes.size===0,'AR unenabled active collection empty'));
     await disabled.end();
     return {mode,assertions:passed.length,passed,measurements};
-  } finally {if(session?._device.arScene && room)session._device.arScene.room=room;for(const s of sessions)if(!s.ended)await s.end();child.remove();}
+  } finally {if(session?._device.arScene && room)session._device.room.hall=room;for(const s of sessions)if(!s.ended)await s.end();child.remove();}
 }

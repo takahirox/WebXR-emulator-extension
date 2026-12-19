@@ -11,7 +11,7 @@
     "test:samples": "tsx tests/samples.ts",
     "test:simulation": "tsx --test tests/simulation.ts",
     "test:view-math": "tsx --test tests/view-math.ts",
-    "test:environment": "tsx --test tests/environment.ts tests/play-area.ts",
+    "test:environment": "tsx --test tests/environment.ts tests/room-frame.ts tests/play-area.ts",
     "test:firefox": "tsx tests/firefox.ts",
     "test:extension-lifetime": "tsx tests/extension-lifetime.ts",
     "test:visibility:chromium": "tsx tests/visibility-browser.ts chromium",

@@ -1,5 +1,5 @@
-import {Matrix4, Mesh, Vector3} from 'three';
-import type {Surface} from './environment';
+import {Matrix4, Vector3} from 'three';
+import type {MeshSource, Surface} from './room-surfaces';
 
 const epsilon = 1e-5;
 interface Region {ids: number[]; points: Vector3[]; normal: Vector3; area: number; axis?: Vector3}
@@ -13,17 +13,14 @@ const edgeKey = (a: Vector3,b: Vector3) => [a,b].map(p=>p.toArray().map(v=>Math.
  * strips are rectangles; oblique boundaries remain exact trapezoids/triangles.
  * All decisions use mesh coordinates, so rigid motion cannot rotate the axes.
  * The number of strips is bounded by boundary vertices times boundary edges. */
-export function planeRegions(mesh: Mesh): Surface[] {
-  const attribute = mesh.geometry.getAttribute('position');
-  if (!attribute) return [];
-  const indices = mesh.geometry.index, triangles: Region[] = [];
-  for (let i = 0; i + 2 < (indices?.count ?? attribute.count); i += 3) {
-    const points = [0,1,2].map(j => new Vector3().fromBufferAttribute(attribute, indices ? indices.getX(i+j) : i+j));
-    if (!points.every(p => p.toArray().every(Number.isFinite))) continue;
+export function planeRegions(mesh: MeshSource): Surface[] {
+  const triangles: Region[] = [];
+  for (const {offset, points, depthOnly} of mesh.triangles) {
+    if (depthOnly) continue;
     const normal = points[1].clone().sub(points[0]).cross(points[2].clone().sub(points[0]));
     const area = normal.length()/2;
     if (area < 1e-10) continue;
-    triangles.push({ids: [i], points, normal: normal.normalize(), area});
+    triangles.push({ids: [offset], points, normal: normal.normalize(), area});
   }
   const groups: Region[][] = [];
   const pending = new Set(triangles);
@@ -82,11 +79,12 @@ export function planeRegions(mesh: Mesh): Surface[] {
     const normalMatrix = new Matrix4().copy(mesh.matrixWorld).invert().transpose();
     const y = region.normal.clone().transformDirection(normalMatrix);
     const z = x.clone().cross(y).normalize();
-    const points = region.points.map(p=>p.clone().applyMatrix4(mesh.matrixWorld).sub(origin));
+    const world = region.points.map(p=>p.clone().applyMatrix4(mesh.matrixWorld));
+    const points = world.map(p=>p.clone().sub(origin));
     const xs=points.map(p=>p.dot(x)), zs=points.map(p=>p.dot(z));
     const cx=(Math.min(...xs)+Math.max(...xs))/2, cz=(Math.min(...zs)+Math.max(...zs))/2;
     const center = origin.addScaledVector(x,cx).addScaledVector(z,cz);
-    return {key: `${mesh.uuid}:${region.ids.join(',')}`, matrix: new Float32Array(new Matrix4().makeBasis(x,y,z).setPosition(center).elements),
+    return {points: world, key: `${mesh.uuid}:${region.ids.join(',')}`, matrix: new Float32Array(new Matrix4().makeBasis(x,y,z).setPosition(center).elements),
       vertices: points.flatMap((p,i)=>[xs[i]-cx,0,zs[i]-cz]),
       orientation: Math.abs(y.y)>0.999 ? 'horizontal' : Math.abs(y.y)<0.001 ? 'vertical' : null};
   });
