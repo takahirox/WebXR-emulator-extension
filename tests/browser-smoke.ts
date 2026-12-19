@@ -328,6 +328,7 @@ try {
     await frame.waitForFunction(() => !!(window as unknown as SmokeWindow).smoke);
     assert.equal(await frame.evaluate(() => { const state = (window as unknown as SmokeWindow).smoke.state; return state.synchronousXR && state.synchronousGlobals && state.overridesNativeXR; }), true);
     await frame.evaluate(mode => {
+      delete document.body.dataset.poseFrame;
       window.addEventListener('device-enter-immersive', () => {
         const smoke = (window as unknown as SmokeWindow).smoke;
         if (mode === 'immersive-vr') {
@@ -413,6 +414,21 @@ try {
     (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]))),
     xs => xs.filter(x => x === 0.125).length === 1, 'only one frame moved');
   assert.equal(await sendCommand(route, move), false, 'obsolete discovery rejected');
+  const latestSibling = await eventually(async () => (await readStatuses()).reverse().find(r =>
+    r.frameId === sibling.frameId && r.requestId !== sibling.requestId && r.state.mode), Boolean, 'refreshed sibling route');
+  assert(latestSibling);
+  assert.equal(await sendCommand(latestSibling, {...move, pose: {...move.pose, position: [-0.125, 1.6, 0]}}), true);
+  await secondFrame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === -0.125);
+  await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.stop());
+  const headsetPosition = () => panel.evaluate(() => document.querySelector('#headsetPosition')?.textContent);
+  await eventually(headsetPosition, value => value === '0.00 1.60 0.00', 'reopened editor drops the ended session pose');
+  await startFrame(firstFrame);
+  await eventually(readStatuses, replies => replies.some(r => r.frameId === route.frameId &&
+    r.state.sessionId > route.state.sessionId && r.state.mode && r.state.device.position[0] === 0), 'new session startup pose');
+  assert.equal(await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]), 0);
+  assert.equal(await headsetPosition(), '0.00 1.60 0.00', 'editor matches the restarted viewer');
+  assert.equal(await secondFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]),
+    -0.125, 'restarting the selected session preserves the sibling pose');
   await panel.evaluate(() => { (document.querySelector('#resetPoseButton') as HTMLButtonElement).click(); });
   for (const frame of page.frames().filter(frame => frame !== page.mainFrame())) {
     await frame.waitForFunction(() => Math.abs((window as unknown as SmokeWindow).smoke.state.inputPositions.right?.[0] - 0.5) < 0.01);

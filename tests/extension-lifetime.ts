@@ -164,6 +164,26 @@ try {
           'a parseable mesh without geometry leaves the room request pending');
         await page.waitForFunction(() => (window as any).smoke.state.hits > 0);
         assert.deepEqual(pageErrors, [], 'malformed room responses do not throw');
+        await page.evaluate(() => {
+          const w = window as any;
+          window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+            sessionId: w.projection.sessionId, command: {kind: 'pose', target: 'observer',
+              pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}}
+          }}));
+          w.legacyCameraEvents = 0;
+          window.addEventListener('device-pose', () => w.legacyCameraEvents++);
+        });
+        // Click the scene away from the phone without moving the observer.
+        await page.locator('div > canvas').click({position: {x: 10, y: 10}});
+        assert.equal(await page.evaluate(() => (window as any).projection.observer.position[0]), 0.125);
+        await page.evaluate(async () => {
+          const w = window as any;
+          await w.smoke.stop();
+          await w.smoke.start('immersive-ar');
+        });
+        assert.equal(await page.evaluate(() => (window as any).projection.observer.position[0]), 0,
+          'a stationary click cannot persist the observer pose');
+        assert.equal(await page.evaluate(() => (window as any).legacyCameraEvents), 0);
       }
       await page.waitForFunction(()=>(window as any).smoke.state.frames>=30);
       const cdp=await context.newCDPSession(page);await cdp.send('ServiceWorker.enable');await cdp.send('ServiceWorker.stopAllWorkers');

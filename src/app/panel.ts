@@ -60,6 +60,7 @@ function rememberPose(node: THREE.Object3D, startup?: Transform) {
 }
 chrome.devtools.network.onNavigated.addListener(() => {
   clearHaptics();
+  clearRestoredPoses();
   sessions.disconnect();
   sessions.refresh();
 });
@@ -76,11 +77,16 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
   }
   if (!isDeviceMessage(message) || message.tabId !== tabId) return;
   switch (message.action) {
-    case 'device-session-state':
-      // Keep the legacy editor independent of later session-only edits.
-      // Its changes are still broadcast to every frame.
-      if (sessions.receive(message) && restoringPanel) restoreSessionPoses();
+    case 'device-session-state': {
+      if (!sessions.receive(message)) break;
+      const session = `${message.frameId}:${message.documentId}:${message.state.sessionId}`;
+      if (!message.state.mode || session !== restoredSession) clearRestoredPoses();
+      if (restoringPanel && message.state.mode) {
+        restoredSession = session;
+        restoreSessionPoses();
+      }
       break;
+    }
     case 'device-haptics':
       updateHaptics(message, message.frameId ?? 0);
       break;
@@ -384,6 +390,27 @@ const setupTransformControlsMode = (controls: TransformControls, capabilities: C
 // Asset loading and discovery can finish in either order on panel reopen.
 // Reflect the selected session without sending defaults back to the page.
 let restoringPanel = true;
+let restoredSession: string | undefined;
+
+// Discard only the temporary display. Legacy edits already replaced their
+// startup transform and the entering frame gets its own handshake.
+function clearRestoredPoses() {
+  if (!restoredSession) return;
+  restoredSession = undefined;
+  for (const key of [DEVICE.HEADSET, DEVICE.LEFT_CONTROLLER]) {
+    const node = assetNodes[key];
+    if (!node) continue;
+    const {startup, displayed} = panelPoses.get(node)!;
+    if (startup === displayed) continue;
+    node.position.copy(startup.position);
+    node.quaternion.copy(startup.quaternion);
+    rememberPose(node);
+    if (key === DEVICE.HEADSET) updateHeadsetPropertyComponent();
+    else updateControllerPropertyComponent(key);
+  }
+  render();
+}
+
 function restorePose(node: THREE.Object3D, pose: Pose) {
   const {startup} = panelPoses.get(node)!;
   node.position.fromArray(pose.position);

@@ -33,8 +33,10 @@ export class SessionBridge {
     if (previous && (previous.documentId !== message.documentId || !advances(previous, message))) return;
     this.frames.set(frameId, message);
     if (state.mode && this.selected === undefined) this.selected = frameId;
-    if (!state.mode && this.selected === frameId) this.selected = undefined;
-    return this.selected === frameId;
+    // The panel also needs the selected frame's final, inactive projection.
+    if (this.selected !== frameId) return false;
+    if (!state.mode) this.selected = undefined;
+    return true;
   }
 
   select(frameId: number) {
