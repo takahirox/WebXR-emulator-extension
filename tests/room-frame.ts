@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {test} from 'node:test';
-import {BackSide, BufferGeometry, DoubleSide, Float32BufferAttribute, Group, Mesh, MeshBasicMaterial, Raycaster, Vector3} from 'three';
+import {BackSide, BufferGeometry, DoubleSide, Float32BufferAttribute, Group, InterleavedBuffer, InterleavedBufferAttribute, Mesh, MeshBasicMaterial, Raycaster, Vector3} from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {VirtualRoom} from '../src/polyfill/VirtualRoom';
 
@@ -55,6 +55,31 @@ test('one revision shares rendering, nearest hits and depth across late load, ed
   assert.equal(room.root.children.length, 0);
 });
 
+test('only edited buffers require uploads and position edits refresh both cached bounds', () => {
+  const room = new VirtualRoom(), geometry = new BufferGeometry();
+  const data = new InterleavedBuffer(new Float32Array([-1,-1,-2,0, 1,-1,-2,0, 0,1,-2,0]), 4);
+  const position = new InterleavedBufferAttribute(data, 3, 0);
+  geometry.setAttribute('position', position);
+  geometry.setIndex([0, 1, 2]);
+  const index = geometry.index!;
+  room.hall = new Mesh(geometry, new MeshBasicMaterial());
+  room.frame(1);
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  const versions = () => [data.version, index.version];
+  const [p, i] = versions();
+  room.frame(2);
+  assert.deepEqual(versions(), [p, i]);
+  for (let v = 0; v < position.count; v++) position.setX(v, position.getX(v) + 6);
+  room.frame(3);
+  assert.deepEqual(versions(), [p + 1, i]);
+  assert.equal(geometry.boundingBox!.min.x, 5);
+  assert.equal(geometry.boundingSphere!.center.x, 6);
+  index.array[2] = 0;
+  room.frame(4);
+  assert.deepEqual(versions(), [p + 1, i + 1]);
+});
+
 test('decorative and editing subtrees never produce sensing candidates', () => {
   const room = new VirtualRoom(), hall = new Group();
   room.root.add(triangle(-1)); // A presentation sibling.
@@ -86,6 +111,42 @@ test('depth matches Three.js raycasting under reflection, oblique transforms and
   mesh.material.side = DoubleSide; compare(3, 2);
   mesh.geometry.setDrawRange(0, 0); compare(4, null);
 });
+
+for (const indexed of [false, true]) {
+  test(`depth starts at the effective draw or group offset (${indexed ? 'indexed' : 'nonindexed'})`, () => {
+    const room = new VirtualRoom(), geometry = new BufferGeometry();
+    // Only the triple starting at offset 1 covers the ray.
+    const vertices = [[-2,-1,-2], [-1,-1,-2], [1,-1,-2], [0,1,-2]];
+    if (indexed) {
+      vertices.reverse();
+      geometry.setIndex([3, 2, 1, 0]);
+    }
+    geometry.setAttribute('position', new Float32BufferAttribute(vertices.flat(), 3));
+    const front = new MeshBasicMaterial(), back = new MeshBasicMaterial({side: BackSide});
+    const mesh = new Mesh(geometry, front);
+    room.hall = mesh;
+    function compare(time: number, expected: number | null) {
+      const frame = room.frame(time)!;
+      const source = room.raycastSource(origin, forward)[0]?.distance ?? null;
+      assert.equal(source, expected);
+      assert.equal(frame.depthDistance(origin, forward), source);
+      assert.equal(frame.meshes.length, 0, 'depth-only triangles stay out of mesh detection');
+      assert.equal(frame.planes.length, 0, 'depth-only triangles stay out of plane detection');
+    }
+    geometry.setDrawRange(1, 3);
+    compare(1, 2);
+    room.hall = new Mesh(geometry, [back, front]);
+    geometry.setDrawRange(0, 4);
+    geometry.addGroup(1, 3, 1);
+    compare(2, 2);
+    geometry.groups[0].materialIndex = 0;
+    compare(3, null);
+    geometry.clearGroups();
+    geometry.addGroup(0, 4, 1);
+    geometry.setDrawRange(1, 3);
+    compare(4, 2);
+  });
+}
 
 test('packaged hall depth agrees with the independent source raycaster over a full 32 × 32 view', async () => {
   const data = await readFile(new URL('../assets/hall_empty.glb', import.meta.url));

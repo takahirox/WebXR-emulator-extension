@@ -18,6 +18,7 @@ export function roomMeshes(room: Object3D | null) {
 interface Triangle {
   offset: number;
   points: Vector3[];
+  depthOnly: boolean;
   depthSide: Side | undefined;
 }
 export interface MeshSource {
@@ -32,24 +33,41 @@ export function meshSource(mesh: Mesh): MeshSource {
   const {geometry, material} = mesh;
   const position = geometry.getAttribute('position'), index = geometry.index;
   const matrixWorld = mesh.matrixWorld.clone();
-  const triangles: Triangle[] = [];
+  const triangles = new Map<number, Triangle>();
   const mirrored = matrixWorld.determinant() < 0;
   const {start, count} = geometry.drawRange;
   const vertices = Array.from({length: position?.count ?? 0}, (_, i) => new Vector3().fromBufferAttribute(position, i));
-  for (let offset = 0; offset + 2 < (index?.count ?? vertices.length); offset += 3) {
+  const length = index?.count ?? vertices.length;
+  function capture(offset: number, depthOnly: boolean) {
+    if (offset + 2 >= length) return;
     const points = [0, 1, 2].map(i => vertices[index ? index.getX(offset + i) : offset + i]);
-    if (!points.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z))) continue;
-    // Depth follows Mesh.raycast's layers, draw range, and material culling.
-    // Hit-test and detection candidates remain independent of material sides.
-    let depthSide: Side | undefined;
-    if (mesh.layers.isEnabled(0) && offset >= start && offset < start + count) {
-      const group = Array.isArray(material) && geometry.groups.find(g => offset >= g.start && offset < g.start + g.count);
-      depthSide = Array.isArray(material) ? group ? material[group.materialIndex ?? 0]?.side : undefined : material.side;
-      if (mirrored && depthSide !== undefined && depthSide !== DoubleSide) depthSide = depthSide === FrontSide ? BackSide : FrontSide;
-    }
-    triangles.push({offset, points, depthSide});
+    if (!points.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z))) return;
+    const triangle: Triangle = {offset, points, depthOnly, depthSide: undefined};
+    triangles.set(offset, triangle);
+    return triangle;
   }
-  return {uuid: mesh.uuid, matrixWorld, triangles};
+  // Detection always uses the authored triples. Mesh.raycast starts a new
+  // sequence at each clipped draw start, which may fall inside a triple.
+  for (let offset = 0; offset + 2 < length; offset += 3) capture(offset, false);
+  function depthRange(first: number, end: number, side: Side) {
+    if (mirrored && side !== DoubleSide) side = side === FrontSide ? BackSide : FrontSide;
+    for (let offset = Math.max(first, start); offset < Math.min(length, end, start + count); offset += 3) {
+      const triangle = triangles.get(offset) ?? capture(offset, true);
+      if (!triangle) continue;
+      // Overlapping groups can expose both faces of the same triangle.
+      const previous = triangle.depthSide;
+      triangle.depthSide = previous === undefined || previous === side ? side : DoubleSide;
+    }
+  }
+  if (mesh.layers.isEnabled(0)) {
+    if (Array.isArray(material)) {
+      for (const group of geometry.groups) {
+        const entry = material[group.materialIndex ?? 0];
+        if (entry) depthRange(group.start, group.start + group.count, entry.side);
+      }
+    } else depthRange(0, length, material.side);
+  }
+  return {uuid: mesh.uuid, matrixWorld, triangles: [...triangles.values()]};
 }
 
 export interface Surface {
@@ -61,14 +79,15 @@ export interface Surface {
 }
 
 export function worldTriangles(mesh: MeshSource) {
-  return mesh.triangles.map(({offset, points, depthSide}) => ({
-    key: `${mesh.uuid}:${offset}`, points: points.map(p => p.clone().applyMatrix4(mesh.matrixWorld)), depthSide
+  return mesh.triangles.map(({offset, points, depthSide, depthOnly}) => ({
+    key: `${mesh.uuid}:${offset}`, points: points.map(p => p.clone().applyMatrix4(mesh.matrixWorld)), depthSide, depthOnly
   }));
 }
 
 export function meshSurfaces(triangles: ReturnType<typeof worldTriangles>): Surface[] {
   const surfaces: Surface[] = [];
-  for (const {key, points} of triangles) {
+  for (const {key, points, depthOnly} of triangles) {
+    if (depthOnly) continue;
     const x = points[1].clone().sub(points[0]);
     const edge = points[2].clone().sub(points[0]);
     const y = x.clone().cross(edge);

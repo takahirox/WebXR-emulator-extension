@@ -1,8 +1,36 @@
 import {BackSide, DoubleSide, Group, Matrix3, Mesh, Object3D, Ray, Raycaster, Texture, TextureLoader, Vector3} from 'three';
+import type {BufferAttribute, BufferGeometry, InterleavedBufferAttribute, TypedArray} from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {meshSource, meshSurfaces, roomMeshes, worldTriangles, type MeshSource, type Surface} from './api/room-surfaces';
 import {planeRegions} from './api/plane-regions';
 import {intersectHitTestGeometry} from './api/hit-test-geometry';
+
+type RenderBuffers = WeakMap<BufferGeometry, {position?: TypedArray; index?: TypedArray}>;
+
+// Three.js uploads by version, but BufferAttribute setters and direct array
+// writes do not bump it. Keep only the last buffer contents across frames.
+function syncBuffer(attribute: BufferAttribute | InterleavedBufferAttribute, previous?: TypedArray) {
+  const buffer = 'data' in attribute ? attribute.data : attribute;
+  const array = buffer.array;
+  if (previous && previous.length === array.length && array.every((value, i) => value === previous[i])) return previous;
+  if (previous) {
+    buffer.clearUpdateRanges();
+    buffer.needsUpdate = true;
+  }
+  return array.slice();
+}
+
+function syncGeometry(geometry: BufferGeometry, buffers: RenderBuffers) {
+  const previous = buffers.get(geometry);
+  const attribute = geometry.getAttribute('position');
+  const position = attribute && syncBuffer(attribute, previous?.position);
+  const index = geometry.index ? syncBuffer(geometry.index, previous?.index) : undefined;
+  if (position !== previous?.position) {
+    if (geometry.boundingSphere) geometry.computeBoundingSphere();
+    if (geometry.boundingBox) geometry.computeBoundingBox();
+  }
+  buffers.set(geometry, {position, index});
+}
 
 /** Numeric geometry for one animation frame. No session objects or tracking state. */
 export class RoomFrame {
@@ -11,9 +39,12 @@ export class RoomFrame {
   private meshRegions?: Surface[];
   private planeRegions?: Surface[];
 
-  constructor(hall: Object3D) {
+  constructor(hall: Object3D, buffers?: RenderBuffers) {
     hall.updateWorldMatrix(true, true);
-    this.sources = roomMeshes(hall).map(meshSource);
+    this.sources = roomMeshes(hall).map(mesh => {
+      if (buffers) syncGeometry(mesh.geometry, buffers);
+      return meshSource(mesh);
+    });
   }
 
   private get triangles() { return this.world ??= this.sources.flatMap(worldTriangles); }
@@ -57,6 +88,7 @@ function releaseHall(hall: Object3D) {
 
 export class VirtualRoom {
   readonly root = new Group();
+  private readonly buffers: RenderBuffers = new WeakMap();
   private asset: Object3D | null = null;
   private generation = 0;
   private revision?: {time: number; frame: RoomFrame};
@@ -76,7 +108,7 @@ export class VirtualRoom {
   // Always resample on the next frame, even for unversioned buffer edits.
   frame(time: number) {
     if (!this.asset) return null;
-    if (this.revision?.time !== time) this.revision = {time, frame: new RoomFrame(this.asset)};
+    if (this.revision?.time !== time) this.revision = {time, frame: new RoomFrame(this.asset, this.buffers)};
     return this.revision.frame;
   }
 
