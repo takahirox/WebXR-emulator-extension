@@ -25,6 +25,34 @@ try {
       });
       const pageErrors: string[] = [];
       page.on('pageerror', error => pageErrors.push(error.message));
+      await page.evaluate(() => {
+        const w = window as any;
+        window.addEventListener('device-session-state', event => {
+          w.projection = event.detail.state;
+          if (w.projection.mode) w.firstProjection ??= w.projection;
+        });
+      });
+      if (questMode === 'immersive-vr') {
+        await page.evaluate(async () => {
+          const w = window as any;
+          const first = await w.navigator.xr.requestSession('immersive-vr');
+          // A legacy edit is the shared startup pose, even after a scoped reset.
+          window.dispatchEvent(new CustomEvent('webxr-pose', {detail: {
+            position: [-0.25, 1.6, 0], quaternion: [0, 0, 0, 1]
+          }}));
+          const sessionId = w.projection.sessionId;
+          window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+            sessionId, command: {kind: 'reset', target: 'device'}
+          }}));
+          window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+            sessionId, command: {kind: 'pose', target: 'device',
+              pose: {position: [0.125, 1.6, 0], quaternion: [0, 1, 0, 0]}}
+          }}));
+          w.moved = w.projection;
+          await first.end();
+        });
+        assert.equal(await page.evaluate(() => (window as any).moved.device.position[0]), 0.125);
+      }
       if (deviceKey !== 'Meta Quest 3') {
         // tsx helper for named functions in serialized Playwright callbacks.
         await page.evaluate('globalThis.__name = value => value');
@@ -35,9 +63,15 @@ try {
             event.stopImmediatePropagation();
             w.lateRoom = event.detail;
           }, {capture: true, once: true});
-          window.addEventListener('device-session-state', event => { w.projection = event.detail.state; });
           const first = await w.navigator.xr.requestSession('immersive-ar');
           w.oldId = w.projection.sessionId;
+          for (const target of ['device', 'observer'] as const) {
+            window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+              sessionId: w.oldId, command: {kind: 'pose', target,
+                pose: {position: [target === 'device' ? 0.125 : -0.125, 1.6, 0], quaternion: [0, 1, 0, 0]}}
+            }}));
+          }
+          w.moved = w.projection;
           await first.end();
           // GLTFLoader can parse a mesh primitive with no vertices.
           const json = new TextEncoder().encode(JSON.stringify({
@@ -78,10 +112,25 @@ try {
           };
         });
         await page.waitForFunction(() => (window as any).lateRoom);
+        assert.deepEqual(await page.evaluate(() => {
+          const {device, observer} = (window as any).moved;
+          return [device.position[0], observer.position[0]];
+        }), [0.125, -0.125]);
         assert.equal(await page.evaluate(() => (window as any).projection.mode), null);
       }
+      await page.evaluate(() => { (window as any).firstProjection = null; });
       await page.mouse.click(10,10);
       await page.evaluate(mode=>(window as any).smoke.start(mode),questMode);
+      const initial = await page.evaluate(() => (window as any).firstProjection);
+      const startupX = questMode === 'immersive-vr' ? -0.25 : 0;
+      assert.equal(initial.device.position[0], startupX, 'first status uses the shared pose without panel correction');
+      assert.deepEqual(initial.device.quaternion, [0, 0, 0, 1]);
+      if (initial.handheld) {
+        assert.equal(initial.observer.position[0], 0);
+        assert.deepEqual(initial.observer.quaternion, [0, 0, 0, 1]);
+      }
+      await page.waitForFunction(() => (window as any).smoke.state.frames > 0);
+      assert.equal(await page.evaluate(() => (window as any).smoke.state.viewerPosition[0]), startupX);
       if (deviceKey !== 'Meta Quest 3') {
         const result = await page.evaluate(() => {
           const w = window as any;

@@ -28528,7 +28528,11 @@ void main() {
 	    renderHaptics();
 	}
 	const sessions = new SessionBridge(tabId);
-	const restoredPoses = new WeakMap();
+	const panelPoses = new WeakMap();
+	function rememberPose(node, startup) {
+	    const displayed = { position: node.position.clone(), quaternion: node.quaternion.clone() };
+	    panelPoses.set(node, { startup: startup !== null && startup !== void 0 ? startup : displayed, displayed });
+	}
 	chrome.devtools.network.onNavigated.addListener(() => {
 	    clearHaptics();
 	    sessions.disconnect();
@@ -28572,9 +28576,9 @@ void main() {
 	                if (!node) {
 	                    return;
 	                }
-	                restoredPoses.delete(node);
 	                node.position.fromArray(message.position);
 	                node.quaternion.fromArray(message.quaternion);
+	                rememberPose(node);
 	                updateHeadsetPropertyComponent();
 	                render();
 	            }
@@ -28587,9 +28591,9 @@ void main() {
 	                if (!node) {
 	                    return;
 	                }
-	                restoredPoses.delete(node);
 	                node.position.fromArray(message.position);
 	                node.quaternion.fromArray(message.quaternion);
+	                rememberPose(node);
 	                updateControllerPropertyComponent(key);
 	                render();
 	            }
@@ -28644,7 +28648,7 @@ void main() {
 	        const node = assetNodes[key];
 	        if (!node)
 	            continue;
-	        const pose = (_b = (_a = restoredPoses.get(node)) === null || _a === void 0 ? void 0 : _a.startup) !== null && _b !== void 0 ? _b : node;
+	        const pose = (_b = (_a = panelPoses.get(node)) === null || _a === void 0 ? void 0 : _a.startup) !== null && _b !== void 0 ? _b : node;
 	        if (key === DEVICE.HEADSET) {
 	            notifyPoseChange(pose, frameId);
 	        }
@@ -28761,6 +28765,7 @@ void main() {
 	orbitControls.target.set(0, 2, 0);
 	orbitControls.update();
 	const createTransformControls = (target, onChange) => {
+	    rememberPose(target);
 	    const controls = new TransformControls(camera, renderer.domElement);
 	    controls.setSpace('local');
 	    controls.attach(target);
@@ -28774,10 +28779,9 @@ void main() {
 	        orbitControls.enabled = true;
 	    });
 	    controls.addEventListener('change', () => {
-	        var _a;
-	        const displayed = (_a = restoredPoses.get(target)) === null || _a === void 0 ? void 0 : _a.displayed;
-	        if (!displayed || !target.position.equals(displayed.position) || !target.quaternion.equals(displayed.quaternion)) {
-	            restoredPoses.delete(target);
+	        const { displayed } = panelPoses.get(target);
+	        if (!target.position.equals(displayed.position) || !target.quaternion.equals(displayed.quaternion)) {
+	            rememberPose(target);
 	            onChange();
 	        }
 	        render();
@@ -28797,13 +28801,10 @@ void main() {
 	};
 	let restoringPanel = true;
 	function restorePose(node, pose) {
-	    var _a, _b;
-	    const startup = (_b = (_a = restoredPoses.get(node)) === null || _a === void 0 ? void 0 : _a.startup) !== null && _b !== void 0 ? _b : {
-	        position: node.position.clone(), quaternion: node.quaternion.clone()
-	    };
+	    const { startup } = panelPoses.get(node);
 	    node.position.fromArray(pose.position);
 	    node.quaternion.fromArray(pose.quaternion);
-	    restoredPoses.set(node, { startup, displayed: { position: node.position.clone(), quaternion: node.quaternion.clone() } });
+	    rememberPose(node, startup);
 	}
 	function restoreSessionPoses() {
 	    const state = sessions.current;
@@ -29205,9 +29206,9 @@ void main() {
 	                key === DEVICE.LEFT_CONTROLLER ? DEVICE.TABLET :
 	                    key;
 	        }
-	        restoredPoses.delete(device);
 	        device.position.copy(defaultTransforms[defaultTransformKey].position);
 	        device.rotation.copy(defaultTransforms[defaultTransformKey].rotation);
+	        rememberPose(device);
 	    }
 	    updateHeadsetPropertyComponent();
 	    updateControllerPropertyComponent(DEVICE.RIGHT_CONTROLLER);

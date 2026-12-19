@@ -354,6 +354,25 @@ try {
   const move: SessionCommand = {kind: 'pose', target: 'device', pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}};
   assert.equal(await sendCommand(firstRoute, move), true);
   await firstFrame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === 0.125);
+  const beforeGizmo = await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.frames);
+  assert.equal(await panel.evaluate(() => {
+    const {scene} = (window as unknown as import('./browser-types').PanelProbeWindow).panelProbe!;
+    for (const child of scene.children) {
+      const controls = (child as import('three').Object3D & {controls?: import('three/addons/controls/TransformControls.js').TransformControls}).controls;
+      if (!controls?.object || controls.getHelper() !== child || Math.abs(controls.object.position.z) > 0.001) continue;
+      controls.enabled = true;
+      controls.getHelper().visible = true;
+      controls.setMode('rotate');
+      // TransformControls changes axis on pointer hover and leave.
+      controls.axis = 'X';
+      controls.axis = null;
+      return true;
+    }
+    return false;
+  }), true, 'switch and hover the headset gizmo before any panel restore');
+  await firstFrame.waitForFunction(n => (window as unknown as SmokeWindow).smoke.state.frames > n + 2, beforeGizmo);
+  assert.equal(await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]),
+    0.125, 'mode switches and hover preserve a scoped pose');
   // Exercise MAIN validation directly. Every component fits in a float, but
   // the inverse rotation would combine the two large translations into -Infinity.
   const beforeOverflow = await firstFrame.evaluate(sessionId => {
