@@ -1,3 +1,4 @@
+import type {SceneTool} from '../types/session-bridge';
 import {
   BoxGeometry,
   CanvasTexture,
@@ -43,6 +44,9 @@ export default class ARScene {
   tabletCamera!: PerspectiveCamera;
   stereoEffectEnabled = true;
   domOverlay: DOMOverlay | null = null;
+  sceneTool: SceneTool = 'translate';
+  setSceneTool!: (tool: SceneTool) => void;
+  onSceneToolUpdate?: () => void;
   private disposed = false;
   private resetControls = () => {};
   private cleanup: (() => void)[] = [];
@@ -154,7 +158,9 @@ export default class ARScene {
     const transformControls = new TransformControls(camera, renderer.domElement);
     transformControls.setMode('translate');
     transformControls.attach(tablet);
-    transformControls.addEventListener('change', () => {
+    // Hover and tool switches also fire 'change'. Only an object edit should
+    // publish the phone pose to the panel's shared startup transform.
+    transformControls.addEventListener('objectChange', () => {
       if (this.onTabletPoseUpdate) {
         this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
       }
@@ -182,12 +188,12 @@ export default class ARScene {
     const targetObjects = [screen, tablet];
 
     let mouseDownTime: number | null = null;
-    const transformModes = {
-      disabled: 0,
-      translate: 1,
-      rotate: 2
+    this.setSceneTool = tool => {
+      this.sceneTool = tool;
+      transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
+      if (tool !== 'disabled') transformControls.setMode(tool);
+      this.onSceneToolUpdate?.();
     };
-    let transformMode = transformModes.translate;
 
     const raycast = (event: MouseEvent) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -258,25 +264,8 @@ export default class ARScene {
         if (mouseUpTime - mouseDownTime > thresholdTime) {
           return;
         }
-        transformMode = transformMode === transformModes.disabled ? transformModes.translate :
-                        transformMode === transformModes.translate ? transformModes.rotate :
-                        transformModes.disabled;
-        switch (transformMode) {
-          case transformModes.disabled:
-            transformControls.getHelper().visible = false;
-            transformControls.enabled = false;
-            break;
-          case transformModes.translate:
-            transformControls.getHelper().visible = true;
-            transformControls.enabled = true;
-            transformControls.setMode('translate');
-            break;
-          case transformModes.rotate:
-            transformControls.getHelper().visible = true; // just in case
-            transformControls.enabled = true; // just in case
-            transformControls.setMode('rotate');
-            break;
-        }
+        this.setSceneTool(this.sceneTool === 'disabled' ? 'translate' :
+          this.sceneTool === 'translate' ? 'rotate' : 'disabled');
       }
       event.preventDefault();
     }, false);

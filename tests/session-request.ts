@@ -227,10 +227,19 @@ export async function runDeferredSessionRequest(page: Page, mode: SessionMode, d
     }
     await new Promise<void>(resolve => setTimeout(resolve, 30));
     check(!settled && !original.hasAttribute('popover') && !replacement.hasAttribute('popover'), 'request waits with no presentation resources');
+    const states: import('../src/types/session-bridge').SessionState[] = [];
+    window.addEventListener('device-session-state', event => states.push(event.detail.state));
+    window.dispatchEvent(new CustomEvent('webxr-session-query'));
+    window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {sessionId: 1, command: {kind: 'view', view: 'device'}}}));
+    check(!states.length, 'no session projection or command before device configuration');
     (window as unknown as {allowDeferredDeviceInit: boolean}).allowDeferredDeviceInit = true;
     window.dispatchEvent(new CustomEvent('webxr-device-init', {detail: {deviceDefinition, stereoEffect: true}}));
     const session = await pending;
     try {
+      window.dispatchEvent(new CustomEvent('webxr-session-query'));
+      const state = states[states.length - 1];
+      check(state.mode === (mode === 'inline' ? null : mode), 'only configured immersive sessions become live');
+      if (state.mode && state.handheld) check(state.view === 'scene', 'pre-configuration command was not queued');
       check(session.enabledFeatures.includes('viewer') && !session.enabledFeatures.includes('unknown-optional'), 'deferred negotiation uses feature snapshot');
       if (mode !== 'inline') check(session.enabledFeatures.includes('local') && session.enabledFeatures.includes('local-floor'), 'deferred immersive defaults and explicit features');
       if (mode === 'immersive-ar') {

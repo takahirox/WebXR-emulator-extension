@@ -28287,16 +28287,101 @@ void main() {
 	    }
 	}
 
+	function advances(previous, next) {
+	    if (!previous)
+	        return true;
+	    if (next.revision <= previous.revision)
+	        return false;
+	    const before = previous.state, after = next.state;
+	    if (after.sessionId !== before.sessionId)
+	        return after.sessionId > before.sessionId;
+	    return !after.mode || (before.mode === after.mode && before.handheld === after.handheld);
+	}
+	function isIndex(value) {
+	    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+	}
+	function bridgeId() {
+	    return Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
+	}
+	function isBridgeId(value) {
+	    return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+	}
+	function record(value) {
+	    return !!value && typeof value === 'object';
+	}
+	function vector(value, size) {
+	    if (!Array.isArray(value) && !ArrayBuffer.isView(value))
+	        return;
+	    const input = value;
+	    if (input.length !== size)
+	        return;
+	    const result = [];
+	    for (let i = 0; i < size; i++) {
+	        const n = input[i];
+	        if (typeof n !== 'number' || !Number.isFinite(Math.fround(n)))
+	            return;
+	        result.push(n);
+	    }
+	    return result;
+	}
+	function readPose(value) {
+	    if (!record(value))
+	        return;
+	    const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
+	    if (!position || !quaternion || Math.abs(Math.hypot(...quaternion) - 1) >= 0.001)
+	        return;
+	    if (!Number.isFinite(Math.fround(2 * Math.hypot(...position))))
+	        return;
+	    return { position, quaternion };
+	}
+	function isView(value) { return value === 'scene' || value === 'device'; }
+	function isDeviceTool(value) { return value === 'touch' || value === 'move'; }
+	function isSceneTool(value) { return value === 'translate' || value === 'rotate' || value === 'disabled'; }
+	function readCommand(value) {
+	    if (!record(value))
+	        return;
+	    const { kind, view, tool, target } = value;
+	    if (kind === 'view' && isView(view))
+	        return { kind, view };
+	    if (kind === 'device-tool' && isDeviceTool(tool))
+	        return { kind, tool };
+	    if (kind === 'scene-tool' && isSceneTool(tool))
+	        return { kind, tool };
+	    if (target !== 'device' && target !== 'observer')
+	        return;
+	    if (kind === 'reset')
+	        return { kind, target };
+	    if (kind === 'pose') {
+	        const pose = readPose(value.pose);
+	        if (pose)
+	            return { kind, target, pose };
+	    }
+	}
+	function readState(value) {
+	    if (!record(value))
+	        return;
+	    const { sessionId, mode, handheld } = value;
+	    if (!isIndex(sessionId))
+	        return;
+	    if (mode === null)
+	        return { sessionId, mode };
+	    if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr'))
+	        return;
+	    const device = readPose(value.device);
+	    if (!device)
+	        return;
+	    if (handheld === false)
+	        return { sessionId, mode, handheld, device };
+	    const { view, deviceTool, sceneTool } = value;
+	    const observer = readPose(value.observer);
+	    if (mode === 'immersive-ar' && handheld === true && observer &&
+	        isView(view) && isDeviceTool(deviceTool) && isSceneTool(sceneTool)) {
+	        return { sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool };
+	    }
+	}
+
 	function isRecord(value) {
 	    return typeof value === 'object' && value !== null;
-	}
-	function isVector(value, length) {
-	    return (Array.isArray(value) || ArrayBuffer.isView(value)) &&
-	        Array.from(value).length === length &&
-	        Array.from(value).every(v => typeof v === 'number' && Number.isFinite(v));
-	}
-	function isPose(value) {
-	    return isVector(value.position, 3) && isVector(value.quaternion, 4);
 	}
 	function isController(value) {
 	    return value === 'rightController' || value === 'leftController';
@@ -28305,6 +28390,9 @@ void main() {
 	    if (!isRecord(value))
 	        return false;
 	    switch (value.action) {
+	        case 'device-session-state':
+	            return isBridgeId(value.requestId) && isBridgeId(value.documentId) &&
+	                isIndex(value.revision) && value.revision > 0 && !!readState(value.state);
 	        case 'webxr-startup':
 	        case 'device-enter-immersive':
 	        case 'device-leave-immersive': return true;
@@ -28313,19 +28401,94 @@ void main() {
 	            ['sessionId', 'sourceId'].every(key => Number.isSafeInteger(value[key]) && value[key] > 0) &&
 	            ['duration', 'startDelay', 'strongMagnitude', 'weakMagnitude'].every(key => typeof value[key] === 'number' && Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= (key.endsWith('Magnitude') ? 1 : 5000)) &&
 	            value.duration + value.startDelay <= 5000;
-	        case 'device-pose': return isPose(value);
-	        case 'device-input-pose': return isPose(value) && isController(value.objectName);
+	        case 'device-pose': return !!readPose(value);
+	        case 'device-input-pose': return !!readPose(value) && isController(value.objectName);
 	        default: return false;
 	    }
 	}
 
-	function sendRuntimeMessage(envelope) {
+	function fromBackground(sender) {
+	    return sender.id === chrome.runtime.id && !sender.tab &&
+	        (!sender.url || sender.url === chrome.runtime.getURL('dist/extension/background.js') ||
+	            sender.url === chrome.runtime.getURL('_generated_background_page.html'));
+	}
+	function sendRuntimeMessage(envelope, complete) {
 	    var _a;
 	    if (!((_a = chrome.runtime) === null || _a === void 0 ? void 0 : _a.id))
-	        return;
-	    chrome.runtime.sendMessage(envelope, () => {
-	        void chrome.runtime.lastError;
+	        return complete === null || complete === void 0 ? void 0 : complete(false);
+	    chrome.runtime.sendMessage(envelope, response => {
+	        const delivered = !chrome.runtime.lastError && response === true;
+	        complete === null || complete === void 0 ? void 0 : complete(delivered);
 	    });
+	}
+
+	class SessionBridge {
+	    constructor(tabId) {
+	        this.tabId = tabId;
+	        this.frames = new Map();
+	    }
+	    disconnect() {
+	        this.frames.clear();
+	        this.selected = undefined;
+	        this.requestId = undefined;
+	    }
+	    refresh() {
+	        this.frames.clear();
+	        this.requestId = bridgeId();
+	        sendRuntimeMessage({ source: 'panel', message: {
+	                action: 'webxr-session-query', tabId: this.tabId, requestId: this.requestId
+	            } });
+	    }
+	    receive(message) {
+	        if (!isDeviceMessage(message) || message.action !== 'device-session-state' ||
+	            message.tabId !== this.tabId || !isIndex(message.frameId) || message.requestId !== this.requestId)
+	            return;
+	        const { frameId, state } = message;
+	        const previous = this.frames.get(frameId);
+	        if (previous && (previous.documentId !== message.documentId || !advances(previous, message)))
+	            return;
+	        this.frames.set(frameId, message);
+	        if (state.mode && this.selected === undefined)
+	            this.selected = frameId;
+	        if (!state.mode && this.selected === frameId)
+	            this.selected = undefined;
+	        return this.selected === frameId;
+	    }
+	    select(frameId) {
+	        var _a;
+	        if (!((_a = this.frames.get(frameId)) === null || _a === void 0 ? void 0 : _a.state.mode))
+	            return false;
+	        this.selected = frameId;
+	        return true;
+	    }
+	    get current() {
+	        var _a;
+	        if (this.selected === undefined)
+	            return;
+	        const state = (_a = this.frames.get(this.selected)) === null || _a === void 0 ? void 0 : _a.state;
+	        if (state === null || state === void 0 ? void 0 : state.mode)
+	            return state;
+	    }
+	    send(value) {
+	        const command = readCommand(value);
+	        const frameId = this.selected, state = this.current;
+	        if (!command || !state || frameId === undefined ||
+	            (!state.handheld && !('target' in command && command.target === 'device')))
+	            return false;
+	        const frame = this.frames.get(frameId);
+	        const { requestId, documentId } = frame;
+	        sendRuntimeMessage({ source: 'panel', message: {
+	                action: 'webxr-session-command', tabId: this.tabId, frameId, documentId, requestId,
+	                sessionId: state.sessionId, command
+	            } }, delivered => {
+	            if (!delivered && this.frames.get(frameId) === frame) {
+	                this.frames.set(frameId, { ...frame, state: { mode: null, sessionId: state.sessionId } });
+	                if (this.selected === frameId)
+	                    this.selected = undefined;
+	            }
+	        });
+	        return true;
+	    }
 	}
 
 	const tabId = chrome.devtools.inspectedWindow.tabId;
@@ -28364,20 +28527,48 @@ void main() {
 	    }
 	    renderHaptics();
 	}
-	chrome.devtools.network.onNavigated.addListener(() => clearHaptics());
-	chrome.runtime.onMessage.addListener((envelope) => {
+	const sessions = new SessionBridge(tabId);
+	const panelPoses = new WeakMap();
+	function rememberPose(node, startup) {
+	    const displayed = { position: node.position.clone(), quaternion: node.quaternion.clone() };
+	    panelPoses.set(node, { startup: startup !== null && startup !== void 0 ? startup : displayed, displayed });
+	}
+	chrome.devtools.network.onNavigated.addListener(() => {
+	    clearHaptics();
+	    sessions.disconnect();
+	    sessions.refresh();
+	});
+	window.addEventListener('pagehide', () => sessions.disconnect());
+	chrome.runtime.onMessage.addListener((envelope, sender) => {
 	    var _a, _b;
-	    if ((envelope === null || envelope === void 0 ? void 0 : envelope.source) !== 'background' || envelope.message.tabId !== tabId)
+	    if (!fromBackground(sender) || (envelope === null || envelope === void 0 ? void 0 : envelope.source) !== 'background')
 	        return;
 	    const message = envelope.message;
+	    if ((message === null || message === void 0 ? void 0 : message.action) === 'webxr-router-ready') {
+	        sessions.refresh();
+	        return;
+	    }
+	    if (!isDeviceMessage(message) || message.tabId !== tabId)
+	        return;
 	    switch (message.action) {
+	        case 'device-session-state':
+	            if (sessions.receive(message) && restoringPanel)
+	                restoreSessionPoses();
+	            break;
 	        case 'device-haptics':
-	            if (isDeviceMessage(message))
-	                updateHaptics(message, (_a = message.frameId) !== null && _a !== void 0 ? _a : 0);
+	            updateHaptics(message, (_a = message.frameId) !== null && _a !== void 0 ? _a : 0);
+	            break;
+	        case 'device-enter-immersive':
+	            if (!isIndex(message.frameId))
+	                return;
+	            restoringPanel = false;
+	            notifyPoses(message.frameId);
 	            break;
 	        case 'webxr-startup':
 	            clearHaptics((_b = message.frameId) !== null && _b !== void 0 ? _b : 0);
-	            notifyPoses();
+	            if (!sessions.current && isIndex(message.frameId))
+	                notifyPoses(message.frameId);
+	            sessions.refresh();
 	            break;
 	        case 'device-pose':
 	            {
@@ -28387,6 +28578,7 @@ void main() {
 	                }
 	                node.position.fromArray(message.position);
 	                node.quaternion.fromArray(message.quaternion);
+	                rememberPose(node);
 	                updateHeadsetPropertyComponent();
 	                render();
 	            }
@@ -28401,32 +28593,29 @@ void main() {
 	                }
 	                node.position.fromArray(message.position);
 	                node.quaternion.fromArray(message.quaternion);
+	                rememberPose(node);
 	                updateControllerPropertyComponent(key);
 	                render();
 	            }
 	            break;
-	        case 'device-enter-immersive':
-	            states.inImmersive = true;
-	            notifyPoses();
-	            break;
-	        case 'device-leave-immersive':
-	            states.inImmersive = false;
-	            break;
 	    }
 	});
+	sessions.refresh();
 	const postMessage = (message) => {
 	    sendRuntimeMessage({ source: 'panel', message: { ...message, tabId } });
 	};
-	const notifyPoseChange = (node) => {
+	const notifyPoseChange = (node, frameId) => {
 	    postMessage({
 	        action: 'webxr-pose',
+	        frameId,
 	        position: node.position.toArray([]),
 	        quaternion: node.quaternion.toArray([])
 	    });
 	};
-	const notifyInputPoseChange = (key, node) => {
+	const notifyInputPoseChange = (key, node, frameId) => {
 	    postMessage({
 	        action: 'webxr-input-pose',
+	        frameId,
 	        objectName: OBJECT_NAME[key],
 	        position: node.position.toArray([]),
 	        quaternion: node.quaternion.toArray([])
@@ -28453,15 +28642,18 @@ void main() {
 	        enabled: enabled
 	    });
 	};
-	const notifyPoses = () => {
+	const notifyPoses = (frameId) => {
+	    var _a, _b;
 	    for (const key in assetNodes) {
-	        if (assetNodes[key]) {
-	            if (key === DEVICE.HEADSET) {
-	                notifyPoseChange(assetNodes[key]);
-	            }
-	            else {
-	                notifyInputPoseChange(key, assetNodes[key]);
-	            }
+	        const node = assetNodes[key];
+	        if (!node)
+	            continue;
+	        const pose = (_b = (_a = panelPoses.get(node)) === null || _a === void 0 ? void 0 : _a.startup) !== null && _b !== void 0 ? _b : node;
+	        if (key === DEVICE.HEADSET) {
+	            notifyPoseChange(pose, frameId);
+	        }
+	        else {
+	            notifyInputPoseChange(key, pose, frameId);
 	        }
 	    }
 	};
@@ -28489,7 +28681,6 @@ void main() {
 	OBJECT_NAME[DEVICE.RIGHT_CONTROLLER] = 'rightController';
 	OBJECT_NAME[DEVICE.LEFT_CONTROLLER] = 'leftController';
 	const states = {
-	    inImmersive: false,
 	    buttonPressed: {},
 	    handheld: false
 	};
@@ -28574,6 +28765,7 @@ void main() {
 	orbitControls.target.set(0, 2, 0);
 	orbitControls.update();
 	const createTransformControls = (target, onChange) => {
+	    rememberPose(target);
 	    const controls = new TransformControls(camera, renderer.domElement);
 	    controls.setSpace('local');
 	    controls.attach(target);
@@ -28587,7 +28779,11 @@ void main() {
 	        orbitControls.enabled = true;
 	    });
 	    controls.addEventListener('change', () => {
-	        onChange();
+	        const { displayed } = panelPoses.get(target);
+	        if (!target.position.equals(displayed.position) || !target.quaternion.equals(displayed.quaternion)) {
+	            rememberPose(target);
+	            onChange();
+	        }
 	        render();
 	    });
 	    return controls;
@@ -28603,6 +28799,32 @@ void main() {
 	        }
 	    }
 	};
+	let restoringPanel = true;
+	function restorePose(node, pose) {
+	    const { startup } = panelPoses.get(node);
+	    node.position.fromArray(pose.position);
+	    node.quaternion.fromArray(pose.quaternion);
+	    rememberPose(node, startup);
+	}
+	function restoreSessionPoses() {
+	    const state = sessions.current;
+	    if (!restoringPanel || !state || state.handheld !== states.handheld)
+	        return;
+	    const camera = state.handheld ? state.observer : state.device;
+	    const headset = assetNodes[DEVICE.HEADSET];
+	    if (headset) {
+	        restorePose(headset, camera);
+	        updateHeadsetPropertyComponent();
+	    }
+	    const phone = assetNodes[DEVICE.LEFT_CONTROLLER];
+	    if (state.handheld && phone) {
+	        restorePose(phone, state.device);
+	        updateControllerPropertyComponent(DEVICE.LEFT_CONTROLLER);
+	    }
+	    if (headset && (!state.handheld || phone))
+	        restoringPanel = false;
+	    render();
+	}
 	let assetGeneration = 0;
 	const loadHeadsetAsset = (handheld) => {
 	    const generation = assetGeneration;
@@ -28624,7 +28846,8 @@ void main() {
 	        const controls = createTransformControls(parent, onChange);
 	        scene.add(controls.getHelper());
 	        transformControls[DEVICE.HEADSET] = controls;
-	        onChange();
+	        restoreSessionPoses();
+	        updateHeadsetPropertyComponent();
 	        render();
 	    });
 	};
@@ -28678,7 +28901,7 @@ void main() {
 	            const controls = createTransformControls(parent, onChange);
 	            scene.add(controls.getHelper());
 	            transformControls[key] = controls;
-	            onChange();
+	            updateControllerPropertyComponent(key);
 	        };
 	        if (loadRight) {
 	            setupController(DEVICE.RIGHT_CONTROLLER);
@@ -28686,6 +28909,7 @@ void main() {
 	        if (loadLeft) {
 	            setupController(DEVICE.LEFT_CONTROLLER);
 	        }
+	        restoreSessionPoses();
 	        render();
 	    });
 	};
@@ -28984,6 +29208,7 @@ void main() {
 	        }
 	        device.position.copy(defaultTransforms[defaultTransformKey].position);
 	        device.rotation.copy(defaultTransforms[defaultTransformKey].rotation);
+	        rememberPose(device);
 	    }
 	    updateHeadsetPropertyComponent();
 	    updateControllerPropertyComponent(DEVICE.RIGHT_CONTROLLER);
@@ -29034,6 +29259,7 @@ void main() {
 	            });
 	        }
 	        if (deviceKeyIsUpdated || modeIsUpdated || overlayIsUpdated || overlayLayoutIsUpdated) {
+	            restoringPanel = false;
 	            notifyDeviceChange(manager.deviceDefinition);
 	            updateAssetNodes(manager.deviceDefinition);
 	        }

@@ -3,11 +3,13 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
-import type { Capabilities, DeviceDefinition, ControllerName } from '../types/contracts';
+import type { Capabilities, DeviceDefinition, ControllerName, Pose } from '../types/contracts';
 import ConfigurationManager from '../ConfigurationManager';
 import type { ExtensionMessage, RuntimeMessage } from '../types/contracts';
 import {isDeviceMessage, type HapticState} from '../types/contracts';
-import { sendRuntimeMessage } from '../extension/messaging';
+import {SessionBridge} from './session-bridge';
+import {isIndex} from '../types/session-bridge';
+import { fromBackground, sendRuntimeMessage } from '../extension/messaging';
 const tabId = chrome.devtools.inspectedWindow.tabId;
 
 // Entries are scoped to the browser-stamped frame and source/session. An old
@@ -47,22 +49,51 @@ function updateHaptics(message: HapticState, frameId: number) {
   }
   renderHaptics();
 }
-chrome.devtools.network.onNavigated.addListener(() => clearHaptics());
+const sessions = new SessionBridge(tabId);
+type Transform = Pick<THREE.Object3D, 'position' | 'quaternion'>;
+// A restored node displays one frame's pose. Keep its previous transform for
+// startup handshakes until a legacy edit or reset replaces the shared pose.
+const panelPoses = new WeakMap<THREE.Object3D, {startup: Transform; displayed: Transform}>();
+function rememberPose(node: THREE.Object3D, startup?: Transform) {
+  const displayed = {position: node.position.clone(), quaternion: node.quaternion.clone()};
+  panelPoses.set(node, {startup: startup ?? displayed, displayed});
+}
+chrome.devtools.network.onNavigated.addListener(() => {
+  clearHaptics();
+  sessions.disconnect();
+  sessions.refresh();
+});
+window.addEventListener('pagehide', () => sessions.disconnect());
 
 // receive message from contentScript via background
 
-chrome.runtime.onMessage.addListener((envelope: RuntimeMessage) => {
-  if (envelope?.source !== 'background' || envelope.message.tabId !== tabId) return;
+chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
+  if (!fromBackground(sender) || envelope?.source !== 'background') return;
   const message = envelope.message;
+  if (message?.action === 'webxr-router-ready') {
+    sessions.refresh();
+    return;
+  }
+  if (!isDeviceMessage(message) || message.tabId !== tabId) return;
   switch (message.action) {
+    case 'device-session-state':
+      // Keep the legacy editor independent of later session-only edits.
+      // Its changes are still broadcast to every frame.
+      if (sessions.receive(message) && restoringPanel) restoreSessionPoses();
+      break;
     case 'device-haptics':
-      if (isDeviceMessage(message)) updateHaptics(message, message.frameId ?? 0);
+      updateHaptics(message, message.frameId ?? 0);
+      break;
+    case 'device-enter-immersive':
+      if (!isIndex(message.frameId)) return;
+      restoringPanel = false;
+      // Only the entering frame needs the legacy three-pose handshake.
+      notifyPoses(message.frameId);
       break;
     case 'webxr-startup':
       clearHaptics(message.frameId ?? 0);
-      // notify the poses to sync
-      // if main page is reloaded while panel is opened
-      notifyPoses();
+      if (!sessions.current && isIndex(message.frameId)) notifyPoses(message.frameId);
+      sessions.refresh();
       break;
     case 'device-pose':
       // @TODO: Make function?
@@ -73,6 +104,7 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage) => {
         }
         node.position.fromArray(message.position);
         node.quaternion.fromArray(message.quaternion);
+        rememberPose(node);
         updateHeadsetPropertyComponent();
         render();
       }
@@ -88,19 +120,14 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage) => {
         }
         node.position.fromArray(message.position);
         node.quaternion.fromArray(message.quaternion);
+        rememberPose(node);
         updateControllerPropertyComponent(key);
         render();
       }
       break;
-    case 'device-enter-immersive':
-      states.inImmersive = true;
-      notifyPoses();
-      break;
-    case 'device-leave-immersive':
-      states.inImmersive = false;
-      break;
   }
 });
+sessions.refresh();
 
 // send message to contentScript via background
 
@@ -108,17 +135,19 @@ const postMessage = (message: ExtensionMessage) => {
   sendRuntimeMessage({source: 'panel', message: {...message, tabId}});
 };
 
-const notifyPoseChange = (node: THREE.Object3D) => {
+const notifyPoseChange = (node: Transform, frameId?: number) => {
   postMessage({
     action: 'webxr-pose',
+    frameId,
     position: node.position.toArray([]), // @TODO: reuse array
     quaternion: node.quaternion.toArray([]) // @TODO: reuse array
   });
 };
 
-const notifyInputPoseChange = (key: string, node: THREE.Object3D) => {
+const notifyInputPoseChange = (key: string, node: Transform, frameId?: number) => {
   postMessage({
     action: 'webxr-input-pose',
+    frameId,
     objectName: OBJECT_NAME[key],
     position: node.position.toArray([]), // @TODO: reuse array
     quaternion: node.quaternion.toArray([]) // @TODO: reuse array
@@ -149,14 +178,15 @@ const notifyStereoEffectChange = (enabled: boolean) => {
   });
 };
 
-const notifyPoses = () => {
+const notifyPoses = (frameId?: number) => {
   for (const key in assetNodes) {
-    if (assetNodes[key]) {
-      if (key === DEVICE.HEADSET) {
-        notifyPoseChange(assetNodes[key]!);
-      } else {
-        notifyInputPoseChange(key, assetNodes[key]!);
-      }
+    const node = assetNodes[key];
+    if (!node) continue;
+    const pose = panelPoses.get(node)?.startup ?? node;
+    if (key === DEVICE.HEADSET) {
+      notifyPoseChange(pose, frameId);
+    } else {
+      notifyInputPoseChange(key, pose, frameId);
     }
   }
 };
@@ -192,7 +222,6 @@ OBJECT_NAME[DEVICE.RIGHT_CONTROLLER] = 'rightController';
 OBJECT_NAME[DEVICE.LEFT_CONTROLLER] = 'leftController';
 
 const states = {
-  inImmersive: false,
   buttonPressed: {} as Record<string, Record<number, boolean>>,
   handheld: false
 };
@@ -308,6 +337,7 @@ orbitControls.update(); // seems like this line is necessary if I set non-zero a
 // transform controls for device assets
 
 const createTransformControls = (target: THREE.Object3D, onChange: () => void) => {
+  rememberPose(target);
   const controls = new TransformControls(camera, renderer.domElement);
   controls.setSpace('local');
   controls.attach(target);
@@ -324,7 +354,12 @@ const createTransformControls = (target: THREE.Object3D, onChange: () => void) =
   });
 
   controls.addEventListener('change', () => {
-    onChange();
+    // TransformControls also fires change for hover and mode switches.
+    const {displayed} = panelPoses.get(target)!;
+    if (!target.position.equals(displayed.position) || !target.quaternion.equals(displayed.quaternion)) {
+      rememberPose(target);
+      onChange();
+    }
     render();
   });
 
@@ -346,7 +381,33 @@ const setupTransformControlsMode = (controls: TransformControls, capabilities: C
   }
 };
 
-// device assets
+// Asset loading and discovery can finish in either order on panel reopen.
+// Reflect the selected session without sending defaults back to the page.
+let restoringPanel = true;
+function restorePose(node: THREE.Object3D, pose: Pose) {
+  const {startup} = panelPoses.get(node)!;
+  node.position.fromArray(pose.position);
+  node.quaternion.fromArray(pose.quaternion);
+  rememberPose(node, startup);
+}
+
+function restoreSessionPoses() {
+  const state = sessions.current;
+  if (!restoringPanel || !state || state.handheld !== states.handheld) return;
+  const camera = state.handheld ? state.observer : state.device;
+  const headset = assetNodes[DEVICE.HEADSET];
+  if (headset) {
+    restorePose(headset, camera);
+    updateHeadsetPropertyComponent();
+  }
+  const phone = assetNodes[DEVICE.LEFT_CONTROLLER];
+  if (state.handheld && phone) {
+    restorePose(phone, state.device);
+    updateControllerPropertyComponent(DEVICE.LEFT_CONTROLLER);
+  }
+  if (headset && (!state.handheld || phone)) restoringPanel = false;
+  render();
+}
 
 let assetGeneration = 0;
 const loadHeadsetAsset = (handheld: boolean) => {
@@ -371,7 +432,8 @@ const loadHeadsetAsset = (handheld: boolean) => {
     const controls = createTransformControls(parent, onChange);
     scene.add(controls.getHelper());
     transformControls[DEVICE.HEADSET] = controls;
-    onChange();
+    restoreSessionPoses();
+    updateHeadsetPropertyComponent();
     render();
   });
 };
@@ -439,7 +501,7 @@ const loadControllersAsset = (loadRight: boolean, loadLeft: boolean, handheld: b
       const controls = createTransformControls(parent, onChange);
       scene.add(controls.getHelper());
       transformControls[key] = controls;
-      onChange();
+      updateControllerPropertyComponent(key);
     };
 
     if (loadRight) {
@@ -449,6 +511,7 @@ const loadControllersAsset = (loadRight: boolean, loadLeft: boolean, handheld: b
     if (loadLeft) {
       setupController(DEVICE.LEFT_CONTROLLER);
     }
+    restoreSessionPoses();
 
     render();
   });
@@ -813,6 +876,7 @@ document.getElementById('resetPoseButton')!.addEventListener('click', event => {
     }
     device.position.copy(defaultTransforms[defaultTransformKey].position);
     device.rotation.copy(defaultTransforms[defaultTransformKey].rotation);
+    rememberPose(device);
   }
   updateHeadsetPropertyComponent();
   updateControllerPropertyComponent(DEVICE.RIGHT_CONTROLLER);
@@ -886,6 +950,7 @@ ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
     }
 
     if (deviceKeyIsUpdated || modeIsUpdated || overlayIsUpdated || overlayLayoutIsUpdated) {
+      restoringPanel = false;
       notifyDeviceChange(manager.deviceDefinition);
       updateAssetNodes(manager.deviceDefinition);
     }

@@ -1,0 +1,71 @@
+import {sendRuntimeMessage} from '../extension/messaging';
+import {isDeviceMessage} from '../types/contracts';
+import {advances, bridgeId, isIndex, readCommand, type SessionCommand, type SessionStatus} from '../types/session-bridge';
+
+// A panel owns the selection. Replies project page state, never optimistically
+// apply a command or infer a session from the stored device configuration.
+export class SessionBridge {
+  private requestId?: string;
+  private selected?: number;
+  private frames = new Map<number, SessionStatus>();
+
+  constructor(private tabId: number) {}
+
+  disconnect() {
+    this.frames.clear();
+    this.selected = undefined;
+    this.requestId = undefined;
+  }
+
+  refresh() {
+    this.frames.clear();
+    this.requestId = bridgeId();
+    sendRuntimeMessage({source: 'panel', message: {
+      action: 'webxr-session-query', tabId: this.tabId, requestId: this.requestId
+    }});
+  }
+
+  receive(message: unknown) {
+    if (!isDeviceMessage(message) || message.action !== 'device-session-state' ||
+        message.tabId !== this.tabId || !isIndex(message.frameId) || message.requestId !== this.requestId) return;
+    const {frameId, state} = message;
+    const previous = this.frames.get(frameId);
+    if (previous && (previous.documentId !== message.documentId || !advances(previous, message))) return;
+    this.frames.set(frameId, message);
+    if (state.mode && this.selected === undefined) this.selected = frameId;
+    if (!state.mode && this.selected === frameId) this.selected = undefined;
+    return this.selected === frameId;
+  }
+
+  select(frameId: number) {
+    if (!this.frames.get(frameId)?.state.mode) return false;
+    this.selected = frameId;
+    return true;
+  }
+
+  get current() {
+    if (this.selected === undefined) return;
+    const state = this.frames.get(this.selected)?.state;
+    if (state?.mode) return state;
+  }
+
+  send(value: SessionCommand) {
+    const command = readCommand(value);
+    const frameId = this.selected, state = this.current;
+    if (!command || !state || frameId === undefined ||
+        (!state.handheld && !('target' in command && command.target === 'device'))) return false;
+    const frame = this.frames.get(frameId)!;
+    const {requestId, documentId} = frame;
+    sendRuntimeMessage({source: 'panel', message: {
+      action: 'webxr-session-command', tabId: this.tabId, frameId, documentId, requestId,
+      sessionId: state.sessionId, command
+    }}, delivered => {
+      if (!delivered && this.frames.get(frameId) === frame) {
+        // Preserve the last session ID so an in-flight reply cannot revive it.
+        this.frames.set(frameId, {...frame, state: {mode: null, sessionId: state.sessionId}});
+        if (this.selected === frameId) this.selected = undefined;
+      }
+    });
+    return true;
+  }
+}
