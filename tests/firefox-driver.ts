@@ -19,7 +19,7 @@ export async function eventually<T>(read: () => Promise<T>, accept: (value: T) =
 
 /** WebDriver Classic for pages, Mozilla's real Marionette actor for the remote
  * DevTools extension frame. No substitute chrome.devtools or page XR messages. */
-export async function launchFirefox() {
+export async function launchFirefox(extensionRoot = 'build/firefox') {
   const executable = process.env.WEBXR_FIREFOX_EXECUTABLE;
   const geckodriver = process.env.WEBXR_GECKODRIVER;
   assert(executable && path.isAbsolute(executable), 'Set WEBXR_FIREFOX_EXECUTABLE to an absolute Firefox executable path');
@@ -111,7 +111,7 @@ export async function launchFirefox() {
     assert.equal(session.capabilities.browserVersion, '157.0', 'runner pinned to Firefox 157.0');
     assert.equal(session.capabilities['moz:buildID'], '20260924084938', 'runner pinned to official Firefox build');
     assert.equal(session.capabilities['moz:geckodriverVersion'], '0.37.1', 'runner pinned to geckodriver 0.37.1');
-    assert.equal(await request('POST', '/moz/addon/install', {path: path.resolve('build/firefox'), temporary: true}), addonId);
+    assert.equal(await request('POST', '/moz/addon/install', {path: path.resolve(extensionRoot), temporary: true}), addonId);
     installed = true;
     socket = new WebSocket(session.capabilities.webSocketUrl as string);
     await new Promise<void>((resolve, reject) => { socket!.onopen = () => resolve(); socket!.onerror = () => reject(new Error('BiDi socket failed')); });
