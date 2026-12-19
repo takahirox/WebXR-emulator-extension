@@ -1,3 +1,4 @@
+import {readCommand, readPose, type DeviceTool, type SessionState, type View} from '../types/session-bridge';
 import type { DeviceConfig, DeviceSize, SessionMode, EmulatedGamepad } from '../types/contracts';
 import type { PolyfillGlobal, BaseLayer, RenderState, Viewport } from '../types/polyfill';
 import {geometryAllocation, XRSpace} from './api/geometry';
@@ -15,7 +16,7 @@ import {
 } from 'gl-matrix';
 import {applyOffset} from './math/transforms';
 import {eyeViewport, tabletCoordinates, tabletRay, viewerMatrices} from './math/views';
-import {sampleController, sampleFrame} from './simulation/frame';
+import {sampleController, sampleFrame, type PoseSample} from './simulation/frame';
 import {SessionInput} from './simulation/input';
 import ARScene from './ARScene';
 import {VirtualRoom, type RoomFrame} from './VirtualRoom';
@@ -32,6 +33,21 @@ const DIV_Z_INDEX = '9999';
 // For AR
 const DEFAULT_RESOLUTION = {width: 1024, height: 2048};
 const DEFAULT_DEVICE_SIZE = {width: 0.05, height: 0.1, depth: 0.005};
+
+const bufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
+function isRoomBuffer(value: unknown): value is ArrayBuffer {
+  try {
+    // The intrinsic accepts other realms' ArrayBuffers but rejects lookalikes
+    // and shared memory. Check the GLB 2 header before invoking Three.js.
+    const length = bufferLength.call(value);
+    if (length < 20) return false;
+    const header = new DataView(value as ArrayBuffer, 0, 20);
+    return header.getUint32(0, true) === 0x46546c67 && header.getUint32(4, true) === 2 &&
+      header.getUint32(8, true) === length && header.getUint32(16, true) === 0x4e4f534a;
+  } catch {
+    return false;
+  }
+}
 
 // @TODO: Duplicated with content-scripts.js. Move to somewhere common place?
 
@@ -56,6 +72,9 @@ export default class EmulatedXRDevice extends XRDevice {
   room = new VirtualRoom();
   roomFrame: RoomFrame | null = null;
   private immersiveSession?: Session;
+  private lastImmersiveId = 0;
+  private sessionRevision = 0;
+  private pendingRoom?: number;
   hitTestSources: XRHitTestSource[];
   hitTestResults: Map<XRHitTestSource, mat4[]>;
   hitTestSourcesForTransientInput: XRTransientInputHitTestSource[];
@@ -172,6 +191,7 @@ export default class EmulatedXRDevice extends XRDevice {
     this.sessions.set(session.id, session);
     if (immersive) {
       this.immersiveSession = session;
+      this.lastImmersiveId = session.id;
       session.input.setHidden(this.global.document.hidden);
       for (const input of this.gamepadInputSources) input.active = !this.handheld;
       for (const gamepad of this.gamepads) for (const button of gamepad.buttons) {
@@ -181,22 +201,35 @@ export default class EmulatedXRDevice extends XRDevice {
     if (mode === 'immersive-ar') {
       if (!this.arScene) {
         this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
-        this._requestVirtualRoomAsset();
+        this.arScene.onSceneToolUpdate = () => this.publishSession();
         this.arScene!.onCameraPoseUpdate = (positionArray, quaternionArray) => {
           this._updatePose(positionArray, quaternionArray);
           this.arScene!.updateCameraTransform(positionArray, quaternionArray);
           this._notifyPoseUpdate();
         };
         this.arScene!.onTabletPoseUpdate = (positionArray, quaternionArray) => {
+          const active = this.immersiveSession;
+          if (!active || active.ended || !active.ar) return;
+          // TransformControls also reports objectChange for a zero-delta move.
+          // Only a real edit should replace the session pose with a shared one.
+          const pose = this.tabletPose(active);
+          if (positionArray.every((value, i) => value === pose.position[i]) &&
+              quaternionArray.every((value, i) => value === pose.orientation[i])) return;
           this._updateInputPose(positionArray, quaternionArray, 1);
           this.arScene!.updateTabletTransform(positionArray, quaternionArray);
           this._notifyInputPoseUpdate(1);
         };
       }
-      this.arScene.updateCameraTransform(this.position, this.quaternion);
+      if (!this.room.hall) {
+        this.pendingRoom = session.id;
+        this.notify('webxr-virtual-room-request', {sessionId: session.id});
+      }
+      const camera = this.cameraPose(session);
+      this.arScene.updateCameraTransform(camera.position, camera.orientation);
       if (this.handheld) {
         const scene = this.arScene;
-        const tablet = this.gamepads[1].pose;
+        if (scene.sceneTool !== 'translate') scene.setSceneTool('translate');
+        const tablet = this.tabletPose(session);
         scene.updateTabletTransform(tablet.position, tablet.orientation);
         scene.onTouch = position => {
           if (session.ended || this.global.document.hidden) return;
@@ -209,7 +242,7 @@ export default class EmulatedXRDevice extends XRDevice {
         };
         scene.onRelease = reason => {
           session.touching = false;
-          if (reason === 'blur') session.input.cancelContacts();
+          if (reason === 'cancel-all') session.input.cancelContacts();
           else session.input.release(reason === 'cancel');
         };
       }
@@ -218,6 +251,7 @@ export default class EmulatedXRDevice extends XRDevice {
     if (immersive) {
       this.dispatchEvent('@@webxr-polyfill/vr-present-start', session.id);
       this._notifyEnterImmersive();
+      this.publishSession();
     }
     return Promise.resolve(session.id);
   }
@@ -240,9 +274,17 @@ export default class EmulatedXRDevice extends XRDevice {
     this.global.cancelAnimationFrame(handle);
   }
 
+  private cameraPose(session: Session) {
+    return session.cameraPose ?? {position: this.position, orientation: this.quaternion};
+  }
+
+  private tabletPose(session: Session) {
+    return session.tabletPose ?? this.gamepads[1].pose;
+  }
+
   private sampleTouch(session: Session, sampledView?: mat4) {
     if (!session.touching) return;
-    const tablet = this.gamepads[1].pose, pointer = this.gamepads[0].pose;
+    const tablet = this.tabletPose(session), pointer = this.gamepads[0].pose;
     const view = sampledView ?? viewerMatrices(tablet.position, tablet.orientation, this.scale)?.view;
     const contact = view && tabletCoordinates(view, pointer.position, pointer.orientation,
       this.deviceSize.width, this.deviceSize.height);
@@ -265,7 +307,7 @@ export default class EmulatedXRDevice extends XRDevice {
     const layer = session.baseLayer!;
     // Only the legacy adapter knows that the phone occupies the second
     // controller slot and the headset controls the external camera.
-    const viewer = this.handheld ? this.gamepads[1].pose : {position: this.position, orientation: this.quaternion};
+    const viewer = this.handheld ? this.tabletPose(session) : this.cameraPose(session);
     const mode = !session.immersive ? 'inline' : this.handheld ? 'mono' : 'stereo';
     const frame = sampleFrame(time, mode, viewer, this.scale,
       {...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight});
@@ -350,6 +392,8 @@ export default class EmulatedXRDevice extends XRDevice {
     if (session.immersive) {
       if (session.baseLayer) this._removeBaseLayerCanvasFromDiv(sessionId);
       if (session.ar && this.arScene) {
+        this.pendingRoom = undefined;
+        if (!this.room.hall) this.room.hall = null; // Invalidate an in-flight parse.
         this.roomFrame = null;
         this.arScene.eject();
         this.arScene.releaseCanvas();
@@ -364,6 +408,7 @@ export default class EmulatedXRDevice extends XRDevice {
       this.hitTestResultsForTransientInput.clear();
       this.dispatchEvent('@@webxr-polyfill/vr-present-end', sessionId);
       this._notifyLeaveImmersive();
+      this.publishSession();
     }
     this.sessions.delete(sessionId);
   }
@@ -519,6 +564,7 @@ export default class EmulatedXRDevice extends XRDevice {
   // Notify the update to panel
 
   _notifyPoseUpdate() {
+    this.publishSession();
     this.notify('device-pose', {
       position: this.position,
       quaternion: this.quaternion
@@ -527,6 +573,7 @@ export default class EmulatedXRDevice extends XRDevice {
 
   // controllerIndex: 0 => Right, 1 => Left
   _notifyInputPoseUpdate(controllerIndex: number) {
+    if (this.handheld && controllerIndex === 1) this.publishSession();
     const pose = this.gamepads[controllerIndex].pose;
     const objectName = controllerName(controllerIndex);
     this.notify('device-input-pose', {
@@ -544,10 +591,28 @@ export default class EmulatedXRDevice extends XRDevice {
     this.notify('device-leave-immersive', {});
   }
 
-  // Send request to content-scripts
+  private notifySession(state: SessionState) {
+    this.notify('device-session-state', {revision: ++this.sessionRevision, state});
+  }
 
-  _requestVirtualRoomAsset() {
-    this.notify('webxr-virtual-room-request', {});
+  private publishSession() {
+    const session = this.immersiveSession;
+    if (!session || session.ended) {
+      this.notifySession({mode: null, sessionId: this.lastImmersiveId});
+      return;
+    }
+    const sessionId = session.id;
+    const snapshot = ({position, orientation}: PoseSample) =>
+      ({position: Array.from(position), quaternion: Array.from(orientation)});
+    const camera = snapshot(this.cameraPose(session));
+    if (!this.handheld) {
+      this.notifySession({sessionId, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
+        handheld: false, device: camera, controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose))});
+    } else if (session.ar && this.arScene) {
+      this.notifySession({sessionId, mode: 'immersive-ar', handheld: true,
+        device: snapshot(this.tabletPose(session)), observer: camera,
+        view: session.view, deviceTool: session.deviceTool, sceneTool: this.arScene.sceneTool});
+    }
   }
 
   // Device status update methods invoked from event listeners.
@@ -557,6 +622,7 @@ export default class EmulatedXRDevice extends XRDevice {
   }
 
   _updatePose(positionArray: ArrayLike<number>, quaternionArray: ArrayLike<number>) {
+    if (this.immersiveSession) this.immersiveSession.cameraPose = undefined;
     for (let i = 0; i < 3; i++) {
       this.position[i] = positionArray[i];
     }
@@ -567,6 +633,7 @@ export default class EmulatedXRDevice extends XRDevice {
 
   _updateInputPose(positionArray: ArrayLike<number>, quaternionArray: ArrayLike<number>, index: number) {
     if (index >= this.gamepads.length) { return; }
+    if (this.handheld && index === 1 && this.immersiveSession) this.immersiveSession.tabletPose = undefined;
     const gamepad = this.gamepads[index];
     const pose = gamepad.pose;
     for (let i = 0; i < 3; i++) {
@@ -632,6 +699,38 @@ export default class EmulatedXRDevice extends XRDevice {
   // Set up event listeners. Events are sent from panel via background.
 
   _setupEventListeners() {
+    this.global.addEventListener('webxr-session-query', () => this.publishSession());
+    this.global.addEventListener('webxr-session-command', event => {
+      const sessionId = event.detail?.sessionId;
+      const command = readCommand(event.detail?.command);
+      const session = this.immersiveSession;
+      if (!session || session.ended || session.id !== sessionId || !command) return;
+      if (!this.handheld && !('target' in command && command.target === 'device')) return;
+
+      // Presentation consumes the session preferences in the next migration
+      // step. Keep the current Scene pass and its existing controls here.
+      switch (command.kind) {
+        case 'view': session.view = command.view; break;
+        case 'device-tool': session.deviceTool = command.tool; break;
+        case 'scene-tool': this.arScene!.setSceneTool(command.tool); return;
+        case 'reset':
+        case 'pose': {
+          const phone = this.handheld && command.target === 'device';
+          const {position, quaternion} = command.kind === 'pose' ? command.pose :
+            {position: phone ? [0, 1.6, -0.2] : DEFAULT_HEADSET_POSITION, quaternion: [0, 0, 0, 1]};
+          if (phone) {
+            session.tabletPose = {position: Array.from(position), orientation: Array.from(quaternion)};
+            this.arScene!.updateTabletTransform(position, quaternion);
+          } else {
+            session.cameraPose = {position: new Float32Array(position), orientation: new Float32Array(quaternion)};
+            this.arScene?.updateCameraTransform(position, quaternion);
+          }
+          break;
+        }
+      }
+      this.publishSession();
+    });
+
     this.global.addEventListener('webxr-device', event => {
       const config = event.detail.deviceDefinition;
 
@@ -658,15 +757,18 @@ export default class EmulatedXRDevice extends XRDevice {
     });
 
     this.global.addEventListener('webxr-pose', event => {
-      const positionArray = event.detail.position;
-      const quaternionArray = event.detail.quaternion;
+      const pose = readPose(event.detail);
+      if (!pose) return;
+      const {position: positionArray, quaternion: quaternionArray} = pose;
       this._updatePose(positionArray, quaternionArray);
       this.arScene?.updateCameraTransform(positionArray, quaternionArray);
+      if (this.immersiveSession) this.publishSession();
     }, false);
 
     this.global.addEventListener('webxr-input-pose', event => {
-      const positionArray = event.detail.position;
-      const quaternionArray = event.detail.quaternion;
+      const pose = readPose(event.detail);
+      if (!pose) return;
+      const {position: positionArray, quaternion: quaternionArray} = pose;
       const slot = controllerSlot(event.detail.objectName);
       if (slot < 0) return;
       this._updateInputPose(positionArray, quaternionArray, slot);
@@ -674,6 +776,7 @@ export default class EmulatedXRDevice extends XRDevice {
         if (slot === 0) this.arScene?.updatePointerTransform(positionArray, quaternionArray);
         else this.arScene?.updateTabletTransform(positionArray, quaternionArray);
       }
+      if (this.immersiveSession && (!this.handheld || slot === 1)) this.publishSession();
     });
 
     this.global.addEventListener('webxr-input-button', event => {
@@ -687,9 +790,11 @@ export default class EmulatedXRDevice extends XRDevice {
       this._updateStereoEffect(event.detail.enabled);
     });
 
-    this.global.addEventListener('webxr-virtual-room-response', event => {
-      const virtualRoomAssetBuffer = event.detail.buffer;
-      if (this.arScene) this.room.load(virtualRoomAssetBuffer);
+    this.global.addEventListener('webxr-virtual-room-response', async event => {
+      const {sessionId, buffer} = event.detail ?? {};
+      if (!this.pendingRoom || sessionId !== this.pendingRoom || this.immersiveSession?.ended ||
+          this.immersiveSession?.id !== sessionId || !isRoomBuffer(buffer)) return;
+      if (await this.room.load(buffer, 'initial') && this.pendingRoom === sessionId) this.pendingRoom = undefined;
     });
   }
 };
@@ -698,6 +803,12 @@ export default class EmulatedXRDevice extends XRDevice {
 let SESSION_ID = 0;
 
 class Session {
+  // Scoped commands override shared startup transforms only until a legacy
+  // edit of that target or the end of this session.
+  cameraPose?: PoseSample;
+  tabletPose?: PoseSample;
+  view: View = 'scene';
+  deviceTool: DeviceTool = 'touch';
   readonly input = new SessionInput();
   matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1])!;
   frame?: ReturnType<typeof sampleFrame>;

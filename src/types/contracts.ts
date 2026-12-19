@@ -1,3 +1,5 @@
+import {isBridgeId, isIndex, readCommand, readPose, readState, type SessionRequest, type SessionRoute, type SessionQuery, type SessionStatus, type SessionProjection} from './session-bridge';
+
 /** Contracts shared across the panel, isolated content script, and injected page. */
 export type SessionMode = 'inline' | 'immersive-vr' | 'immersive-ar';
 export type ImmersiveMode = Exclude<SessionMode, 'inline'>;
@@ -25,6 +27,9 @@ export interface Pose { position: ArrayLike<number>; quaternion: ArrayLike<numbe
 export interface InputPose extends Pose { objectName: ControllerName }
 export interface InputButton { objectName: ControllerName; pressed: boolean; buttonIndex: number }
 export interface EmulatorEvents {
+  'webxr-session-query': Record<never, never>;
+  'webxr-session-command': SessionRequest;
+  'device-session-state': SessionProjection;
   'webxr-device': {deviceDefinition: DeviceDefinition};
   'webxr-device-init': {deviceDefinition: DeviceDefinition; stereoEffect: boolean};
   'webxr-pose': Pose; 'device-pose': Pose;
@@ -37,14 +42,18 @@ export interface EmulatorEvents {
   'device-haptics': HapticState;
   'device-enter-immersive': Record<never, never>;
   'device-leave-immersive': Record<never, never>;
-  'webxr-virtual-room-request': Record<never, never>;
-  'webxr-virtual-room-response': {buffer: ArrayBuffer};
+  'webxr-virtual-room-request': {sessionId: number};
+  'webxr-virtual-room-response': {sessionId: number; buffer: ArrayBuffer};
 }
 type BridgeEvent = Exclude<keyof EmulatorEvents,
+  'webxr-session-query' | 'webxr-session-command' | 'device-session-state' |
   'webxr-extension-check' | 'webxr-extension-alive' | 'webxr-device-init' | 'webxr-virtual-room-request' | 'webxr-virtual-room-response'>;
 export type ExtensionMessage = (
   {[K in BridgeEvent]: {action: K} & EmulatorEvents[K]}[BridgeEvent]
-  | {action: 'webxr-startup'}
+  | {action: 'webxr-startup' | 'webxr-router-ready'}
+  | ({action: 'webxr-session-query'} & SessionQuery)
+  | ({action: 'webxr-session-command'; tabId: number; frameId: number} & SessionRoute & SessionRequest)
+  | ({action: 'device-session-state'} & SessionStatus)
 ) & {tabId?: number; frameId?: number};
 export interface EmulatedGamepad {
   id: string; hand: 'right' | 'left'; mapping: string; axes: number[];
@@ -65,14 +74,6 @@ export interface RuntimeMessage {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
-function isVector(value: unknown, length: number): boolean {
-  return (Array.isArray(value) || ArrayBuffer.isView(value)) &&
-    Array.from(value as ArrayLike<unknown>).length === length &&
-    Array.from(value as ArrayLike<unknown>).every(v => typeof v === 'number' && Number.isFinite(v));
-}
-function isPose(value: Record<string, unknown>): boolean {
-  return isVector(value.position, 3) && isVector(value.quaternion, 4);
-}
 function isController(value: unknown): boolean {
   return value === 'rightController' || value === 'leftController';
 }
@@ -82,6 +83,9 @@ function isController(value: unknown): boolean {
 export function isDeviceMessage(value: unknown): value is ExtensionMessage {
   if (!isRecord(value)) return false;
   switch (value.action) {
+    case 'device-session-state':
+      return isBridgeId(value.requestId) && isBridgeId(value.documentId) &&
+        isIndex(value.revision) && value.revision > 0 && !!readState(value.state);
     case 'webxr-startup':
     case 'device-enter-immersive':
     case 'device-leave-immersive': return true;
@@ -90,17 +94,24 @@ export function isDeviceMessage(value: unknown): value is ExtensionMessage {
       ['sessionId', 'sourceId'].every(key => Number.isSafeInteger(value[key]) && (value[key] as number) > 0) &&
       ['duration', 'startDelay', 'strongMagnitude', 'weakMagnitude'].every(key => typeof value[key] === 'number' && Number.isFinite(value[key]) && (value[key] as number) >= 0 && (value[key] as number) <= (key.endsWith('Magnitude') ? 1 : 5000)) &&
       (value.duration as number) + (value.startDelay as number) <= 5000;
-    case 'device-pose': return isPose(value);
-    case 'device-input-pose': return isPose(value) && isController(value.objectName);
+    case 'device-pose': return !!readPose(value);
+    case 'device-input-pose': return !!readPose(value) && isController(value.objectName);
     default: return false;
   }
 }
 export function isPanelMessage(value: unknown): value is ExtensionMessage {
   if (!isRecord(value)) return false;
   switch (value.action) {
+    case 'webxr-session-query': return isBridgeId(value.requestId) && isIndex(value.tabId);
+    case 'webxr-session-command':
+      return isBridgeId(value.requestId) && isBridgeId(value.documentId) &&
+        isIndex(value.tabId) && isIndex(value.frameId) && isIndex(value.sessionId) && value.sessionId > 0 &&
+        !!readCommand(value.command);
     case 'webxr-device': return isRecord(value.deviceDefinition);
-    case 'webxr-pose': return isPose(value);
-    case 'webxr-input-pose': return isPose(value) && isController(value.objectName);
+    case 'webxr-pose':
+    case 'webxr-input-pose':
+      return (value.frameId === undefined || isIndex(value.frameId)) && !!readPose(value) &&
+        (value.action === 'webxr-pose' || isController(value.objectName));
     case 'webxr-input-button': return isController(value.objectName) &&
       typeof value.pressed === 'boolean' && Number.isInteger(value.buttonIndex) &&
       (value.buttonIndex as number) >= 0;

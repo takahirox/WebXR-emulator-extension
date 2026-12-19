@@ -3092,6 +3092,61 @@ function WebXRPolyfillInjection() {
       };
   }
 
+  function record(value) {
+      return !!value && typeof value === 'object';
+  }
+  function vector(value, size) {
+      if (!Array.isArray(value) && !ArrayBuffer.isView(value))
+          return;
+      const input = value;
+      if (input.length !== size)
+          return;
+      const result = [];
+      for (let i = 0; i < size; i++) {
+          const n = input[i];
+          if (typeof n !== 'number' || !Number.isFinite(Math.fround(n)))
+              return;
+          result.push(n);
+      }
+      return result;
+  }
+  function validPose(position, quaternion) {
+      return Math.abs(Math.hypot(...quaternion) - 1) < 0.001 &&
+          Number.isFinite(Math.fround(2 * Math.hypot(...position)));
+  }
+  function readPose(value) {
+      if (!record(value))
+          return;
+      const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
+      if (!position || !quaternion || !validPose(position, quaternion) ||
+          !validPose(position.map(Math.fround), quaternion.map(Math.fround)))
+          return;
+      return { position, quaternion };
+  }
+  function isView(value) { return value === 'scene' || value === 'device'; }
+  function isDeviceTool(value) { return value === 'touch' || value === 'move'; }
+  function isSceneTool(value) { return value === 'translate' || value === 'rotate' || value === 'disabled'; }
+  function readCommand(value) {
+      if (!record(value))
+          return;
+      const { kind, view, tool, target } = value;
+      if (kind === 'view' && isView(view))
+          return { kind, view };
+      if (kind === 'device-tool' && isDeviceTool(tool))
+          return { kind, tool };
+      if (kind === 'scene-tool' && isSceneTool(tool))
+          return { kind, tool };
+      if (target !== 'device' && target !== 'observer')
+          return;
+      if (kind === 'reset')
+          return { kind, target };
+      if (kind === 'pose') {
+          const pose = readPose(value.pose);
+          if (pose)
+              return { kind, target, pose };
+      }
+  }
+
   const controllerNames = ['rightController', 'leftController'];
   function controllerName(slot) { return controllerNames[slot]; }
   function controllerSlot(name) { return controllerNames.findIndex(value => value === name); }
@@ -27697,6 +27752,8 @@ void main() {
           this.update();
       }
       rotateCamera() {
+          if (this._rotateEnd.equals(this._rotateStart))
+              return;
           const vector2 = new Vector2().copy(this._rotateEnd).sub(this._rotateStart);
           const rotation = new Vector3(vector2.y, vector2.x, 0);
           const quaternion = new Quaternion().setFromEuler(new Euler().setFromVector3(rotation));
@@ -27705,6 +27762,8 @@ void main() {
           this.dispatchEvent(changeEvent);
       }
       forwardCamera() {
+          if (this._forwardEnd.y === this._forwardStart.y)
+              return;
           const vector2 = new Vector2().copy(this._forwardEnd).sub(this._forwardStart);
           const direction = new Vector3(0, 0, vector2.y).applyQuaternion(this.object.quaternion);
           this.object.position.add(direction);
@@ -27712,6 +27771,8 @@ void main() {
           this.dispatchEvent(changeEvent);
       }
       panCamera() {
+          if (this._panEnd.equals(this._panStart))
+              return;
           const vector2 = new Vector2().copy(this._panEnd).sub(this._panStart);
           const direction = new Vector3(-vector2.x, vector2.y, 0).applyQuaternion(this.object.quaternion);
           this.object.position.add(direction);
@@ -27763,8 +27824,10 @@ void main() {
           this.realm = realm;
           this.stereoEffectEnabled = true;
           this.domOverlay = null;
+          this.sceneTool = 'translate';
           this.disposed = false;
           this.resetControls = () => { };
+          this.cancelTransform = () => { };
           this.cleanup = [];
           this.appTexture = { value: dummyCanvasTexture };
           this.touchPointerId = null;
@@ -27833,7 +27896,12 @@ void main() {
           const transformControls = new TransformControls(camera, renderer.domElement);
           transformControls.setMode('translate');
           transformControls.attach(tablet);
-          transformControls.addEventListener('change', () => {
+          let transformPointerId = null;
+          canvas.addEventListener('pointerdown', event => {
+              if (event.button === 0 && !transformControls.dragging)
+                  transformPointerId = event.pointerId;
+          }, true);
+          transformControls.addEventListener('objectChange', () => {
               if (this.onTabletPoseUpdate) {
                   this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
               }
@@ -27842,7 +27910,8 @@ void main() {
               cameraControls.enabled = false;
           });
           transformControls.addEventListener('mouseUp', () => {
-              cameraControls.enabled = true;
+              transformPointerId = null;
+              cameraControls.enabled = this.touchPointerId === null;
           });
           scene.add(transformControls.getHelper());
           if (!this.handheld) {
@@ -27855,12 +27924,28 @@ void main() {
           const mouse = new Vector2();
           const targetObjects = [screen, tablet];
           let mouseDownTime = null;
-          const transformModes = {
-              disabled: 0,
-              translate: 1,
-              rotate: 2
+          this.cancelTransform = () => {
+              mouseDownTime = null;
+              if (!transformControls.dragging)
+                  return;
+              if (transformPointerId !== null && transformPointerId !== this.touchPointerId &&
+                  canvas.hasPointerCapture(transformPointerId))
+                  canvas.releasePointerCapture(transformPointerId);
+              transformControls.pointerUp(null);
+              transformControls.connect(canvas);
           };
-          let transformMode = transformModes.translate;
+          this.setSceneTool = tool => {
+              var _a;
+              if (tool !== this.sceneTool) {
+                  this.cancelTransform();
+                  this.finishTouch('cancel-all');
+              }
+              this.sceneTool = tool;
+              transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
+              if (tool !== 'disabled')
+                  transformControls.setMode(tool);
+              (_a = this.onSceneToolUpdate) === null || _a === void 0 ? void 0 : _a.call(this);
+          };
           const raycast = (event) => {
               const rect = renderer.domElement.getBoundingClientRect();
               const point = {
@@ -27888,7 +27973,13 @@ void main() {
               if (event.pointerId === this.touchPointerId)
                   this.cancelTouch();
           };
-          renderer.domElement.addEventListener('pointerdown', startTouch);
+          renderer.domElement.addEventListener('pointerdown', event => {
+              if (this.touchPointerId !== null && event.pointerId !== this.touchPointerId) {
+                  event.preventDefault();
+                  return;
+              }
+              startTouch(event);
+          });
           renderer.domElement.addEventListener('pointercancel', cancelPointer);
           renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
           renderer.domElement.addEventListener('pointerup', event => {
@@ -27908,7 +27999,7 @@ void main() {
                   return this.finishTouch();
               (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
           });
-          const cancel = () => this.finishTouch('blur');
+          const cancel = () => this.finishTouch('cancel-all');
           window.addEventListener('blur', cancel);
           this.cleanup.push(() => window.removeEventListener('blur', cancel));
           renderer.domElement.addEventListener('mousedown', event => {
@@ -27934,25 +28025,8 @@ void main() {
                   if (mouseUpTime - mouseDownTime > thresholdTime) {
                       return;
                   }
-                  transformMode = transformMode === transformModes.disabled ? transformModes.translate :
-                      transformMode === transformModes.translate ? transformModes.rotate :
-                          transformModes.disabled;
-                  switch (transformMode) {
-                      case transformModes.disabled:
-                          transformControls.getHelper().visible = false;
-                          transformControls.enabled = false;
-                          break;
-                      case transformModes.translate:
-                          transformControls.getHelper().visible = true;
-                          transformControls.enabled = true;
-                          transformControls.setMode('translate');
-                          break;
-                      case transformModes.rotate:
-                          transformControls.getHelper().visible = true;
-                          transformControls.enabled = true;
-                          transformControls.setMode('rotate');
-                          break;
-                  }
+                  this.setSceneTool(this.sceneTool === 'disabled' ? 'translate' :
+                      this.sceneTool === 'translate' ? 'rotate' : 'disabled');
               }
               event.preventDefault();
           }, false);
@@ -28059,7 +28133,7 @@ void main() {
       finishTouch(reason = 'release') {
           var _a;
           const pointerId = this.touchPointerId;
-          if (pointerId === null && reason !== 'blur')
+          if (pointerId === null && reason !== 'cancel-all')
               return;
           if (pointerId !== null) {
               this.touchPointerId = null;
@@ -28074,6 +28148,7 @@ void main() {
       eject() {
           var _a;
           this.onTouch = this.onRelease = null;
+          this.cancelTransform();
           this.cancelTouch();
           (_a = this.domOverlay) === null || _a === void 0 ? void 0 : _a.dispose();
           this.domOverlay = null;
@@ -30859,6 +30934,9 @@ void main() {
           return nearest === Infinity ? null : Math.sqrt(nearest);
       }
   }
+  function hasUsableSurface(hall) {
+      return new RoomFrame(hall).meshes.some(surface => Array.from(surface.matrix).every(Number.isFinite) && surface.vertices.every(Number.isFinite));
+  }
   function releaseHall(hall) {
       hall.removeFromParent();
       const resources = new Set();
@@ -30925,10 +31003,10 @@ void main() {
           return raycaster.intersectObjects(roomMeshes(hall), false).map(hit => ({ ...hit,
               normal: hit.face.normal.clone().applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize() }));
       }
-      load(buffer) {
-          if (this.disposed)
-              return;
-          const generation = ++this.generation;
+      async load(buffer, mode = 'replace') {
+          if (this.disposed || (mode === 'initial' && this.asset))
+              return false;
+          const generation = mode === 'initial' ? this.generation : ++this.generation;
           const loader = new GLTFLoader();
           loader.register(parser => {
               parser.textureLoader = new TextureLoader(parser.options.manager)
@@ -30936,16 +31014,23 @@ void main() {
                   .setRequestHeader(parser.options.requestHeader);
               return { name: 'WEBXR_emulator_image_textures' };
           });
-          loader.parse(new Uint8Array(buffer).slice().buffer, '', gltf => {
-              if (generation !== this.generation)
-                  return releaseHall(gltf.scene);
-              if (this.asset)
-                  releaseHall(this.asset);
-              this.hall = gltf.scene;
-          }, error => {
-              if (generation === this.generation)
-                  console.error(error);
-          });
+          let gltf;
+          try {
+              gltf = await loader.parseAsync(new Uint8Array(buffer).slice().buffer, '');
+          }
+          catch (_a) {
+              return false;
+          }
+          if (!gltf.scene)
+              return false;
+          if (generation !== this.generation || (mode === 'initial' && !hasUsableSurface(gltf.scene))) {
+              releaseHall(gltf.scene);
+              return false;
+          }
+          if (this.asset)
+              releaseHall(this.asset);
+          this.hall = gltf.scene;
+          return true;
       }
       dispose() {
           this.disposed = true;
@@ -31104,6 +31189,20 @@ void main() {
   const DIV_Z_INDEX = '9999';
   const DEFAULT_RESOLUTION = { width: 1024, height: 2048 };
   const DEFAULT_DEVICE_SIZE = { width: 0.05, height: 0.1, depth: 0.005 };
+  const bufferLength$1 = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+  function isRoomBuffer(value) {
+      try {
+          const length = bufferLength$1.call(value);
+          if (length < 20)
+              return false;
+          const header = new DataView(value, 0, 20);
+          return header.getUint32(0, true) === 0x46546c67 && header.getUint32(4, true) === 2 &&
+              header.getUint32(8, true) === length && header.getUint32(16, true) === 0x4e4f534a;
+      }
+      catch (_a) {
+          return false;
+      }
+  }
   class EmulatedXRDevice extends DeviceAdapter {
       constructor(global, config = {}) {
           super(global);
@@ -31111,6 +31210,8 @@ void main() {
           this.domOverlayPreviewFlat = false;
           this.room = new VirtualRoom();
           this.roomFrame = null;
+          this.lastImmersiveId = 0;
+          this.sessionRevision = 0;
           this.sessions = new Map();
           this.modes = config.modes || DEFAULT_MODES;
           this.features = config.features || [];
@@ -31197,6 +31298,7 @@ void main() {
           this.sessions.set(session.id, session);
           if (immersive) {
               this.immersiveSession = session;
+              this.lastImmersiveId = session.id;
               session.input.setHidden(this.global.document.hidden);
               for (const input of this.gamepadInputSources)
                   input.active = !this.handheld;
@@ -31209,22 +31311,36 @@ void main() {
           if (mode === 'immersive-ar') {
               if (!this.arScene) {
                   this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
-                  this._requestVirtualRoomAsset();
+                  this.arScene.onSceneToolUpdate = () => this.publishSession();
                   this.arScene.onCameraPoseUpdate = (positionArray, quaternionArray) => {
                       this._updatePose(positionArray, quaternionArray);
                       this.arScene.updateCameraTransform(positionArray, quaternionArray);
                       this._notifyPoseUpdate();
                   };
                   this.arScene.onTabletPoseUpdate = (positionArray, quaternionArray) => {
+                      const active = this.immersiveSession;
+                      if (!active || active.ended || !active.ar)
+                          return;
+                      const pose = this.tabletPose(active);
+                      if (positionArray.every((value, i) => value === pose.position[i]) &&
+                          quaternionArray.every((value, i) => value === pose.orientation[i]))
+                          return;
                       this._updateInputPose(positionArray, quaternionArray, 1);
                       this.arScene.updateTabletTransform(positionArray, quaternionArray);
                       this._notifyInputPoseUpdate(1);
                   };
               }
-              this.arScene.updateCameraTransform(this.position, this.quaternion);
+              if (!this.room.hall) {
+                  this.pendingRoom = session.id;
+                  this.notify('webxr-virtual-room-request', { sessionId: session.id });
+              }
+              const camera = this.cameraPose(session);
+              this.arScene.updateCameraTransform(camera.position, camera.orientation);
               if (this.handheld) {
                   const scene = this.arScene;
-                  const tablet = this.gamepads[1].pose;
+                  if (scene.sceneTool !== 'translate')
+                      scene.setSceneTool('translate');
+                  const tablet = this.tabletPose(session);
                   scene.updateTabletTransform(tablet.position, tablet.orientation);
                   scene.onTouch = position => {
                       if (session.ended || this.global.document.hidden)
@@ -31238,7 +31354,7 @@ void main() {
                   };
                   scene.onRelease = reason => {
                       session.touching = false;
-                      if (reason === 'blur')
+                      if (reason === 'cancel-all')
                           session.input.cancelContacts();
                       else
                           session.input.release(reason === 'cancel');
@@ -31249,6 +31365,7 @@ void main() {
           if (immersive) {
               this.dispatchEvent('@@webxr-polyfill/vr-present-start', session.id);
               this._notifyEnterImmersive();
+              this.publishSession();
           }
           return Promise.resolve(session.id);
       }
@@ -31265,11 +31382,19 @@ void main() {
       cancelAnimationFrame(handle) {
           this.global.cancelAnimationFrame(handle);
       }
+      cameraPose(session) {
+          var _a;
+          return (_a = session.cameraPose) !== null && _a !== void 0 ? _a : { position: this.position, orientation: this.quaternion };
+      }
+      tabletPose(session) {
+          var _a;
+          return (_a = session.tabletPose) !== null && _a !== void 0 ? _a : this.gamepads[1].pose;
+      }
       sampleTouch(session, sampledView) {
           var _a;
           if (!session.touching)
               return;
-          const tablet = this.gamepads[1].pose, pointer = this.gamepads[0].pose;
+          const tablet = this.tabletPose(session), pointer = this.gamepads[0].pose;
           const view = sampledView !== null && sampledView !== void 0 ? sampledView : (_a = viewerMatrices(tablet.position, tablet.orientation, this.scale)) === null || _a === void 0 ? void 0 : _a.view;
           const contact = view && tabletCoordinates(view, pointer.position, pointer.orientation, this.deviceSize.width, this.deviceSize.height);
           if (contact === null || contact === void 0 ? void 0 : contact.touching)
@@ -31292,7 +31417,7 @@ void main() {
           var _a;
           const session = this.sessions.get(sessionId);
           const layer = session.baseLayer;
-          const viewer = this.handheld ? this.gamepads[1].pose : { position: this.position, orientation: this.quaternion };
+          const viewer = this.handheld ? this.tabletPose(session) : this.cameraPose(session);
           const mode = !session.immersive ? 'inline' : this.handheld ? 'mono' : 'stereo';
           const frame = sampleFrame(time, mode, viewer, this.scale, { ...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight });
           session.frame = frame;
@@ -31381,6 +31506,9 @@ void main() {
               if (session.baseLayer)
                   this._removeBaseLayerCanvasFromDiv(sessionId);
               if (session.ar && this.arScene) {
+                  this.pendingRoom = undefined;
+                  if (!this.room.hall)
+                      this.room.hall = null;
                   this.roomFrame = null;
                   this.arScene.eject();
                   this.arScene.releaseCanvas();
@@ -31398,6 +31526,7 @@ void main() {
               this.hitTestResultsForTransientInput.clear();
               this.dispatchEvent('@@webxr-polyfill/vr-present-end', sessionId);
               this._notifyLeaveImmersive();
+              this.publishSession();
           }
           this.sessions.delete(sessionId);
       }
@@ -31530,12 +31659,15 @@ void main() {
           this.global.dispatchEvent(new this.global.CustomEvent(type, { detail }));
       }
       _notifyPoseUpdate() {
+          this.publishSession();
           this.notify('device-pose', {
               position: this.position,
               quaternion: this.quaternion
           });
       }
       _notifyInputPoseUpdate(controllerIndex) {
+          if (this.handheld && controllerIndex === 1)
+              this.publishSession();
           const pose = this.gamepads[controllerIndex].pose;
           const objectName = controllerName(controllerIndex);
           this.notify('device-input-pose', {
@@ -31550,13 +31682,34 @@ void main() {
       _notifyLeaveImmersive() {
           this.notify('device-leave-immersive', {});
       }
-      _requestVirtualRoomAsset() {
-          this.notify('webxr-virtual-room-request', {});
+      notifySession(state) {
+          this.notify('device-session-state', { revision: ++this.sessionRevision, state });
+      }
+      publishSession() {
+          const session = this.immersiveSession;
+          if (!session || session.ended) {
+              this.notifySession({ mode: null, sessionId: this.lastImmersiveId });
+              return;
+          }
+          const sessionId = session.id;
+          const snapshot = ({ position, orientation }) => ({ position: Array.from(position), quaternion: Array.from(orientation) });
+          const camera = snapshot(this.cameraPose(session));
+          if (!this.handheld) {
+              this.notifySession({ sessionId, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
+                  handheld: false, device: camera, controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose)) });
+          }
+          else if (session.ar && this.arScene) {
+              this.notifySession({ sessionId, mode: 'immersive-ar', handheld: true,
+                  device: snapshot(this.tabletPose(session)), observer: camera,
+                  view: session.view, deviceTool: session.deviceTool, sceneTool: this.arScene.sceneTool });
+          }
       }
       _updateStereoEffect(enabled) {
           this.stereoEffectEnabled = enabled;
       }
       _updatePose(positionArray, quaternionArray) {
+          if (this.immersiveSession)
+              this.immersiveSession.cameraPose = undefined;
           for (let i = 0; i < 3; i++) {
               this.position[i] = positionArray[i];
           }
@@ -31568,6 +31721,8 @@ void main() {
           if (index >= this.gamepads.length) {
               return;
           }
+          if (this.handheld && index === 1 && this.immersiveSession)
+              this.immersiveSession.tabletPose = undefined;
           const gamepad = this.gamepads[index];
           const pose = gamepad.pose;
           for (let i = 0; i < 3; i++) {
@@ -31633,6 +31788,44 @@ void main() {
           }
       }
       _setupEventListeners() {
+          this.global.addEventListener('webxr-session-query', () => this.publishSession());
+          this.global.addEventListener('webxr-session-command', event => {
+              var _a, _b, _c;
+              const sessionId = (_a = event.detail) === null || _a === void 0 ? void 0 : _a.sessionId;
+              const command = readCommand((_b = event.detail) === null || _b === void 0 ? void 0 : _b.command);
+              const session = this.immersiveSession;
+              if (!session || session.ended || session.id !== sessionId || !command)
+                  return;
+              if (!this.handheld && !('target' in command && command.target === 'device'))
+                  return;
+              switch (command.kind) {
+                  case 'view':
+                      session.view = command.view;
+                      break;
+                  case 'device-tool':
+                      session.deviceTool = command.tool;
+                      break;
+                  case 'scene-tool':
+                      this.arScene.setSceneTool(command.tool);
+                      return;
+                  case 'reset':
+                  case 'pose': {
+                      const phone = this.handheld && command.target === 'device';
+                      const { position, quaternion } = command.kind === 'pose' ? command.pose :
+                          { position: phone ? [0, 1.6, -0.2] : DEFAULT_HEADSET_POSITION, quaternion: [0, 0, 0, 1] };
+                      if (phone) {
+                          session.tabletPose = { position: Array.from(position), orientation: Array.from(quaternion) };
+                          this.arScene.updateTabletTransform(position, quaternion);
+                      }
+                      else {
+                          session.cameraPose = { position: new Float32Array(position), orientation: new Float32Array(quaternion) };
+                          (_c = this.arScene) === null || _c === void 0 ? void 0 : _c.updateCameraTransform(position, quaternion);
+                      }
+                      break;
+                  }
+              }
+              this.publishSession();
+          });
           this.global.addEventListener('webxr-device', event => {
               const config = event.detail.deviceDefinition;
               for (const session of this.sessions.values()) {
@@ -31658,15 +31851,21 @@ void main() {
           });
           this.global.addEventListener('webxr-pose', event => {
               var _a;
-              const positionArray = event.detail.position;
-              const quaternionArray = event.detail.quaternion;
+              const pose = readPose(event.detail);
+              if (!pose)
+                  return;
+              const { position: positionArray, quaternion: quaternionArray } = pose;
               this._updatePose(positionArray, quaternionArray);
               (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.updateCameraTransform(positionArray, quaternionArray);
+              if (this.immersiveSession)
+                  this.publishSession();
           }, false);
           this.global.addEventListener('webxr-input-pose', event => {
               var _a, _b;
-              const positionArray = event.detail.position;
-              const quaternionArray = event.detail.quaternion;
+              const pose = readPose(event.detail);
+              if (!pose)
+                  return;
+              const { position: positionArray, quaternion: quaternionArray } = pose;
               const slot = controllerSlot(event.detail.objectName);
               if (slot < 0)
                   return;
@@ -31677,6 +31876,8 @@ void main() {
                   else
                       (_b = this.arScene) === null || _b === void 0 ? void 0 : _b.updateTabletTransform(positionArray, quaternionArray);
               }
+              if (this.immersiveSession && (!this.handheld || slot === 1))
+                  this.publishSession();
           });
           this.global.addEventListener('webxr-input-button', event => {
               if (this.handheld)
@@ -31689,16 +31890,22 @@ void main() {
           this.global.addEventListener('webxr-stereo-effect', event => {
               this._updateStereoEffect(event.detail.enabled);
           });
-          this.global.addEventListener('webxr-virtual-room-response', event => {
-              const virtualRoomAssetBuffer = event.detail.buffer;
-              if (this.arScene)
-                  this.room.load(virtualRoomAssetBuffer);
+          this.global.addEventListener('webxr-virtual-room-response', async (event) => {
+              var _a, _b, _c;
+              const { sessionId, buffer } = (_a = event.detail) !== null && _a !== void 0 ? _a : {};
+              if (!this.pendingRoom || sessionId !== this.pendingRoom || ((_b = this.immersiveSession) === null || _b === void 0 ? void 0 : _b.ended) ||
+                  ((_c = this.immersiveSession) === null || _c === void 0 ? void 0 : _c.id) !== sessionId || !isRoomBuffer(buffer))
+                  return;
+              if (await this.room.load(buffer, 'initial') && this.pendingRoom === sessionId)
+                  this.pendingRoom = undefined;
           });
       }
   }
   let SESSION_ID = 0;
   class Session {
       constructor(mode, enabledFeatures) {
+          this.view = 'scene';
+          this.deviceTool = 'touch';
           this.input = new SessionInput();
           this.matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1]);
           this.controllers = [];

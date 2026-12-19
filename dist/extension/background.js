@@ -1,16 +1,105 @@
 (function () {
     'use strict';
 
+    function isIndex(value) {
+        return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+    }
+    function isBridgeId(value) {
+        return typeof value === 'string' && /^[0-9a-f]{32}$/.test(value);
+    }
+    function record(value) {
+        return !!value && typeof value === 'object';
+    }
+    function vector(value, size) {
+        if (!Array.isArray(value) && !ArrayBuffer.isView(value))
+            return;
+        const input = value;
+        if (input.length !== size)
+            return;
+        const result = [];
+        for (let i = 0; i < size; i++) {
+            const n = input[i];
+            if (typeof n !== 'number' || !Number.isFinite(Math.fround(n)))
+                return;
+            result.push(n);
+        }
+        return result;
+    }
+    function validPose(position, quaternion) {
+        return Math.abs(Math.hypot(...quaternion) - 1) < 0.001 &&
+            Number.isFinite(Math.fround(2 * Math.hypot(...position)));
+    }
+    function readPose(value) {
+        if (!record(value))
+            return;
+        const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
+        if (!position || !quaternion || !validPose(position, quaternion) ||
+            !validPose(position.map(Math.fround), quaternion.map(Math.fround)))
+            return;
+        return { position, quaternion };
+    }
+    function isView(value) { return value === 'scene' || value === 'device'; }
+    function isDeviceTool(value) { return value === 'touch' || value === 'move'; }
+    function isSceneTool(value) { return value === 'translate' || value === 'rotate' || value === 'disabled'; }
+    function readCommand(value) {
+        if (!record(value))
+            return;
+        const { kind, view, tool, target } = value;
+        if (kind === 'view' && isView(view))
+            return { kind, view };
+        if (kind === 'device-tool' && isDeviceTool(tool))
+            return { kind, tool };
+        if (kind === 'scene-tool' && isSceneTool(tool))
+            return { kind, tool };
+        if (target !== 'device' && target !== 'observer')
+            return;
+        if (kind === 'reset')
+            return { kind, target };
+        if (kind === 'pose') {
+            const pose = readPose(value.pose);
+            if (pose)
+                return { kind, target, pose };
+        }
+    }
+    function readState(value) {
+        if (!record(value))
+            return;
+        const { sessionId, mode, handheld } = value;
+        if (!isIndex(sessionId))
+            return;
+        if (mode === null)
+            return { sessionId, mode };
+        if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr'))
+            return;
+        const device = readPose(value.device);
+        if (!device)
+            return;
+        if (handheld === false) {
+            const inputs = value.controllers;
+            if (!Array.isArray(inputs))
+                return;
+            const count = inputs.length;
+            if (!isIndex(count) || count > 2)
+                return;
+            const controllers = [];
+            for (let slot = 0; slot < count; slot++) {
+                const pose = readPose(inputs[slot]);
+                if (!pose)
+                    return;
+                controllers.push(pose);
+            }
+            return { sessionId, mode, handheld, device, controllers };
+        }
+        const { view, deviceTool, sceneTool } = value;
+        const observer = readPose(value.observer);
+        if (mode === 'immersive-ar' && handheld === true && observer &&
+            isView(view) && isDeviceTool(deviceTool) && isSceneTool(sceneTool)) {
+            return { sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool };
+        }
+    }
+
     function isRecord(value) {
         return typeof value === 'object' && value !== null;
-    }
-    function isVector(value, length) {
-        return (Array.isArray(value) || ArrayBuffer.isView(value)) &&
-            Array.from(value).length === length &&
-            Array.from(value).every(v => typeof v === 'number' && Number.isFinite(v));
-    }
-    function isPose(value) {
-        return isVector(value.position, 3) && isVector(value.quaternion, 4);
     }
     function isController(value) {
         return value === 'rightController' || value === 'leftController';
@@ -19,6 +108,9 @@
         if (!isRecord(value))
             return false;
         switch (value.action) {
+            case 'device-session-state':
+                return isBridgeId(value.requestId) && isBridgeId(value.documentId) &&
+                    isIndex(value.revision) && value.revision > 0 && !!readState(value.state);
             case 'webxr-startup':
             case 'device-enter-immersive':
             case 'device-leave-immersive': return true;
@@ -27,8 +119,8 @@
                 ['sessionId', 'sourceId'].every(key => Number.isSafeInteger(value[key]) && value[key] > 0) &&
                 ['duration', 'startDelay', 'strongMagnitude', 'weakMagnitude'].every(key => typeof value[key] === 'number' && Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= (key.endsWith('Magnitude') ? 1 : 5000)) &&
                 value.duration + value.startDelay <= 5000;
-            case 'device-pose': return isPose(value);
-            case 'device-input-pose': return isPose(value) && isController(value.objectName);
+            case 'device-pose': return !!readPose(value);
+            case 'device-input-pose': return !!readPose(value) && isController(value.objectName);
             default: return false;
         }
     }
@@ -36,9 +128,16 @@
         if (!isRecord(value))
             return false;
         switch (value.action) {
+            case 'webxr-session-query': return isBridgeId(value.requestId) && isIndex(value.tabId);
+            case 'webxr-session-command':
+                return isBridgeId(value.requestId) && isBridgeId(value.documentId) &&
+                    isIndex(value.tabId) && isIndex(value.frameId) && isIndex(value.sessionId) && value.sessionId > 0 &&
+                    !!readCommand(value.command);
             case 'webxr-device': return isRecord(value.deviceDefinition);
-            case 'webxr-pose': return isPose(value);
-            case 'webxr-input-pose': return isPose(value) && isController(value.objectName);
+            case 'webxr-pose':
+            case 'webxr-input-pose':
+                return (value.frameId === undefined || isIndex(value.frameId)) && !!readPose(value) &&
+                    (value.action === 'webxr-pose' || isController(value.objectName));
             case 'webxr-input-button': return isController(value.objectName) &&
                 typeof value.pressed === 'boolean' && Number.isInteger(value.buttonIndex) &&
                 value.buttonIndex >= 0;
@@ -49,24 +148,31 @@
     }
 
     chrome.runtime.onMessage.addListener((envelope, sender, respond) => {
-        var _a, _b;
+        var _a;
         if (sender.id !== chrome.runtime.id || !(envelope === null || envelope === void 0 ? void 0 : envelope.message))
             return;
         const message = envelope.message;
-        const complete = () => {
-            void chrome.runtime.lastError;
-            respond();
+        const complete = (delivered) => {
+            respond(!chrome.runtime.lastError && delivered === true);
         };
-        if (envelope.source === 'content' && ((_a = sender.tab) === null || _a === void 0 ? void 0 : _a.id) !== undefined && isDeviceMessage(message)) {
-            chrome.runtime.sendMessage({ source: 'background', message: { ...message, tabId: sender.tab.id, frameId: (_b = sender.frameId) !== null && _b !== void 0 ? _b : 0 } }, complete);
+        if (envelope.source === 'content' && isIndex((_a = sender.tab) === null || _a === void 0 ? void 0 : _a.id) && isIndex(sender.frameId) && isDeviceMessage(message)) {
+            chrome.runtime.sendMessage({ source: 'background', message: { ...message, tabId: sender.tab.id, frameId: sender.frameId } }, complete);
             return true;
         }
         if (envelope.source === 'panel' && !sender.tab &&
             sender.url === chrome.runtime.getURL('src/app/panel.html') &&
-            Number.isInteger(message.tabId) && isPanelMessage(message)) {
-            chrome.tabs.sendMessage(message.tabId, { source: 'background', message }, complete);
+            isIndex(message.tabId) && isPanelMessage(message)) {
+            const delivery = { source: 'background', message };
+            if (message.action === 'webxr-session-command' ||
+                ((message.action === 'webxr-pose' || message.action === 'webxr-input-pose') && message.frameId !== undefined)) {
+                chrome.tabs.sendMessage(message.tabId, delivery, { frameId: message.frameId }, complete);
+            }
+            else {
+                chrome.tabs.sendMessage(message.tabId, delivery, complete);
+            }
             return true;
         }
     });
+    chrome.runtime.sendMessage({ source: 'background', message: { action: 'webxr-router-ready' } }, () => { void chrome.runtime.lastError; });
 
 })();

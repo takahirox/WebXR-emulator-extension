@@ -302,6 +302,16 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
           check(order.join() === 'added,selectstart,selectend,removed' && events.every(item => item === exposed) &&
             !session.inputSources.length, 'blur cancels a queued release without completing the selection');
         });
+        reset();
+        touch(true);
+        const held = await next(() => session.inputSources[0]);
+        // Queue a release and a full tap before the next frame, with no pointer still captured.
+        touch(false); touch(true); touch(false);
+        session._device.arScene!.setSceneTool('rotate');
+        await next(() => {
+          check(order.join() === 'added,selectstart,selectend,removed' && events.every(item => item === held) &&
+            !session.inputSources.length, 'changing Scene tools cancels the queued release and discards the unseen tap');
+        });
         const device = session._device, local = await session.requestReferenceSpace('local');
         const viewerX = () => next(frame => frame.getViewerPose(local)!.transform.position.x);
         const observer = [...device.position], phone = [...device.gamepads[1].pose.position];

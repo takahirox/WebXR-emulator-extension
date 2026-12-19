@@ -1,3 +1,4 @@
+import type {SceneTool} from '../types/session-bridge';
 import {
   BoxGeometry,
   CanvasTexture,
@@ -31,7 +32,7 @@ const DEFAULT_POINTER_POSITION = [0, 1.6, -0.15];
 const dummyCanvasTexture = new CanvasTexture<HTMLCanvasElement | OffscreenCanvas>(document.createElement('canvas'));
 dummyCanvasTexture.colorSpace = SRGBColorSpace;
 const raycaster = new Raycaster();
-type TouchEnd = 'release' | 'cancel' | 'blur';
+type TouchEnd = 'release' | 'cancel' | 'cancel-all';
 
 export default class ARScene {
   renderer!: WebGLRenderer;
@@ -43,8 +44,12 @@ export default class ARScene {
   tabletCamera!: PerspectiveCamera;
   stereoEffectEnabled = true;
   domOverlay: DOMOverlay | null = null;
+  sceneTool: SceneTool = 'translate';
+  setSceneTool!: (tool: SceneTool) => void;
+  onSceneToolUpdate?: () => void;
   private disposed = false;
   private resetControls = () => {};
+  private cancelTransform = () => {};
   private cleanup: (() => void)[] = [];
   private readonly appTexture = {value: dummyCanvasTexture};
   private touchPointerId: number | null = null;
@@ -154,7 +159,13 @@ export default class ARScene {
     const transformControls = new TransformControls(camera, renderer.domElement);
     transformControls.setMode('translate');
     transformControls.attach(tablet);
-    transformControls.addEventListener('change', () => {
+    let transformPointerId: number | null = null;
+    canvas.addEventListener('pointerdown', event => {
+      if (event.button === 0 && !transformControls.dragging) transformPointerId = event.pointerId;
+    }, true);
+    // Hover and tool switches also fire 'change'. Only an object edit should
+    // publish the phone pose to the panel's shared startup transform.
+    transformControls.addEventListener('objectChange', () => {
       if (this.onTabletPoseUpdate) {
         this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
       }
@@ -163,7 +174,8 @@ export default class ARScene {
       cameraControls.enabled = false;
     });
     transformControls.addEventListener('mouseUp', () => {
-      cameraControls.enabled = true;
+      transformPointerId = null;
+      cameraControls.enabled = this.touchPointerId === null;
     });
     scene.add(transformControls.getHelper());
     if (!this.handheld) {
@@ -182,12 +194,26 @@ export default class ARScene {
     const targetObjects = [screen, tablet];
 
     let mouseDownTime: number | null = null;
-    const transformModes = {
-      disabled: 0,
-      translate: 1,
-      rotate: 2
+    this.cancelTransform = () => {
+      mouseDownTime = null;
+      if (!transformControls.dragging) return;
+      // Disabled or detached controls miss pointerup. End the drag without
+      // undoing edits, then reconnect to remove Three's drag-only move listener.
+      if (transformPointerId !== null && transformPointerId !== this.touchPointerId &&
+          canvas.hasPointerCapture(transformPointerId)) canvas.releasePointerCapture(transformPointerId);
+      transformControls.pointerUp(null);
+      transformControls.connect(canvas);
     };
-    let transformMode = transformModes.translate;
+    this.setSceneTool = tool => {
+      if (tool !== this.sceneTool) {
+        this.cancelTransform();
+        this.finishTouch('cancel-all');
+      }
+      this.sceneTool = tool;
+      transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
+      if (tool !== 'disabled') transformControls.setMode(tool);
+      this.onSceneToolUpdate?.();
+    };
 
     const raycast = (event: MouseEvent) => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -214,7 +240,14 @@ export default class ARScene {
     const cancelPointer = (event: PointerEvent) => {
       if (event.pointerId === this.touchPointerId) this.cancelTouch();
     };
-    renderer.domElement.addEventListener('pointerdown', startTouch);
+    renderer.domElement.addEventListener('pointerdown', event => {
+      // A second pointer's compatibility mouse click would switch tools and cancel the held touch.
+      if (this.touchPointerId !== null && event.pointerId !== this.touchPointerId) {
+        event.preventDefault();
+        return;
+      }
+      startTouch(event);
+    });
     renderer.domElement.addEventListener('pointercancel', cancelPointer);
     renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
     renderer.domElement.addEventListener('pointerup', event => {
@@ -230,7 +263,7 @@ export default class ARScene {
       if (hit?.object !== screen) return this.finishTouch();
       this.onTouch?.(hit.point.toArray());
     });
-    const cancel = () => this.finishTouch('blur');
+    const cancel = () => this.finishTouch('cancel-all');
     window.addEventListener('blur', cancel);
     this.cleanup.push(() => window.removeEventListener('blur', cancel));
 
@@ -258,25 +291,8 @@ export default class ARScene {
         if (mouseUpTime - mouseDownTime > thresholdTime) {
           return;
         }
-        transformMode = transformMode === transformModes.disabled ? transformModes.translate :
-                        transformMode === transformModes.translate ? transformModes.rotate :
-                        transformModes.disabled;
-        switch (transformMode) {
-          case transformModes.disabled:
-            transformControls.getHelper().visible = false;
-            transformControls.enabled = false;
-            break;
-          case transformModes.translate:
-            transformControls.getHelper().visible = true;
-            transformControls.enabled = true;
-            transformControls.setMode('translate');
-            break;
-          case transformModes.rotate:
-            transformControls.getHelper().visible = true; // just in case
-            transformControls.enabled = true; // just in case
-            transformControls.setMode('rotate');
-            break;
-        }
+        this.setSceneTool(this.sceneTool === 'disabled' ? 'translate' :
+          this.sceneTool === 'translate' ? 'rotate' : 'disabled');
       }
       event.preventDefault();
     }, false);
@@ -402,8 +418,8 @@ export default class ARScene {
 
   private finishTouch(reason: TouchEnd = 'release') {
     const pointerId = this.touchPointerId;
-    // Blur also cancels releases queued since the last frame, after pointerup.
-    if (pointerId === null && reason !== 'blur') return;
+    // Blur and tool changes also cancel releases queued since the last frame, after pointerup.
+    if (pointerId === null && reason !== 'cancel-all') return;
     if (pointerId !== null) {
       // Leaving the screen can finish a selection before pointerup. Clear
       // ownership first so lostpointercapture cannot cancel it.
@@ -419,6 +435,7 @@ export default class ARScene {
 
   eject() {
     this.onTouch = this.onRelease = null;
+    this.cancelTransform();
     this.cancelTouch();
     this.domOverlay?.dispose(); this.domOverlay = null;
     const element = this.renderer.domElement;

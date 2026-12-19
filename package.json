@@ -10,6 +10,7 @@
     "test:wpt": "tsx tests/wpt.ts",
     "test:samples": "tsx tests/samples.ts",
     "test:simulation": "tsx --test tests/simulation.ts",
+    "test:session-bridge": "tsx --test tests/session-bridge.ts",
     "test:view-math": "tsx --test tests/view-math.ts",
     "test:environment": "tsx --test tests/environment.ts tests/room-frame.ts tests/play-area.ts",
     "test:firefox": "tsx tests/firefox.ts",
