@@ -602,15 +602,15 @@ export default class EmulatedXRDevice extends XRDevice {
       return;
     }
     const sessionId = session.id;
-    const {position, orientation} = this.cameraPose(session);
-    const camera = {position: Array.from(position), quaternion: Array.from(orientation)};
+    const snapshot = ({position, orientation}: PoseSample) =>
+      ({position: Array.from(position), quaternion: Array.from(orientation)});
+    const camera = snapshot(this.cameraPose(session));
     if (!this.handheld) {
       this.notifySession({sessionId, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
-        handheld: false, device: camera});
+        handheld: false, device: camera, controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose))});
     } else if (session.ar && this.arScene) {
-      const phone = this.tabletPose(session);
       this.notifySession({sessionId, mode: 'immersive-ar', handheld: true,
-        device: {position: Array.from(phone.position), quaternion: Array.from(phone.orientation)}, observer: camera,
+        device: snapshot(this.tabletPose(session)), observer: camera,
         view: session.view, deviceTool: session.deviceTool, sceneTool: this.arScene.sceneTool});
     }
   }
@@ -774,11 +774,9 @@ export default class EmulatedXRDevice extends XRDevice {
       this._updateInputPose(positionArray, quaternionArray, slot);
       if (this.handheld) {
         if (slot === 0) this.arScene?.updatePointerTransform(positionArray, quaternionArray);
-        else {
-          this.arScene?.updateTabletTransform(positionArray, quaternionArray);
-          if (this.immersiveSession) this.publishSession();
-        }
+        else this.arScene?.updateTabletTransform(positionArray, quaternionArray);
       }
+      if (this.immersiveSession && (!this.handheld || slot === 1)) this.publishSession();
     });
 
     this.global.addEventListener('webxr-input-button', event => {

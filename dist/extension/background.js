@@ -25,13 +25,16 @@
         }
         return result;
     }
+    function validPose(position, quaternion) {
+        return Math.abs(Math.hypot(...quaternion) - 1) < 0.001 &&
+            Number.isFinite(Math.fround(2 * Math.hypot(...position)));
+    }
     function readPose(value) {
         if (!record(value))
             return;
         const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
-        if (!position || !quaternion || Math.abs(Math.hypot(...quaternion) - 1) >= 0.001)
-            return;
-        if (!Number.isFinite(Math.fround(2 * Math.hypot(...position))))
+        if (!position || !quaternion || !validPose(position, quaternion) ||
+            !validPose(position.map(Math.fround), quaternion.map(Math.fround)))
             return;
         return { position, quaternion };
     }
@@ -71,8 +74,22 @@
         const device = readPose(value.device);
         if (!device)
             return;
-        if (handheld === false)
-            return { sessionId, mode, handheld, device };
+        if (handheld === false) {
+            const inputs = value.controllers;
+            if (!Array.isArray(inputs))
+                return;
+            const count = inputs.length;
+            if (!isIndex(count) || count > 2)
+                return;
+            const controllers = [];
+            for (let slot = 0; slot < count; slot++) {
+                const pose = readPose(inputs[slot]);
+                if (!pose)
+                    return;
+                controllers.push(pose);
+            }
+            return { sessionId, mode, handheld, device, controllers };
+        }
         const { view, deviceTool, sceneTool } = value;
         const observer = readPose(value.observer);
         if (mode === 'immersive-ar' && handheld === true && observer &&

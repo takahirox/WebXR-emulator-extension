@@ -23,13 +23,25 @@ test('project only bounded commands and plain finite state, ignoring page routin
   }
   for (const bad of [null, {}, {position: [1, 2]}, {position: [0, 0, '0']}, {position: [NaN, 0, 0]},
     {position: [3e38, 3e38, 0], quaternion: [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)]},
-    {position: [1e300, 2, 3]}, {quaternion: [0, 0, 0, 0]}, {quaternion: [0, Infinity, 0, 1]}]) {
+    {position: [1e300, 2, 3]}, {quaternion: [0, 0, 0, 0]}, {quaternion: [0, Infinity, 0, 1]},
+    {quaternion: [0, 0, 0, 1.00099999]}]) {
     const invalid = bad && Object.keys(bad).length ? {...pose, ...bad} : bad;
     assert.equal(readCommand({kind: 'pose', target: 'device', pose: invalid}), undefined);
     assert.equal(isDeviceMessage({...status, state: {...state, observer: invalid}}), false);
   }
   for (const invalid of [{mode: 'inline'}, {sessionId: 0}, {view: 'bad'}, {deviceTool: 7}, {sceneTool: 'move'}]) {
     assert.equal(readState({...state, ...invalid}), undefined);
+  }
+});
+
+test('headset status snapshots at most two validated controller poses in slot order', () => {
+  const headset = {sessionId: 1, mode: 'immersive-vr', handheld: false, device: pose};
+  const right = {...pose, position: [0.75, 1.5, -1]}, left = {...pose, position: [-0.625, 1.5, -1]};
+  const controllers = [right, left];
+  controllers[Symbol.iterator] = () => { throw Error('unexpected iterator'); };
+  assert.deepEqual(readState({...headset, controllers}), {...headset, controllers: [right, left]});
+  for (const invalid of [undefined, {}, [pose, pose, pose], [null, pose], [pose, {...pose, position: [NaN, 0, 0]}]]) {
+    assert.equal(readState({...headset, controllers: invalid}), undefined);
   }
 });
 

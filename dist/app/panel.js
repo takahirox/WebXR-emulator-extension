@@ -28324,13 +28324,16 @@ void main() {
 	    }
 	    return result;
 	}
+	function validPose(position, quaternion) {
+	    return Math.abs(Math.hypot(...quaternion) - 1) < 0.001 &&
+	        Number.isFinite(Math.fround(2 * Math.hypot(...position)));
+	}
 	function readPose(value) {
 	    if (!record(value))
 	        return;
 	    const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
-	    if (!position || !quaternion || Math.abs(Math.hypot(...quaternion) - 1) >= 0.001)
-	        return;
-	    if (!Number.isFinite(Math.fround(2 * Math.hypot(...position))))
+	    if (!position || !quaternion || !validPose(position, quaternion) ||
+	        !validPose(position.map(Math.fround), quaternion.map(Math.fround)))
 	        return;
 	    return { position, quaternion };
 	}
@@ -28370,8 +28373,22 @@ void main() {
 	    const device = readPose(value.device);
 	    if (!device)
 	        return;
-	    if (handheld === false)
-	        return { sessionId, mode, handheld, device };
+	    if (handheld === false) {
+	        const inputs = value.controllers;
+	        if (!Array.isArray(inputs))
+	            return;
+	        const count = inputs.length;
+	        if (!isIndex(count) || count > 2)
+	            return;
+	        const controllers = [];
+	        for (let slot = 0; slot < count; slot++) {
+	            const pose = readPose(inputs[slot]);
+	            if (!pose)
+	                return;
+	            controllers.push(pose);
+	        }
+	        return { sessionId, mode, handheld, device, controllers };
+	    }
 	    const { view, deviceTool, sceneTool } = value;
 	    const observer = readPose(value.observer);
 	    if (mode === 'immersive-ar' && handheld === true && observer &&
@@ -28816,7 +28833,7 @@ void main() {
 	    if (!restoredSession)
 	        return;
 	    restoredSession = undefined;
-	    for (const key of [DEVICE.HEADSET, DEVICE.LEFT_CONTROLLER]) {
+	    for (const key in assetNodes) {
 	        const node = assetNodes[key];
 	        if (!node)
 	            continue;
@@ -28849,12 +28866,21 @@ void main() {
 	        restorePose(headset, camera);
 	        updateHeadsetPropertyComponent();
 	    }
-	    const phone = assetNodes[DEVICE.LEFT_CONTROLLER];
-	    if (state.handheld && phone) {
-	        restorePose(phone, state.device);
-	        updateControllerPropertyComponent(DEVICE.LEFT_CONTROLLER);
+	    const poses = state.handheld ? [undefined, state.device] : state.controllers;
+	    let ready = !!headset;
+	    for (const [slot, pose] of poses.entries()) {
+	        if (!pose)
+	            continue;
+	        const key = slot === 0 ? DEVICE.RIGHT_CONTROLLER : DEVICE.LEFT_CONTROLLER;
+	        const node = assetNodes[key];
+	        if (!node) {
+	            ready = false;
+	            continue;
+	        }
+	        restorePose(node, pose);
+	        updateControllerPropertyComponent(key);
 	    }
-	    if (headset && (!state.handheld || phone))
+	    if (ready)
 	        restoringPanel = false;
 	    render();
 	}

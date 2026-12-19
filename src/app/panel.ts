@@ -397,7 +397,7 @@ let restoredSession: string | undefined;
 function clearRestoredPoses() {
   if (!restoredSession) return;
   restoredSession = undefined;
-  for (const key of [DEVICE.HEADSET, DEVICE.LEFT_CONTROLLER]) {
+  for (const key in assetNodes) {
     const node = assetNodes[key];
     if (!node) continue;
     const {startup, displayed} = panelPoses.get(node)!;
@@ -427,12 +427,22 @@ function restoreSessionPoses() {
     restorePose(headset, camera);
     updateHeadsetPropertyComponent();
   }
-  const phone = assetNodes[DEVICE.LEFT_CONTROLLER];
-  if (state.handheld && phone) {
-    restorePose(phone, state.device);
-    updateControllerPropertyComponent(DEVICE.LEFT_CONTROLLER);
+  // Slots are right then left. On handheld the left slot is the phone,
+  // and the transient touch pointer is not a restored pose.
+  const poses = state.handheld ? [undefined, state.device] : state.controllers;
+  let ready = !!headset;
+  for (const [slot, pose] of poses.entries()) {
+    if (!pose) continue;
+    const key = slot === 0 ? DEVICE.RIGHT_CONTROLLER : DEVICE.LEFT_CONTROLLER;
+    const node = assetNodes[key];
+    if (!node) {
+      ready = false;
+      continue;
+    }
+    restorePose(node, pose);
+    updateControllerPropertyComponent(key);
   }
-  if (headset && (!state.handheld || phone)) restoringPanel = false;
+  if (ready) restoringPanel = false;
   render();
 }
 
