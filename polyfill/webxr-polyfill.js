@@ -26578,8 +26578,9 @@ void main() {
               contact.end = 'cancel';
       }
       button(slot, action, pressed) {
+          var _a;
           if (!this.hidden)
-              this.buttons.push({ slot, action, pressed });
+              this.buttons.push({ slot, sourceId: (_a = this.controllers.get(slot)) === null || _a === void 0 ? void 0 : _a.id, action, pressed });
       }
       sampleControllers(active) {
           var _a;
@@ -26607,9 +26608,9 @@ void main() {
               this.held.clear();
               this.cancelHeld = false;
           }
-          for (const { slot, action, pressed } of buttons) {
+          for (const { slot, sourceId, action, pressed } of buttons) {
               const source = next.get(slot);
-              if (!source)
+              if (!source || (sourceId !== undefined && source.id !== sourceId))
                   continue;
               const held = (_a = this.held.get(source.id)) !== null && _a !== void 0 ? _a : new Set();
               if (pressed === held.has(action))
