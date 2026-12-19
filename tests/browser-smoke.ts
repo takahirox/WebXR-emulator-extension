@@ -558,6 +558,18 @@ try {
   await nextPhoneFrame();
   assert.deepEqual(await page.evaluate(offset => (window as unknown as SmokeWindow).smoke.state.eventOrder.slice(offset), offset),
     ['added', 'selectstart', 'select', 'selectend', 'removed'], 'outside release completes once before re-entry');
+  const moveOffset = await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.eventOrder.length);
+  await page.mouse.down({button: 'right'});
+  await nextPhoneFrame();
+  assert(await capture.evaluate(read => read().mouseCaptured), 'phone captures before moving off the screen');
+  await page.mouse.move(canvasBox.x + canvasBox.width * 0.1, phonePoint.y);
+  await nextPhoneFrame();
+  assert.equal(await capture.evaluate(read => read().mouseCaptured), false, 'leaving the phone releases capture while the button is held');
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await page.mouse.up({button: 'right'});
+  await nextPhoneFrame();
+  assert.deepEqual(await page.evaluate(offset => (window as unknown as SmokeWindow).smoke.state.eventOrder.slice(offset), moveOffset),
+    ['added', 'selectstart', 'select', 'selectend', 'removed'], 'blur and mouseup after leaving the phone do not repeat the selection');
   await setPhoneGizmo(true);
   await capture.dispose();
   await page.screenshot({path: path.join(root, 'test-results/ar.png')});

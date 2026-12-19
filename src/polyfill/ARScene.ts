@@ -411,10 +411,11 @@ export default class ARScene {
     // Blur also cancels releases queued since the last frame, after pointerup.
     if (pointerId === null && reason !== 'blur') return;
     if (pointerId !== null) {
-      // Clear ownership before releasing capture so lostpointercapture is harmless.
+      // Leaving the screen can finish a selection before pointerup. Clear
+      // ownership first so lostpointercapture cannot cancel it.
       this.touchPointerId = null;
       const canvas = this.renderer.domElement;
-      if (reason !== 'release' && canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
+      if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
       this.resetControls();
     }
     this.onRelease?.(reason);

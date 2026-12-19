@@ -30674,7 +30674,7 @@ void main() {
           if (pointerId !== null) {
               this.touchPointerId = null;
               const canvas = this.renderer.domElement;
-              if (reason !== 'release' && canvas.hasPointerCapture(pointerId))
+              if (canvas.hasPointerCapture(pointerId))
                   canvas.releasePointerCapture(pointerId);
               this.resetControls();
           }
@@ -31993,9 +31993,15 @@ void main() {
           });
   }
 
+  var __classPrivateFieldGet = (undefined && undefined.__classPrivateFieldGet) || function (receiver, state, kind, f) {
+      if (kind === "a" && !f) throw new TypeError("Private accessor was defined without a getter");
+      if (typeof state === "function" ? receiver !== state || !f : !state.has(receiver)) throw new TypeError("Cannot read private member from an object whose class did not declare it");
+      return kind === "m" ? f : kind === "a" ? f.call(receiver) : f ? f.value : state.get(receiver);
+  };
   let nextHapticSource = 0;
   const documentWindow = Object.getOwnPropertyDescriptor(Document.prototype, 'defaultView').get;
   function createRuntime(document, bindings) {
+      var _XRSession_instances, _XRSession_deliverInput;
       const window = documentWindow.call(document);
       if (!window)
           throw new globalThis.TypeError('Expected an active document.');
@@ -32191,6 +32197,7 @@ void main() {
           constructor(_device, _mode, _id, enabled, onShutdown, token = undefined) {
               requireRuntimeAllocation(token);
               super();
+              _XRSession_instances.add(this);
               this._device = _device;
               this._mode = _mode;
               this._id = _id;
@@ -32252,7 +32259,7 @@ void main() {
                       depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_e = this.renderState.inlineVerticalFieldOfView) !== null && _e !== void 0 ? _e : Math.PI / 2 });
                   this._viewer._update();
                   for (const step of steps) {
-                      this.deliverInput(step, time);
+                      __classPrivateFieldGet(this, _XRSession_instances, "m", _XRSession_deliverInput).call(this, step, time);
                       if (this.ended)
                           return;
                   }
@@ -32580,47 +32587,47 @@ void main() {
                   frame._active = false;
               }
           }
-          deliverInput(step, time) {
-              const removed = [], added = [];
-              for (const id of step.retired) {
-                  const source = this.inputWrappers.get(id);
-                  this.inputWrappers.delete(id);
-                  source._retire();
-                  if (this.ended)
-                      return;
-                  removed.push(source);
-              }
-              const next = step.sources.map(({ id, raw }) => {
-                  let source = this.inputWrappers.get(id);
-                  if (!source) {
-                      source = new XRInputSource(this, raw, runtimeAllocation);
-                      this.inputWrappers.set(id, source);
-                      added.push(source);
-                  }
-                  return source;
-              });
-              this.sources = Object.freeze(next);
-              for (const source of next)
-                  source._updatePose();
-              if (added.length || removed.length)
-                  this._emit(new XRInputSourcesChangeEvent('inputsourceschange', { session: this, added, removed }));
-              for (const { id, action, phase } of step.actions) {
-                  if (this.ended)
-                      return;
-                  const source = this.inputWrappers.get(id);
-                  if (phase === 'complete')
-                      this.emitInput(action, source, time);
-                  this.emitInput(action + (phase === 'start' ? 'start' : 'end'), source, time);
-              }
-              if (this.ended || step.retireAfterActions === undefined)
-                  return;
-              const source = this.inputWrappers.get(step.retireAfterActions);
-              this.inputWrappers.delete(step.retireAfterActions);
-              this.sources = Object.freeze(next.filter(item => item !== source));
-              source._retire();
-              this._emit(new XRInputSourcesChangeEvent('inputsourceschange', { session: this, added: [], removed: [source] }));
-          }
       }
+      _XRSession_instances = new WeakSet(), _XRSession_deliverInput = function _XRSession_deliverInput(step, time) {
+          const removed = [], added = [];
+          for (const id of step.retired) {
+              const source = this.inputWrappers.get(id);
+              this.inputWrappers.delete(id);
+              source._retire();
+              if (this.ended)
+                  return;
+              removed.push(source);
+          }
+          const next = step.sources.map(({ id, raw }) => {
+              let source = this.inputWrappers.get(id);
+              if (!source) {
+                  source = new XRInputSource(this, raw, runtimeAllocation);
+                  this.inputWrappers.set(id, source);
+                  added.push(source);
+              }
+              return source;
+          });
+          this.sources = Object.freeze(next);
+          for (const source of next)
+              source._updatePose();
+          if (added.length || removed.length)
+              this._emit(new XRInputSourcesChangeEvent('inputsourceschange', { session: this, added, removed }));
+          for (const { id, action, phase } of step.actions) {
+              if (this.ended)
+                  return;
+              const source = this.inputWrappers.get(id);
+              if (phase === 'complete')
+                  this.emitInput(action, source, time);
+              this.emitInput(action + (phase === 'start' ? 'start' : 'end'), source, time);
+          }
+          if (this.ended || step.retireAfterActions === undefined)
+              return;
+          const source = this.inputWrappers.get(step.retireAfterActions);
+          this.inputWrappers.delete(step.retireAfterActions);
+          this.sources = Object.freeze(next.filter(item => item !== source));
+          source._retire();
+          this._emit(new XRInputSourcesChangeEvent('inputsourceschange', { session: this, added: [], removed: [source] }));
+      };
       Object.freeze(XRSession);
       class XRFrame extends FrameBase {
           constructor(session, predictedDisplayTime, _animation, token) {
