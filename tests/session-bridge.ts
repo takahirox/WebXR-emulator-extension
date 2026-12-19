@@ -22,6 +22,7 @@ test('project only bounded commands and plain finite state, ignoring page routin
     assert.equal(readCommand(bad), undefined);
   }
   for (const bad of [null, {}, {position: [1, 2]}, {position: [0, 0, '0']}, {position: [NaN, 0, 0]},
+    {position: [3e38, 3e38, 0], quaternion: [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)]},
     {position: [1e300, 2, 3]}, {quaternion: [0, 0, 0, 0]}, {quaternion: [0, Infinity, 0, 1]}]) {
     const invalid = bad && Object.keys(bad).length ? {...pose, ...bad} : bad;
     assert.equal(readCommand({kind: 'pose', target: 'device', pose: invalid}), undefined);

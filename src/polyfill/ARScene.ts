@@ -158,7 +158,9 @@ export default class ARScene {
     const transformControls = new TransformControls(camera, renderer.domElement);
     transformControls.setMode('translate');
     transformControls.attach(tablet);
-    transformControls.addEventListener('change', () => {
+    // Hover and tool switches also fire 'change'. Only an object edit should
+    // publish the phone pose to the panel's shared startup transform.
+    transformControls.addEventListener('objectChange', () => {
       if (this.onTabletPoseUpdate) {
         this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
       }

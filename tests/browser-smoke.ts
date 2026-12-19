@@ -313,26 +313,40 @@ try {
       }});
     }, {route, command});
   const frameURLs = [`${origin}/frame`, `http://localhost:${address.port}/frame`];
-  await page.evaluate((urls: string[]) => {
+  const addFrames = (urls: string[]) => page.evaluate(urls => {
     for (const url of urls) {
       const frame = document.createElement('iframe');
       frame.src = url;
       frame.allow = 'xr-spatial-tracking';
       document.body.appendChild(frame);
     }
-  }, frameURLs);
+  }, urls);
+  await addFrames(frameURLs);
   await eventually(async () => page.frames().filter(frame => frameURLs.includes(frame.url())).length, count => count === 2, 'both frames loaded');
   const [firstFrame, secondFrame] = page.frames().filter(frame => frame !== page.mainFrame());
-  const startFrame = async (frame: typeof firstFrame) => {
+  const startFrame = async (frame: typeof firstFrame, mode: 'immersive-vr' | 'immersive-ar' = 'immersive-vr') => {
     await frame.waitForFunction(() => !!(window as unknown as SmokeWindow).smoke);
     assert.equal(await frame.evaluate(() => { const state = (window as unknown as SmokeWindow).smoke.state; return state.synchronousXR && state.synchronousGlobals && state.overridesNativeXR; }), true);
-    await frame.evaluate(() => {
+    await frame.evaluate(mode => {
       window.addEventListener('device-enter-immersive', () => {
-        window.addEventListener('webxr-pose', () => { document.body.dataset.poseReceived = 'yes'; }, {once: true});
+        const smoke = (window as unknown as SmokeWindow).smoke;
+        if (mode === 'immersive-vr') {
+          window.addEventListener('webxr-pose', () => {
+            document.body.dataset.poseFrame = String(smoke.state.frames);
+          }, {once: true});
+        } else {
+          const controller = new AbortController();
+          window.addEventListener('webxr-input-pose', event => {
+            if (event.detail.objectName !== 'leftController') return;
+            document.body.dataset.poseFrame = String(smoke.state.frames);
+            controller.abort();
+          }, {signal: controller.signal});
+        }
       }, {once: true});
-      return (window as unknown as SmokeWindow).smoke.start('immersive-vr');
-    });
-    await frame.waitForFunction(() => document.body.dataset.poseReceived && (window as unknown as SmokeWindow).smoke.state.frames > 2);
+      return (window as unknown as SmokeWindow).smoke.start(mode);
+    }, mode);
+    await frame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.frames >
+      Math.max(2, Number(document.body.dataset.poseFrame)));
   };
   await startFrame(firstFrame);
   const firstReplies = await eventually(readStatuses, replies => replies.some(r => r.state.mode && r.frameId), 'first live frame');
@@ -340,6 +354,21 @@ try {
   const move: SessionCommand = {kind: 'pose', target: 'device', pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}};
   assert.equal(await sendCommand(firstRoute, move), true);
   await firstFrame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === 0.125);
+  // Exercise MAIN validation directly. Every component fits in a float, but
+  // the inverse rotation would combine the two large translations into -Infinity.
+  const beforeOverflow = await firstFrame.evaluate(sessionId => {
+    const {frames, viewerPosition, views} = (window as unknown as SmokeWindow).smoke.state;
+    const pose = {position: [3e38, 3e38, 0], quaternion: [0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)]};
+    window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+      sessionId, command: {kind: 'pose', target: 'device', pose}
+    }}));
+    return {frames, viewerPosition, views};
+  }, firstRoute.state.sessionId);
+  assert.equal(beforeOverflow.views.length, 2);
+  await firstFrame.waitForFunction(n => (window as unknown as SmokeWindow).smoke.state.frames > n, beforeOverflow.frames);
+  const afterOverflow = await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state);
+  assert.deepEqual(afterOverflow.viewerPosition, beforeOverflow.viewerPosition);
+  assert.deepEqual(afterOverflow.views, beforeOverflow.views);
   await panel.evaluate(() => { location.reload(); });
   await eventually(() => panel.evaluate(() => document.querySelector('#headsetPosition')?.textContent),
     value => value === '0.13 1.60 0.00', 'reopened panel restores the first viewer pose');
@@ -671,7 +700,7 @@ try {
       if (!controls?.object || controls.getHelper() !== object) return;
       controls.object.position.set(0.025, 1.63, -0.2);
       controls.object.rotation.y = 0.1;
-      controls.dispatchEvent({type: 'change'});
+      controls.dispatchEvent({type: 'objectChange'});
     });
   });
   await page.waitForFunction(() => Math.abs((window as unknown as SmokeWindow).smoke.state.viewerPosition[0] - 0.025) < 0.001);
@@ -700,6 +729,28 @@ try {
   // The selected AR device must also be restored in the reloaded document.
   await page.evaluate(() => (window as unknown as SmokeWindow).smoke.start('immersive-ar'));
   await page.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.hits > 0);
+  console.log('Checking Android scene tool changes keep the phone pose local to the selected frame');
+  await observeStatuses();
+  await page.evaluate(() => { window.dispatchEvent(new CustomEvent('webxr-session-query')); });
+  const phoneReplies = await eventually(readStatuses, replies => replies.some(r => r.frameId === 0 &&
+    r.state.mode && r.state.handheld), 'live phone route');
+  const phoneRoute = phoneReplies.reverse().find(r => r.frameId === 0 && r.state.mode)!;
+  assert(phoneRoute.state.mode && phoneRoute.state.handheld && phoneRoute.state.sceneTool === 'translate');
+  assert.equal(await sendCommand(phoneRoute, {...move, pose: {...move.pose, position: [0.125, 1.6, -0.2]}}), true);
+  await page.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === 0.125);
+  assert.equal(await sendCommand(phoneRoute, {kind: 'scene-tool', tool: 'rotate'}), true);
+  await eventually(readStatuses, replies => replies.some(r => r.frameId === 0 && r.state.mode &&
+    r.state.handheld && r.state.sceneTool === 'rotate'), 'phone rotation tool selected');
+  const [phoneSibling] = await Promise.all([
+    page.waitForEvent('framenavigated', frame => frame.url() === frameURLs[0]),
+    addFrames([frameURLs[0]])
+  ]);
+  await startFrame(phoneSibling, 'immersive-ar');
+  assert.equal(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]), 0.125);
+  assert.equal(await phoneSibling.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]),
+    0, 'switching the scene tool must not replace the shared startup pose');
+  await phoneSibling.evaluate(() => (window as unknown as SmokeWindow).smoke.stop());
+  await page.evaluate(() => document.querySelector('iframe')!.remove());
   // Replace an active phone presentation with Quest MR, exercising renderer disposal.
   await panel.evaluate(() => {
     const device = document.querySelector('#deviceSelect') as HTMLSelectElement;

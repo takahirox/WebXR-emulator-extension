@@ -3114,8 +3114,11 @@ function WebXRPolyfillInjection() {
       if (!record(value))
           return;
       const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
-      if (position && quaternion && Math.abs(Math.hypot(...quaternion) - 1) < 0.001)
-          return { position, quaternion };
+      if (!position || !quaternion || Math.abs(Math.hypot(...quaternion) - 1) >= 0.001)
+          return;
+      if (!Number.isFinite(Math.fround(2 * Math.hypot(...position))))
+          return;
+      return { position, quaternion };
   }
   function isView(value) { return value === 'scene' || value === 'device'; }
   function isDeviceTool(value) { return value === 'touch' || value === 'move'; }
@@ -27883,7 +27886,7 @@ void main() {
           const transformControls = new TransformControls(camera, renderer.domElement);
           transformControls.setMode('translate');
           transformControls.attach(tablet);
-          transformControls.addEventListener('change', () => {
+          transformControls.addEventListener('objectChange', () => {
               if (this.onTabletPoseUpdate) {
                   this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
               }
