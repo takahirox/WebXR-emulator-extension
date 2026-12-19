@@ -45,9 +45,14 @@ class RenderBuffers {
       const contents = this.syncBuffer('data' in attribute ? attribute.data : attribute);
       // Bounds belong to the geometry's view of the data, not just its bytes.
       const previous = this.positions.get(geometry);
-      if (previous?.attribute === attribute && previous.contents === contents &&
-          previous.itemSize === itemSize && previous.count === count && previous.normalized === normalized &&
-          previous.stride === stride && previous.offset === offset) return;
+      if (previous?.attribute === attribute) {
+        const layoutChanged = previous.itemSize !== itemSize || previous.normalized !== normalized ||
+          previous.stride !== stride || previous.offset !== offset;
+        // Three.js caches vertex bindings by attribute identity. Release the
+        // geometry's GPU state so the next draw rebinds the same attribute.
+        if (layoutChanged) geometry.dispose();
+        else if (previous.contents === contents && previous.count === count) return;
+      }
       this.positions.set(geometry, {attribute, contents, itemSize, count, normalized, stride, offset});
     } else if (!this.positions.delete(geometry)) return;
 

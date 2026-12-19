@@ -30679,10 +30679,14 @@ void main() {
               const offset = 'data' in attribute ? attribute.offset : 0;
               const contents = this.syncBuffer('data' in attribute ? attribute.data : attribute);
               const previous = this.positions.get(geometry);
-              if ((previous === null || previous === void 0 ? void 0 : previous.attribute) === attribute && previous.contents === contents &&
-                  previous.itemSize === itemSize && previous.count === count && previous.normalized === normalized &&
-                  previous.stride === stride && previous.offset === offset)
-                  return;
+              if ((previous === null || previous === void 0 ? void 0 : previous.attribute) === attribute) {
+                  const layoutChanged = previous.itemSize !== itemSize || previous.normalized !== normalized ||
+                      previous.stride !== stride || previous.offset !== offset;
+                  if (layoutChanged)
+                      geometry.dispose();
+                  else if (previous.contents === contents && previous.count === count)
+                      return;
+              }
               this.positions.set(geometry, { attribute, contents, itemSize, count, normalized, stride, offset });
           }
           else if (!this.positions.delete(geometry))

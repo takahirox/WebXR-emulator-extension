@@ -155,6 +155,7 @@ export async function meshCases(mode: SessionMode) {
         const snapshot=session._device.roomFrame, origin=[x,0,0], direction=[0,0,-1];
         check(red===expected,label+' rendered pixel');
         check(snapshot.hitTest(origin,direction,['mesh']).length===Number(red),label+' mesh hit');
+        check((snapshot.hitTest(origin,direction,['plane']).length>0)===red,label+' plane hit');
         check(snapshot.depthDistance(origin,direction)===(red?2:null),label+' depth');
         check(virtualRoom.raycastSource(origin,direction).length===Number(red),label+' source bounds');
       });
@@ -171,6 +172,22 @@ export async function meshCases(mode: SessionMode) {
       await comparePixel(6,false,'unversioned index edit while detached');
       index.setX(2,2);
       await comparePixel(6,true,'unversioned index edit');
+
+      // Both triangles stay in the frustum so culling cannot hide a stale vertex binding.
+      const {InterleavedBuffer,InterleavedBufferAttribute}=await import(`${location.origin}/three.core.js`);
+      // Firefox runs this test in a separate realm. Use the renderer's Float32Array.
+      const data=new InterleavedBuffer(new positions.array.constructor([
+        -1,-1,-2, 0,-1,-2,
+         1,-1,-2, 2,-1,-2,
+         0, 1,-2, 1, 1,-2,
+      ]),6);
+      const position=new InterleavedBufferAttribute(data,3,0);
+      geometry.setAttribute('position',position);
+      await comparePixel(0,true,'initial interleaved position');
+      position.offset=3;
+      await comparePixel(0,false,'in-place position offset moves triangle away');
+      position.offset=0;
+      await comparePixel(0,true,'in-place position offset restores triangle');
     } finally {
       virtualRoom.hall=room;
       geometry.dispose();
