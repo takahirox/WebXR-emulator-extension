@@ -14,11 +14,21 @@ HTTP, HTTPS, and file match patterns retain the previous broad access because th
 
 ## Worker and frame lifecycle
 
-The background TypeScript entry point registers a synchronous `runtime.onMessage` listener. It retains no port arrays, tab registry, or mutable routing state. Panel controls use one-shot `runtime.sendMessage`; the worker broadcasts them through `tabs.sendMessage` to every live content script in the inspected tab. Content messages wake the worker, which sends them to extension pages with Chrome's authoritative sender tab ID. Panels filter by their inspected tab. A sender must belong to this extension; panel commands must originate from the packaged panel document, and content senders cannot supply the routing tab ID.
+The background TypeScript entry point registers a synchronous `runtime.onMessage` listener. It retains no port arrays, tab registry, or mutable routing state. Existing panel controls use one-shot `runtime.sendMessage`; the worker broadcasts them through `tabs.sendMessage` to every live content script in the inspected tab. Content messages wake the worker, which sends them to extension pages with Chrome's authoritative sender tab ID. Panels filter by their inspected tab. A sender must belong to this extension; panel commands must originate from the packaged panel document, and content senders cannot supply the routing tab ID.
 
 Each message works after an idle worker restart without reconnecting ports. Closed panels, removed frames, and navigated/closed tabs need no connection cleanup. Callback responses keep only the current delivery operation open; an absent receiver is an ordinary lifecycle event. There are no retry timers or artificial keep-alive loops. Device/stereo configuration remains in extension local storage, and live emulation/UI state stays in the page/panel across worker suspension. A reloaded page loads its stored configuration and sends the existing startup notification so an open panel resends poses. Extension updates/reloads still require reloading inspected pages.
 
 This follows Chrome's [service-worker lifecycle guidance](https://developer.chrome.com/docs/extensions/develop/concepts/service-workers/lifecycle): global state cannot be assumed to survive suspension.
+
+### Session commands and status
+
+[Issue #76](https://github.com/takahirox/WebXR-emulator-extension/issues/76) adds an internal [session bridge](../src/app/session-bridge.ts). It adds no controls or storage keys. Scene remains the initial presentation. The page tracks the view and Device tool for the next presentation step, applies Scene tool changes to the existing gizmo, and routes device and observer poses to their respective transforms.
+
+* The panel queries the inspected tab when opened, on navigation, on frame startup and when the background starts. Each query replaces the previous request ID. The isolated script supplies a document ID and validates the increasing revision from MAIN. The background derives the tab and frame from the browser sender. Only the session ID, revision and [validated emulation data](../src/types/session-bridge.ts) cross the page boundary.
+* The panel initially selects the first live immersive frame. A command uses that selection or an explicit live frame selection and targets just that frame through `tabs.sendMessage`. The isolated script checks the discovery and document IDs before dispatch. MAIN checks the live session again. An inline session cannot replace the active immersive route. The panel accepts state from page replies and ignores superseded requests, old revisions and ended sessions. Navigation, session end and failed delivery disable the affected route.
+* The existing configuration and legacy pose handshake stay tab-wide. Reopening the panel reads the current device pose without sending default poses from asset callbacks. Room responses carry the requesting session ID so an expired fetch cannot populate a replacement session. The URL remains fixed in the isolated script.
+
+Run `npm run test:session-bridge` for command validation, sender checks, selection and reply ordering. The installed-extension checks in `test:extension-lifetime`, `test:browser` and `test:firefox` cover the browser boundaries.
 
 ## Firefox package
 

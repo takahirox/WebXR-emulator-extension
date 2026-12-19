@@ -326,8 +326,13 @@ export async function runEvents(page: Page, mode: SessionMode, handheld: boolean
         const foreign = await setup(realm, mode);
         let foreignFrame!: Runtime.XRFrame, foreignSource!: Runtime.XRInputSource;
         try {
-          // The popup can blur during its first presentation, cancelling pending phone input.
-          if (handheld && realm === popupWindow) await foreign.next(() => {});
+          // The XR callback precedes presentation. Let the popup present
+          // its first image and process the resulting focus change before
+          // pressing. A blur legitimately cancels an unsampled phone contact.
+          if (handheld && realm === popupWindow) {
+            await foreign.next(() => {});
+            await foreign.next(() => {});
+          }
           foreign.session._device._updateInputButtonPressed(true, 0, 0);
           await foreign.next(frame => { foreignFrame = frame; foreignSource = foreign.session.inputSources[0]; });
           check(!!foreignSource, `${label}: real allocated foreign input source`);

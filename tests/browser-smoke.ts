@@ -19,6 +19,10 @@ import path from 'node:path';
 import ts from 'typescript';
 import { attachTarget, getTargets } from './cdp-target';
 import type { SmokeWindow } from './browser-types';
+import type {SessionStatus, SessionCommand} from '../src/types/session-bridge';
+
+type PanelStatus = SessionStatus & {tabId: number; frameId: number};
+type StatusProbe = {statuses: PanelStatus[]};
 
 const definitions = JSON.parse(await readFile(new URL('../src/devices.json', import.meta.url), 'utf8')) as DeviceDefinitions;
 assert.deepEqual(Object.keys(definitions.devices), ['Meta Quest 3', 'Generic Android Phone (ARCore)']);
@@ -287,7 +291,26 @@ try {
     const probe = window as unknown as {bridgePoses: number[][]};
     probe.bridgePoses = [];
     window.addEventListener('webxr-pose', event => probe.bridgePoses.push(Array.from(event.detail.position)));
+    window.addEventListener('webxr-session-command', () => probe.bridgePoses.push([]));
   });
+  // Observe the real panel's discovery replies without exposing test hooks
+  // or adding controls to the shipped extension.
+  await panel.evaluate(() => {
+    const probe = window as unknown as StatusProbe;
+    probe.statuses = [];
+    chrome.runtime.onMessage.addListener(({source, message}) => {
+      if (source === 'background' && message.action === 'device-session-state' &&
+          message.tabId === chrome.devtools.inspectedWindow.tabId) probe.statuses.push(message);
+    });
+  });
+  const readStatuses = () => panel.evaluate(() => (window as unknown as StatusProbe).statuses);
+  const sendCommand = (route: PanelStatus, command: SessionCommand) =>
+    panel.evaluate(({route, command}) => {
+      const {tabId, frameId, documentId, requestId, state} = route;
+      return chrome.runtime.sendMessage({source: 'panel', message: {
+        action: 'webxr-session-command', tabId, frameId, documentId, requestId, sessionId: state.sessionId, command
+      }});
+    }, {route, command});
   const frameURLs = [`${origin}/frame`, `http://localhost:${address.port}/frame`];
   await page.evaluate((urls: string[]) => {
     for (const url of urls) {
@@ -304,7 +327,20 @@ try {
     await frame.evaluate(() => (window as unknown as SmokeWindow).smoke.start('immersive-vr'));
     await frame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.frames > 2);
   }
+  const liveFrames = await eventually(readStatuses, replies =>
+    new Set(replies.filter(r => r.state.mode && r.frameId !== 0).map(r => r.frameId)).size === 2, 'two live session routes');
+  const route = liveFrames.reverse().find(r => r.state.mode && r.frameId !== 0)!;
+  const move: SessionCommand = {kind: 'pose', target: 'device', pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}};
+  const sibling = liveFrames.find(r => r.state.mode && r.frameId && r.frameId !== route.frameId)!;
+  assert.equal(await sendCommand({...route, frameId: sibling.frameId}, move), false, 'wrong document rejected');
   await stopWorker();
+  assert.equal(await sendCommand(route, move), true, 'targeted pose wakes worker');
+  await eventually(readStatuses, replies => replies.some(r => r.frameId === route.frameId &&
+    r.requestId !== route.requestId && r.state.mode && r.state.device.position[0] === 0.125), 'fresh projection after worker restart');
+  await eventually(() => Promise.all(page.frames().slice(1).map(frame => frame.evaluate(() =>
+    (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]))),
+    xs => xs.filter(x => x === 0.125).length === 1, 'only one frame moved');
+  assert.equal(await sendCommand(route, move), false, 'obsolete discovery rejected');
   await panel.evaluate(() => { (document.querySelector('#resetPoseButton') as HTMLButtonElement).click(); });
   for (const frame of page.frames().filter(frame => frame !== page.mainFrame())) {
     await frame.waitForFunction(() => Math.abs((window as unknown as SmokeWindow).smoke.state.inputPositions.right?.[0] - 0.5) < 0.01);
@@ -616,6 +652,11 @@ try {
   });
   await page.waitForFunction(() => Math.abs((window as unknown as SmokeWindow).smoke.state.viewerPosition[0] - 0.025) < 0.001);
   await eventually(() => panel.evaluate(() => document.querySelector('#leftControllerPosition')?.textContent), value => value === '0.03 1.63 -0.20', 'phone 6DoF transform notification');
+  console.log('Checking session projection on panel reopen');
+  await panel.evaluate(() => { location.reload(); });
+  await eventually(() => panel.evaluate(() => document.querySelector('#leftControllerPosition')?.textContent),
+    value => value === '0.03 1.63 -0.20', 'reopened panel restores the live phone pose');
+  assert(Math.abs(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]) - 0.025) < 0.001);
   const ray = await page.evaluate(() => {
     const xrWindow = window as unknown as SmokeWindow;
     const ray = new xrWindow.XRRay(new xrWindow.XRRigidTransform({x: 1, y: 2, z: 3}));

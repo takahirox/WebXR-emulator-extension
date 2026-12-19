@@ -23,8 +23,69 @@ try {
         const w=window as any, original=w.navigator.xr.requestSession;
         w.navigator.xr.requestSession=function(...args:unknown[]) {return (Reflect.apply(original,this,args) as Promise<any>).then((s:any)=>{w.lifetimeSession=s;return s;});};
       });
+      if (deviceKey !== 'Meta Quest 3') {
+        // tsx helper for named functions in serialized Playwright callbacks.
+        await page.evaluate('globalThis.__name = value => value');
+        // Hold the real packaged response across end and immediate re-entry.
+        await page.evaluate(async () => {
+          const w = window as any;
+          window.addEventListener('webxr-virtual-room-response', event => {
+            event.stopImmediatePropagation();
+            w.lateRoom = event.detail;
+          }, {capture: true, once: true});
+          window.addEventListener('device-session-state', event => { w.projection = event.detail.state; });
+          const first = await w.navigator.xr.requestSession('immersive-ar');
+          w.oldId = w.projection.sessionId;
+          await first.end();
+          // Replay synchronously during the next request, before the genuine
+          // response can resolve. Observe the buffer passed to the loader.
+          window.addEventListener('webxr-virtual-room-request', () => {
+            window.dispatchEvent(new CustomEvent('webxr-virtual-room-response', {detail: w.lateRoom}));
+          }, {once: true});
+          const room = first._device.room;
+          const load = room.load;
+          w.lateLoads = 0;
+          room.load = function(buffer: ArrayBuffer) {
+            if (buffer === w.lateRoom?.buffer) w.lateLoads++;
+            return load.call(this, buffer);
+          };
+        });
+        await page.waitForFunction(() => (window as any).lateRoom);
+        assert.equal(await page.evaluate(() => (window as any).projection.mode), null);
+      }
       await page.mouse.click(10,10);
       await page.evaluate(mode=>(window as any).smoke.start(mode),questMode);
+      if (deviceKey !== 'Meta Quest 3') {
+        const result = await page.evaluate(() => {
+          const w = window as any;
+          const id = w.projection.sessionId;
+          const send = (command: unknown, sessionId = id) =>
+            window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {sessionId, command}}));
+          send({kind: 'view', view: 'device'});
+          send({kind: 'device-tool', tool: 'move'});
+          send({kind: 'scene-tool', tool: 'rotate'});
+          const pose = {position: [0.01, 1.6, -0.2], quaternion: [0, 0, 0, 1]};
+          send({kind: 'pose', target: 'device', pose});
+          const accepted = w.projection;
+          send({kind: 'view', view: 'scene'}, w.oldId);
+          send({kind: 'pose', target: 'device', pose: {...pose, position: [0, NaN, 0]}});
+          send({kind: 'view', view: 'unknown'});
+          send({kind: 'device-tool', tool: 'rotate'});
+          send({kind: 'exit'});
+          window.dispatchEvent(new CustomEvent('webxr-session-query'));
+          const queried = w.projection;
+          send({kind: 'reset', target: 'device'});
+          return {accepted, queried, reset: w.projection.device.position, lateLoads: w.lateLoads, oldId: w.oldId};
+        });
+        assert.equal(result.lateLoads, 0);
+        assert.notEqual(result.oldId, result.accepted.sessionId);
+        assert.deepEqual(result.queried, result.accepted);
+        assert.deepEqual([result.accepted.view, result.accepted.deviceTool, result.accepted.sceneTool], ['device', 'move', 'rotate']);
+        assert.equal(result.accepted.device.position[0], 0.01);
+        assert.equal(result.accepted.observer.position[0], 0);
+        assert.deepEqual(result.reset, [0, 1.6, -0.2]);
+        await page.waitForFunction(() => (window as any).smoke.state.hits > 0);
+      }
       await page.waitForFunction(()=>(window as any).smoke.state.frames>=30);
       const cdp=await context.newCDPSession(page);await cdp.send('ServiceWorker.enable');await cdp.send('ServiceWorker.stopAllWorkers');
       await page.waitForTimeout(2200);

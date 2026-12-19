@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {SessionBridge} from '../src/app/session-bridge';
+import {fromBackground} from '../src/extension/messaging';
+import {isDeviceMessage, isPanelMessage, type RuntimeMessage} from '../src/types/contracts';
+import {bridgeId, readCommand, readState} from '../src/types/session-bridge';
+
+const pose = {position: [1, 2, 3], quaternion: [0, 0, 0, 1]};
+const state = {sessionId: 3, mode: 'immersive-ar', handheld: true, view: 'scene',
+  deviceTool: 'touch', sceneTool: 'translate', device: pose, observer: pose} as const;
+const status = {action: 'device-session-state', tabId: 11, frameId: 4, requestId: bridgeId(),
+  documentId: bridgeId(), revision: 2, state} as const;
+const command = {kind: 'view', view: 'device'} as const;
+
+test('project only bounded commands and plain finite state, ignoring page routing claims', () => {
+  const device = {...pose, position: new Float32Array(pose.position), tabId: 99};
+  device.position[Symbol.iterator] = () => { throw Error('unexpected iterator'); };
+  assert.deepEqual(readState({...state, device, frameId: 88, action: 'webxr-device'}), state);
+  assert.deepEqual(readCommand({...command, url: 'untrusted'}), command);
+  for (const bad of [null, {}, {kind: 'view', view: 'other'}, {kind: 'scene-tool', tool: 'touch'},
+    {kind: 'device-tool', tool: 'rotate'}, {kind: 'reset', target: 'tab'}, {kind: 'exit'}]) {
+    assert.equal(readCommand(bad), undefined);
+  }
+  for (const bad of [null, {}, {position: [1, 2]}, {position: [0, 0, '0']}, {position: [NaN, 0, 0]},
+    {position: [1e300, 2, 3]}, {quaternion: [0, 0, 0, 0]}, {quaternion: [0, Infinity, 0, 1]}]) {
+    const invalid = bad && Object.keys(bad).length ? {...pose, ...bad} : bad;
+    assert.equal(readCommand({kind: 'pose', target: 'device', pose: invalid}), undefined);
+    assert.equal(isDeviceMessage({...status, state: {...state, observer: invalid}}), false);
+  }
+  for (const invalid of [{mode: 'inline'}, {sessionId: 0}, {view: 'bad'}, {deviceTool: 7}, {sceneTool: 'move'}]) {
+    assert.equal(readState({...state, ...invalid}), undefined);
+  }
+});
+
+const messages: RuntimeMessage[] = [];
+const callbacks: ((ok: boolean) => void)[] = [];
+const getURL = (path: string) => 'chrome-extension://test/' + path;
+const runtime = {id: 'test', getURL, sendMessage(message: RuntimeMessage, complete: (ok: boolean) => void) {
+  messages.push(message);
+  callbacks.push(complete);
+}};
+Object.assign(globalThis, {chrome: {runtime}});
+
+test('panel targets a selected live frame, rejects stale replies and disables commands on disconnect', () => {
+  const panel = new SessionBridge(11);
+  const refresh = () => {
+    panel.refresh();
+    const query = messages[messages.length - 1]!.message;
+    assert(query.action === 'webxr-session-query');
+    assert(isPanelMessage(query));
+    return {...status, requestId: query.requestId};
+  };
+  const first = refresh();
+  assert.equal(panel.send(command), false);
+  panel.receive({...first, tabId: 12});
+  panel.receive({...first, frameId: -1});
+  assert.equal(panel.current, undefined);
+  panel.receive(first);
+  const second = {...first, frameId: 8, documentId: bridgeId(), state: {...state, sessionId: 1}};
+  panel.receive(second);
+  assert(!panel.select(9));
+  assert(panel.select(8));
+  assert(panel.send(command));
+  const delivery = messages[messages.length - 1]!.message;
+  assert.deepEqual(delivery, {action: 'webxr-session-command', tabId: 11, frameId: 8, requestId: first.requestId,
+    documentId: second.documentId, sessionId: 1, command});
+  assert.deepEqual(panel.current, second.state, 'sending cannot update the authoritative view');
+  const failure = callbacks[callbacks.length - 1]!;
+  panel.receive({...second, revision: 3, state: {...second.state, view: 'device'}});
+  failure(false);
+  panel.receive(second);
+  panel.receive({...second, documentId: bridgeId(), revision: 4});
+  panel.receive({...second, revision: 4, state: {...second.state, view: 'invalid'}});
+  assert.deepEqual(panel.current, {...second.state, view: 'device'});
+  panel.receive({...second, revision: 5, state: {sessionId: 1, mode: null}});
+  panel.receive({...second, revision: 6});
+  assert(!panel.send(command));
+  assert(panel.select(4));
+  panel.receive({...first, revision: 5, state: {...state, sessionId: 2}});
+  assert.deepEqual(panel.current, state);
+  const fresh = refresh();
+  panel.receive(first);
+  assert(!panel.send(command));
+  panel.receive(fresh);
+  assert(panel.send(command));
+  callbacks[callbacks.length - 1]!(false);
+  panel.receive({...fresh, revision: fresh.revision + 1});
+  assert(!panel.send(command), 'a late reply cannot reconnect a failed delivery');
+  panel.disconnect();
+  panel.receive(fresh);
+  assert(!panel.send(command));
+});
+
+test('stateless router stamps browser identity and restricts panel actions to the packaged sender', async () => {
+  let route!: (message: unknown, sender: chrome.runtime.MessageSender, respond: () => void) => unknown;
+  const deliveries: unknown[][] = [];
+  Object.assign(runtime, {onMessage: {addListener(listener: typeof route) {route = listener;}}});
+  Object.assign(chrome, {tabs: {sendMessage(...args: unknown[]) {deliveries.push(args.slice(0, -1));}}});
+  await import('../src/extension/background');
+  const panel = {id: runtime.id, url: getURL('src/app/panel.html')};
+  const content = {id: runtime.id, tab: {id: 22} as chrome.tabs.Tab, frameId: 6};
+  assert(!fromBackground(panel) && !fromBackground(content) && !fromBackground({id: 'other'}));
+  const message = {action: 'webxr-session-command', tabId: 11, frameId: 4,
+    documentId: status.documentId, requestId: status.requestId, sessionId: 3, command};
+  const send = (value: unknown, sender: chrome.runtime.MessageSender) => route({source: 'panel', message: value}, sender, () => {});
+  for (const fake of [content, {...panel, id: 'other'}, {...panel, tab: content.tab}, {...panel, url: getURL('popup.html')}]) {
+    send(message, fake);
+  }
+  for (const bad of [{frameId: -1}, {frameId: undefined}, {tabId: 1.5}, {sessionId: 0},
+    {documentId: ''}, {command: {kind: 'quit'}}, {action: 'device-session-state'}]) send({...message, ...bad}, panel);
+  assert.equal(deliveries.length, 0);
+  send(message, panel);
+  assert.deepEqual(deliveries[0], [11, {source: 'background', message}, {frameId: 4}]);
+  send({action: 'webxr-stereo-effect', tabId: 11, enabled: true}, panel);
+  assert.equal(deliveries[1].length, 2, 'configuration remains tab-wide');
+  const before = messages.length;
+  for (const sender of [panel, {...content, frameId: undefined}, {...content, id: 'other'}]) {
+    route({source: 'content', message: status}, sender, () => {});
+  }
+  assert.equal(messages.length, before);
+  route({source: 'content', message: status}, content, () => {});
+  assert.deepEqual(messages[messages.length - 1], {source: 'background', message: {...status, tabId: 22, frameId: 6}});
+});

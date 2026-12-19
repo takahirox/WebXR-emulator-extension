@@ -18,9 +18,9 @@ try {
     WebXRPolyfillInjection();
     new CustomWebXRPolyfill();
     dispatchEvent(new CustomEvent('webxr-device-init', {detail: {deviceDefinition}}));
-    addEventListener('webxr-virtual-room-request', async () => {
+    addEventListener('webxr-virtual-room-request', async ({detail: {sessionId}}) => {
       const buffer = await (await fetch('/hall')).arrayBuffer();
-      dispatchEvent(new CustomEvent('webxr-virtual-room-response', {detail: {buffer}}));
+      dispatchEvent(new CustomEvent('webxr-virtual-room-response', {detail: {sessionId, buffer}}));
     });
     document.querySelector('button').onclick = () => {
       window.start = navigator.xr.requestSession('immersive-ar', {requiredFeatures: ['hit-test']});

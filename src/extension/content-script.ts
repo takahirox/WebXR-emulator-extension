@@ -1,16 +1,40 @@
 import ConfigurationManager from '../ConfigurationManager';
 import type { ExtensionMessage, RuntimeMessage } from '../types/contracts';
-import { dispatchCustomEvent, isDeviceMessage } from '../types/contracts';
-import { sendRuntimeMessage } from './messaging';
+import { dispatchCustomEvent, isDeviceMessage, isPanelMessage } from '../types/contracts';
+import {advances, bridgeId, isIndex, readCommand, readPose, readState, type SessionProjection} from '../types/session-bridge';
+import { fromBackground, sendRuntimeMessage } from './messaging';
 const postMessage = (message: ExtensionMessage) => sendRuntimeMessage({source: 'content', message});
 
 // receive message from panel via background
 // and transfer to polyfill as event on window
 
-chrome.runtime.onMessage.addListener((envelope: RuntimeMessage) => {
-  if (envelope?.source !== 'background') return;
+// These identifiers stay in extension worlds. Even if a frame ID is reused
+// after navigation, its replacement will reject commands for the old document.
+const documentId = bridgeId();
+let discovery: {tabId: number; requestId: string} | undefined;
+let current: SessionProjection | undefined;
+chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender, respond) => {
+  if (!fromBackground(sender) || envelope?.source !== 'background' || !isPanelMessage(envelope.message)) return;
   const message = envelope.message;
   switch (message.action) {
+    case 'webxr-session-query':
+      current = undefined;
+      discovery = {tabId: message.tabId!, requestId: message.requestId};
+      dispatchCustomEvent('webxr-session-query', {});
+      break;
+
+    case 'webxr-session-command': {
+      if (discovery?.requestId !== message.requestId || discovery.tabId !== message.tabId ||
+          message.documentId !== documentId || !current?.state.mode || message.sessionId !== current.state.sessionId) {
+        respond(false);
+        return;
+      }
+      const before = current;
+      dispatchCustomEvent('webxr-session-command', {sessionId: message.sessionId, command: readCommand(message.command)!});
+      respond(current !== before);
+      break;
+    }
+
     case 'webxr-device':
       dispatchCustomEvent('webxr-device', {
         deviceDefinition: message.deviceDefinition
@@ -62,6 +86,27 @@ window.addEventListener('webxr-extension-check', () => {
 // Set up listeners for events coming from EmulatedXRDevice.
 // Transfer to panel via background.
 
+window.addEventListener('device-session-state', event => {
+  if (!discovery) return;
+  const revision = event.detail?.revision;
+  const state = readState(event.detail?.state);
+  if (!state || !isIndex(revision) || !revision || !advances(current, {revision, state})) return;
+  current = {revision, state};
+  postMessage({action: 'device-session-state', requestId: discovery.requestId, documentId, revision, state});
+});
+
+window.addEventListener('pagehide', () => {
+  if (discovery && current?.state.mode) {
+    postMessage({action: 'device-session-state', requestId: discovery.requestId, documentId, revision: current.revision + 1,
+      state: {sessionId: current.state.sessionId, mode: null}});
+  }
+  discovery = undefined;
+  current = undefined;
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted) postMessage({action: 'webxr-startup'});
+});
+
 window.addEventListener('device-haptics', event => {
   const detail = event.detail;
   if (!isDeviceMessage({...detail, action: 'device-haptics'})) return;
@@ -73,22 +118,16 @@ window.addEventListener('device-haptics', event => {
 }, false);
 
 window.addEventListener('device-pose', event => {
-  if (!isDeviceMessage({...event.detail, action: 'device-pose'})) return;
-  postMessage({
-    action: 'device-pose',
-    position: Array.from(event.detail.position),
-    quaternion: Array.from(event.detail.quaternion)
-  });
+  const pose = readPose(event.detail);
+  if (pose) postMessage({action: 'device-pose', ...pose});
 }, false);
 
 window.addEventListener('device-input-pose', event => {
-  if (!isDeviceMessage({...event.detail, action: 'device-input-pose'})) return;
-  postMessage({
-    action: 'device-input-pose',
-    objectName: event.detail.objectName,
-    position: Array.from(event.detail.position),
-    quaternion: Array.from(event.detail.quaternion)
-  });
+  const pose = readPose(event.detail);
+  const objectName = event.detail?.objectName;
+  if (pose && (objectName === 'leftController' || objectName === 'rightController')) {
+    postMessage({action: 'device-input-pose', objectName, ...pose});
+  }
 }, false);
 
 window.addEventListener('device-enter-immersive', event => {
@@ -107,11 +146,13 @@ window.addEventListener('device-leave-immersive', event => {
 // Send back the response with the result.
 
 window.addEventListener('webxr-virtual-room-request', event => {
+  const sessionId = event.detail?.sessionId;
+  if (!isIndex(sessionId) || !sessionId) return;
   fetch(chrome.runtime.getURL('assets/hall_empty.glb')).then(response => {
     return response.arrayBuffer();
   }).then(buffer => {
     dispatchCustomEvent('webxr-virtual-room-response', {
-      buffer: buffer
+      sessionId, buffer
     });
   });
 }, false);
