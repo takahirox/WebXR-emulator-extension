@@ -70,7 +70,11 @@ function vector(value: unknown, size: number) {
 export function readPose(value: unknown): Pose | undefined {
   if (!record(value)) return;
   const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
-  if (position && quaternion && Math.abs(Math.hypot(...quaternion) - 1) < 0.001) return {position, quaternion};
+  if (!position || !quaternion || Math.abs(Math.hypot(...quaternion) - 1) >= 0.001) return;
+  // An inverse rotation can put the entire translation on one axis. Leave
+  // room for the difference between two poses when forming relative views.
+  if (!Number.isFinite(Math.fround(2 * Math.hypot(...position)))) return;
+  return {position, quaternion};
 }
 
 function isView(value: unknown): value is View { return value === 'scene' || value === 'device'; }

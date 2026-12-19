@@ -29,8 +29,11 @@
         if (!record(value))
             return;
         const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
-        if (position && quaternion && Math.abs(Math.hypot(...quaternion) - 1) < 0.001)
-            return { position, quaternion };
+        if (!position || !quaternion || Math.abs(Math.hypot(...quaternion) - 1) >= 0.001)
+            return;
+        if (!Number.isFinite(Math.fround(2 * Math.hypot(...position))))
+            return;
+        return { position, quaternion };
     }
     function isView(value) { return value === 'scene' || value === 'device'; }
     function isDeviceTool(value) { return value === 'touch' || value === 'move'; }
