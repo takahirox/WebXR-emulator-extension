@@ -252,7 +252,6 @@ export async function referenceSpaceCases(mode: SessionMode) {
     session.requestAnimationFrame(() => callbacks++);
     // Capture real queued callbacks only through this task's microtasks. Replay
     // them after cancellation too, so guards are tested even if timers clear.
-    const timer = w.setTimeout;
     const queued: (() => void)[] = [];
     const adapter = session._device;
     const transform = adapter.requestFrameOfReferenceTransform;
@@ -264,9 +263,8 @@ export async function referenceSpaceCases(mode: SessionMode) {
     }});
     const pending: ReturnType<typeof observe>[] = [];
     try {
-      w.setTimeout = (callback: (...args: any[]) => void, delay: number, ...args: any[]) => {
+      w.observeReferenceTimer = (callback: (...args: any[]) => void, _delay: number, ...args: any[]) => {
         queued.push(() => callback(...args));
-        return timer(callback, delay, ...args);
       };
       pending.push(...types.map(type => observe(session.requestReferenceSpace(type))));
       pending.push(...borrowed.map(method => observe(Reflect.apply(method, session, ['viewer']))));
@@ -279,7 +277,7 @@ export async function referenceSpaceCases(mode: SessionMode) {
         pending.push(observe(session.requestReferenceSpace('local')));
       }
       await microtasks();
-    } finally { w.setTimeout = timer; adapter.requestFrameOfReferenceTransform = transform; }
+    } finally { delete w.observeReferenceTimer; adapter.requestFrameOfReferenceTransform = transform; }
     check(queued.length === pending.length - late.length && pending.every(p => p.result.count === 0), 'all non-delayed outcomes queued before shutdown');
     check(session.pendingReferenceRequests.size === pending.length, 'every concurrent request registered to owning session');
     const isolated = observe(foreign.requestReferenceSpace('viewer'));
@@ -292,10 +290,10 @@ export async function referenceSpaceCases(mode: SessionMode) {
     queued.forEach(callback => callback());
     let lateTasks = 0;
     try {
-      w.setTimeout = (...args: any[]) => { lateTasks++; return Reflect.apply(timer, w, args); };
+      w.observeReferenceTimer = () => { lateTasks++; };
       late[0]?.resolve(watchedMatrix); late[1]?.reject(new Error('delayed adapter failure'));
       await microtasks();
-    } finally { w.setTimeout = timer; }
+    } finally { delete w.observeReferenceTimer; }
     check(lateTasks === 0, 'cancelled adapter continuations queue no settlement tasks');
     check(matrixReads === 0, 'cancelled queued and delayed adapter success never reads allocation matrix');
     await isolated.done;

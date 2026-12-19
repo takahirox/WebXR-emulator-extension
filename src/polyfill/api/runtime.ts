@@ -1,5 +1,7 @@
 import {createHaptics} from './haptics';
 import {mat4} from 'gl-matrix';
+import {applyOffset, inverseMatrix} from '../math/transforms';
+import {viewTransforms, type Eye} from '../math/views';
 import EmulatedXRDevice from '../EmulatedXRDevice';
 import type {PolyfillGlobal} from '../../types/polyfill';
 import * as realmGeometry from './geometry';
@@ -311,7 +313,7 @@ class XRSession extends SessionBase {
             if (type === 'viewer') {
               resolve(new XRReferenceSpace(this, type, viewerMatrix));
             } else {
-              const world = mat4.invert(mat4.create(), inverse!)!;
+              const world = inverseMatrix(inverse!)!;
               resolve(type === 'bounded-floor'
                 ? new XRBoundedReferenceSpace(this, () => world, HALL_PLAY_AREA)
                 : new XRReferenceSpace(this, type, () => world));
@@ -617,7 +619,7 @@ class XRFrame extends FrameBase {
     this._assertActive(); this.session._require('anchors');
     if (!transformObjects.has(pose)) throw new TypeError('Expected XRRigidTransform.');
     const world = this._world(space); if (!world) throw new DOMException('Space is not tracked.', 'OperationError');
-    const anchor = new XRAnchor(this.session, mat4.multiply(mat4.create(), world, transformMatrix(pose)));
+    const anchor = new XRAnchor(this.session, applyOffset(world, transformMatrix(pose)));
     return new Promise<XRAnchor>((resolve, reject) => queueMicrotask(() => {
       if (this.session.ended) { anchor.delete(); reject(new DOMException('Session ended before anchor tracking began.', 'InvalidStateError')); }
       else { this.session._anchors.add(anchor); resolve(anchor); }
@@ -695,15 +697,18 @@ function allocateViewerPose(frame: XRFrame, reference: XRReferenceSpace) {
   if (!relative) return null;
   const viewerWorld = session._viewer._update();
   if (!viewerWorld) return null;
-  const inverseViewer = mat4.invert(mat4.create(), viewerWorld)!;
+  const inverseViewer = inverseMatrix(viewerWorld);
+  if (!inverseViewer) return null;
   const transform = XRRigidTransform._fromMatrix(relative.matrix);
   const device = session._device;
-  const eyes: ('none' | 'left' | 'right')[] = session._mode === 'inline' || device.handheld ? ['none'] : ['left', 'right'];
-  const views = eyes.map((eye, index) => {
-    const viewWorld = mat4.invert(mat4.create(), device.getBaseViewMatrix(eye))!;
-    return new XRView(frame, eye, XRRigidTransform._fromMatrix(mat4.multiply(mat4.create(), relative.matrix, mat4.multiply(mat4.create(), inverseViewer, viewWorld))),
-      device.getProjectionMatrix(eye), viewWorld, index, geometryAllocation);
-  });
+  const eyes: Eye[] = session._mode === 'inline' || device.handheld ? ['none'] : ['left', 'right'];
+  const views: XRView[] = [];
+  for (const eye of eyes) {
+    const view = viewTransforms(relative.matrix, inverseViewer, device.getBaseViewMatrix(eye));
+    if (!view) return null;
+    views.push(new XRView(frame, eye, XRRigidTransform._fromMatrix(view.relative),
+      device.getProjectionMatrix(eye), view.world, views.length, geometryAllocation));
+  }
   return new XRViewerPose(transform, views, relative.emulated, geometryAllocation);
 }
 enumerableMembers(XRFrame.prototype, ['session', 'predictedDisplayTime', 'getPose', 'getViewerPose', 'getJointPose', 'fillPoses', 'fillJointRadii', 'getHitTestResults', 'getHitTestResultsForTransientInput']);
