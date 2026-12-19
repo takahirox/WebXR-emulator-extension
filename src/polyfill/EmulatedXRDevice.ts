@@ -13,6 +13,8 @@ import {
   quat,
   mat4
 } from 'gl-matrix';
+import {applyOffset} from './math/transforms';
+import {eyeProjection, eyeViewport, tabletCoordinates, tabletRay, viewerMatrices} from './math/views';
 import ARScene from './ARScene';
 import DOMOverlay from './DOMOverlay';
 
@@ -259,30 +261,24 @@ export default class EmulatedXRDevice extends XRDevice {
     const height = session.baseLayer!.framebufferHeight;
 
     if (session.immersive && !this.handheld) {
-      // @TODO: proper FOV
-      const aspect = Math.floor(width / 2) / height;
-      mat4.perspective(this.leftProjectionMatrix, Math.PI / 2, aspect, near, far);
-      mat4.perspective(this.rightProjectionMatrix, Math.PI / 2, (width - Math.floor(width / 2)) / height, near, far);
-      if (session.ar && this.arScene) this.arScene.applicationAspects = [aspect, (width - Math.floor(width / 2)) / height];
-    } else if (session.ar) {
-      // @TODO: proper FOV
-      const aspect = width / height;
-      mat4.perspective(this.projectionMatrix, Math.PI / 2, aspect, near, far);
+      const left = eyeProjection('left', width, height, Math.PI / 2, near, far);
+      const right = eyeProjection('right', width, height, Math.PI / 2, near, far);
+      mat4.copy(this.leftProjectionMatrix, left.matrix);
+      mat4.copy(this.rightProjectionMatrix, right.matrix);
+      if (session.ar && this.arScene) this.arScene.applicationAspects = [left.aspect, right.aspect];
     } else {
-      const aspect = width / height;
-      mat4.perspective(this.projectionMatrix, renderState.inlineVerticalFieldOfView, aspect, near, far);
+      const fov = session.ar ? Math.PI / 2 : renderState.inlineVerticalFieldOfView;
+      mat4.copy(this.projectionMatrix, eyeProjection('none', width, height, fov, near, far).matrix);
     }
-    if (session.ar && this.handheld) {
-      mat4.fromRotationTranslationScale(this.matrix, this.gamepads[1].pose.orientation, this.gamepads[1].pose.position, this.scale);
-    } else {
-      mat4.fromRotationTranslationScale(this.matrix, this.quaternion, this.position, this.scale);
-    }
-    mat4.invert(this.viewMatrix, this.matrix);
 
-    // Move matrices left/right a bit and then calculate left/rightViewMatrix
-    // @TODO: proper left/right distance
-    mat4.invert(this.leftViewMatrix, translateOnX(mat4.copy(this.leftViewMatrix, this.matrix), -0.02));
-    mat4.invert(this.rightViewMatrix, translateOnX(mat4.copy(this.rightViewMatrix, this.matrix), 0.02));
+    const tablet = session.ar && this.handheld ? this.gamepads[1].pose : null;
+    const matrices = viewerMatrices(tablet?.position ?? this.position, tablet?.orientation ?? this.quaternion, this.scale);
+    if (matrices) {
+      mat4.copy(this.matrix, matrices.world);
+      mat4.copy(this.viewMatrix, matrices.view);
+      mat4.copy(this.leftViewMatrix, matrices.left);
+      mat4.copy(this.rightViewMatrix, matrices.right);
+    }
 
     if (session.ar && this.arScene) this.arScene.stereoEffectEnabled = this.stereoEffectEnabled;
     if (session.immersive) {
@@ -414,14 +410,8 @@ export default class EmulatedXRDevice extends XRDevice {
   }
 
   getViewport(sessionId: number, eye: string, layer: BaseLayer, target: Viewport) {
-    const width = layer.framebufferWidth;
-    const height = layer.framebufferHeight;
-    const stereo = eye !== 'none' && !this.handheld;
-    const half = Math.floor(width / 2);
-    target.x = stereo && eye === 'right' ? half : 0;
-    target.y = 0;
-    target.width = stereo ? (eye === 'right' ? width - half : half) : width;
-    target.height = height;
+    const viewportEye = this.handheld || eye === 'none' ? 'none' : eye === 'right' ? 'right' : 'left';
+    Object.assign(target, eyeViewport(viewportEye, layer.framebufferWidth, layer.framebufferHeight));
     return true;
   }
 
@@ -453,19 +443,13 @@ export default class EmulatedXRDevice extends XRDevice {
     const index = this.gamepadInputSources.findIndex(input => input.inputSource === inputSource);
     if (index < 0 || !this.gamepadInputSources[index].active) return null;
     const gamepad = this.gamepads[index];
-    let matrix = mat4.fromRotationTranslation(mat4.create(), gamepad.pose.orientation, gamepad.pose.position);
-    if (this.handheld) {
-      if (poseType === 'grip') return null;
-      const x = gamepad.axes[0] * this.deviceSize.width / this.deviceSize.height;
-      const y = -gamepad.axes[1];
-      const direction = vec3.normalize(vec3.create(), [x, y, -1]);
-      const rotation = quat.rotationTo(quat.create(), [0, 0, -1], direction);
-      const ray = mat4.fromRotationTranslation(mat4.create(), rotation, [x * 0.1, y * 0.1, -0.1]);
-      matrix = mat4.multiply(mat4.create(), this.matrix, ray);
-    }
+    if (this.handheld && poseType === 'grip') return null;
+    const matrix = this.handheld
+      ? tabletRay(this.matrix, gamepad.axes[0], gamepad.axes[1], this.deviceSize.width, this.deviceSize.height)
+      : mat4.fromRotationTranslation(mat4.create(), gamepad.pose.orientation, gamepad.pose.position);
     const inverse = coordinateSystem._inverseBaseMatrix;
     if (!inverse) return null;
-    return new XRPose(XRRigidTransform._fromMatrix(mat4.multiply(mat4.create(), inverse, matrix)), false, geometryAllocation);
+    return new XRPose(XRRigidTransform._fromMatrix(applyOffset(inverse, matrix)), false, geometryAllocation);
   }
 
   onWindowResize() {
@@ -515,30 +499,18 @@ export default class EmulatedXRDevice extends XRDevice {
     this.div.remove();
   }
 
-  // For AR. Check if right controller(pointer) is touched with left controller(tablet)
+  private tabletContact() {
+    const pointer = this.gamepads[0].pose;
+    return tabletCoordinates(this.viewMatrix, pointer.position, pointer.orientation, this.deviceSize.width, this.deviceSize.height);
+  }
 
-  // UGH... @TODO: Rename
   _isPointerCloseEnoughToTablet() {
-    // @TODO: Optimize if possible
-    const pose = this.gamepads[0].pose;
-    const matrix = mat4.fromRotationTranslation(mat4.create(), pose.orientation, pose.position);
-    mat4.multiply(matrix, this.viewMatrix, matrix);
-    const dx = matrix[12] / (this.deviceSize.width * 0.5);
-    const dy = matrix[13] / (this.deviceSize.height * 0.5);
-    const dz = matrix[14];
-    return dx <= 1.0 && dx >= -1.0 &&
-           dy <= 1.0 && dy >= -1.0 &&
-           dz <= 0.01 && dz >= 0.0;
+    return this.tabletContact().touching;
   }
 
   _getTouchCoordinates() {
-    // @TODO: Optimize if possible
-    const pose = this.gamepads[0].pose;
-    const matrix = mat4.fromRotationTranslation(mat4.create(), pose.orientation, pose.position);
-    mat4.multiply(matrix, this.viewMatrix, matrix);
-    const dx = matrix[12] / (this.deviceSize.width * 0.5);
-    const dy = matrix[13] / (this.deviceSize.height * 0.5);
-    return [dx, dy];
+    const {x, y} = this.tabletContact();
+    return [x, y];
   }
 
   // Hit Test
@@ -851,10 +823,4 @@ const createGamepad = (id: string, hand: 'right' | 'left', buttonNum: number, ha
     mapping: 'xr-standard',
     axes: [0, 0, 0, 0]
   };
-};
-
-const tmpVec3 = vec3.create();
-const translateOnX = (matrix: mat4, distance: number) => {
-  vec3.set(tmpVec3, distance, 0, 0);
-  return mat4.translate(matrix, matrix, tmpVec3);
 };

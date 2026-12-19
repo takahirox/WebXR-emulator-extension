@@ -105,12 +105,15 @@ not claim new pointer-driven TransformControls coverage.
 Shutdown races deliberately inspect the session's TypeScript-private
 `pendingReferenceRequests` count and adapter `_device`/`_id`. For immersive
 scenarios, controlled adapter Promises delay transform success/failure until
-after teardown. A numeric-read Proxy detects stale matrix allocation. A temporary
-session-realm `setTimeout` wrapper captures real queued callbacks through the
-calling task's microtasks; after restoring the wrapper and ending the session,
-the test explicitly replays those cancelled callbacks. Another temporary wrapper
-checks that late adapter continuations queue no tasks. Wrappers and adapter
-methods are restored in `finally`. Inline does not grant non-viewer spaces and
+after teardown. A numeric-read Proxy detects stale matrix allocation. The runtime
+binds `setTimeout` during synchronous installation. For this suite alone, the
+runner wraps the MAIN bootstrap in a temporary extension copy so the bound timer
+can be observed. The wrapper forwards calls to the real timer and restores the
+window property immediately after installation. The polyfill and manifests stay
+unchanged. The test captures queued callbacks through the calling task's
+microtasks and explicitly replays them after shutdown. A second observation
+checks that late adapter continuations queue no tasks. Observers and adapter
+overrides are removed in `finally`. Inline does not grant non-viewer spaces and
 therefore cannot enter transform-adapter races. Device-driven cases invoke the
 real adapter's `endSession()`; inline additionally emits the same private
 presentation-end notification, since inline has no presentation to end. This

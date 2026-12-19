@@ -968,6 +968,35 @@ function WebXRPolyfillInjection() {
     };
   })();
 
+  function rigidTransform(position, orientation) {
+      const squared = orientation.reduce((sum, value) => sum + value * value, 0);
+      if (!squared || !Number.isFinite(squared))
+          return null;
+      const length = Math.sqrt(squared);
+      const rotation = orientation.map(component => component / length);
+      return { rotation, matrix: fromRotationTranslation(new Array(16), rotation, position) };
+  }
+  function inverseRigidTransform(matrix) {
+      return invert(new Array(16), matrix);
+  }
+  function transformComponents(matrix) {
+      return { position: getTranslation([0, 0, 0], matrix), rotation: getRotation([0, 0, 0, 1], matrix) };
+  }
+  function applyOffset(parent, offset) {
+      return multiply(create$3(), parent, offset);
+  }
+  function inverseMatrix(matrix) {
+      return invert(create$3(), matrix);
+  }
+  function relativeTransform(source, base) {
+      const inverse = inverseMatrix(base);
+      return inverse && applyOffset(inverse, source);
+  }
+  function offsetBounds(bounds, offset) {
+      const inverse = inverseMatrix(offset);
+      return inverse && bounds.map(point => transformMat4(create$2(), point, inverse));
+  }
+
   function createLayerAllocations(sessions) {
       const webgl = new WeakSet(), projection = new WeakSet();
       const gl1Attributes = typeof WebGLRenderingContext === 'undefined' ? null : WebGLRenderingContext.prototype.getContextAttributes;
@@ -24861,16 +24890,13 @@ void main() {
               throw new TypeError('Position w must equal 1.');
           if (![...p, ...q].every(Number.isFinite))
               throw new TypeError('Transform components must be finite.');
-          const lengthSquared = q.reduce((sum, value) => sum + value * value, 0);
-          if (!lengthSquared || !Number.isFinite(lengthSquared))
+          const transform = rigidTransform(p, q);
+          if (!transform)
               throw new DOMException('Orientation cannot be normalized.', 'InvalidStateError');
-          const length = Math.sqrt(lengthSquared);
-          for (let i = 0; i < 4; i++)
-              q[i] /= length;
-          const geometry = fromRotationTranslation(new Array(16), q, p);
+          const { matrix: geometry, rotation } = transform;
           let matrix, inverse;
           interfaceBrands.transforms.set(this, {
-              position: new DOMPointReadOnly(...p), orientation: new DOMPointReadOnly(...q), geometry,
+              position: new DOMPointReadOnly(...p), orientation: new DOMPointReadOnly(...rotation), geometry,
               matrix: () => {
                   if (!matrix || matrix.buffer.byteLength === 0)
                       matrix = new Float32Array(geometry);
@@ -24878,7 +24904,7 @@ void main() {
               },
               inverse: () => {
                   if (!inverse) {
-                      inverse = XRRigidTransform._fromMatrix(invert(new Array(16), geometry));
+                      inverse = XRRigidTransform._fromMatrix(inverseRigidTransform(geometry));
                       interfaceBrands.transforms.get(inverse).inverse = () => this;
                   }
                   return inverse;
@@ -24886,8 +24912,7 @@ void main() {
           });
       }
       static _fromMatrix(matrix) {
-          const p = getTranslation([0, 0, 0], matrix);
-          const q = getRotation([0, 0, 0, 1], matrix);
+          const { position: p, rotation: q } = transformComponents(matrix);
           return new XRRigidTransform({ x: p[0], y: p[1], z: p[2] }, { x: q[0], y: q[1], z: q[2], w: q[3] });
       }
       get position() { return transformState(this).position; }
@@ -24916,7 +24941,7 @@ void main() {
           this._baseMatrix = null;
           initializeSpaceRelation(this, matrixProvider, create$3());
       }
-      get _inverseBaseMatrix() { return this._baseMatrix && invert(create$3(), this._baseMatrix); }
+      get _inverseBaseMatrix() { return this._baseMatrix && inverseMatrix(this._baseMatrix); }
       _update() { this._baseMatrix = this.matrixProvider(); return this._baseMatrix; }
       _adjustForOriginOffset(_matrix) { }
   }
@@ -24925,7 +24950,7 @@ void main() {
       constructor(session, _type, nativeMatrix, offset = create$3()) {
           super(session, () => {
               const matrix = nativeMatrix();
-              return matrix && multiply(create$3(), matrix, offset);
+              return matrix && applyOffset(matrix, offset);
           });
           this._type = _type;
           this.nativeMatrix = nativeMatrix;
@@ -24933,7 +24958,7 @@ void main() {
           this.onreset = null;
           initializeSpaceRelation(this, nativeMatrix, offset);
           const allocate = this.createOffsetSpace.bind(this);
-          interfaceBrands.referenceOffsets.set(this, transform => allocate(multiply(create$3(), offset, transform)));
+          interfaceBrands.referenceOffsets.set(this, transform => allocate(applyOffset(offset, transform)));
       }
       getOffsetReferenceSpace(transform) {
           const allocate = interfaceBrands.referenceOffsets.get(this);
@@ -24950,11 +24975,8 @@ void main() {
       constructor(session, nativeMatrix, nativeBounds, offset = create$3()) {
           super(session, 'bounded-floor', nativeMatrix, offset);
           this.nativeBounds = nativeBounds;
-          const inverse = invert(create$3(), offset);
-          this.boundsValue = Object.freeze(nativeBounds.map(point => {
-              const p = transformMat4(create$2(), point, inverse);
-              return Object.freeze(new DOMPointReadOnly(p[0], p[1], p[2], 1));
-          }));
+          const bounds = offsetBounds(nativeBounds, offset);
+          this.boundsValue = Object.freeze(bounds.map(p => Object.freeze(new DOMPointReadOnly(p[0], p[1], p[2], 1))));
       }
       get boundsGeometry() { return this.boundsValue; }
       getOffsetReferenceSpace(transform) {
@@ -24977,15 +24999,13 @@ void main() {
   }
   function relativePose(space, base) {
       const source = interfaceBrands.spaceRelations.get(space), target = interfaceBrands.spaceRelations.get(base);
-      if (source.origin === target.origin)
-          return {
-              matrix: multiply(create$3(), invert(create$3(), target.offset), source.offset), emulated: false,
-          };
+      if (source.origin === target.origin) {
+          const matrix = relativeTransform(source.offset, target.offset);
+          return matrix && { matrix, emulated: false };
+      }
       const world = space._update(), baseWorld = base._update();
-      return world && baseWorld ? {
-          matrix: multiply(create$3(), invert(create$3(), baseWorld), world),
-          emulated: source.tracking.emulatedPosition || target.tracking.emulatedPosition,
-      } : null;
+      const matrix = world && baseWorld && relativeTransform(world, baseWorld);
+      return matrix && { matrix, emulated: source.tracking.emulatedPosition || target.tracking.emulatedPosition };
   }
   class XRPose {
       constructor(transform, emulatedPosition, token) {
@@ -25404,6 +25424,69 @@ void main() {
       }
   }
 
+  function eyeViewport(eye, width, height) {
+      const half = Math.floor(width / 2);
+      return { x: eye === 'right' ? half : 0, y: 0,
+          width: eye === 'none' ? width : eye === 'right' ? width - half : half, height };
+  }
+  function eyeProjection(eye, width, height, verticalFov, near, far) {
+      const aspect = eyeViewport(eye, width, height).width / height;
+      return { aspect, matrix: perspective(create$3(), verticalFov, aspect, near, far) };
+  }
+  function viewerMatrices(position, orientation, scale) {
+      const world = fromRotationTranslationScale(create$3(), orientation, position, scale);
+      const view = inverseMatrix(world);
+      if (!view)
+          return null;
+      const eyeView = (distance) => {
+          const eye = translate(create$3(), world, [Math.fround(distance), 0, 0]);
+          return invert(eye, eye);
+      };
+      return { world, view, left: eyeView(-0.02), right: eyeView(0.02) };
+  }
+  function viewTransforms(viewerRelative, inverseViewer, view) {
+      const world = inverseMatrix(view);
+      return world && { world, relative: applyOffset(viewerRelative, applyOffset(inverseViewer, world)) };
+  }
+  function quadProjection(projection, viewWorld, spaceWorld, transform, width, height) {
+      const matrix = applyOffset(spaceWorld, transform);
+      scale(matrix, matrix, [width / 2, height / 2, 1]);
+      multiply(matrix, inverseMatrix(viewWorld), matrix);
+      return multiply(matrix, projection, matrix);
+  }
+  function rayProjection(projection, world) {
+      const inverse = inverseMatrix(projection);
+      if (!inverse || !Array.from(inverse).every(Number.isFinite))
+          return null;
+      return { inverse, world, origin: getTranslation(create$2(), world) };
+  }
+  function unprojectRay(view, u, v) {
+      if (!(u >= 0 && u < 1 && v >= 0 && v < 1))
+          return null;
+      const { inverse, world, origin } = view;
+      const direction = transformMat4(create$2(), [2 * u - 1, 1 - 2 * v, 0], inverse);
+      const depthScale = -direction[2] / length(direction);
+      if (!Number.isFinite(depthScale))
+          return null;
+      transformMat4(direction, direction, world);
+      subtract(direction, direction, origin);
+      normalize$3(direction, direction);
+      return { direction, depthScale };
+  }
+  function tabletCoordinates(view, position, orientation, width, height) {
+      const pointer = fromRotationTranslation(create$3(), orientation, position);
+      multiply(pointer, view, pointer);
+      const x = pointer[12] / (width * 0.5), y = pointer[13] / (height * 0.5);
+      return { x, y, touching: Math.abs(x) <= 1 && Math.abs(y) <= 1 && pointer[14] >= 0 && pointer[14] <= 0.01 };
+  }
+  function tabletRay(world, axisX, axisY, width, height) {
+      const x = axisX * width / height, y = -axisY;
+      const direction = normalize$3(create$2(), [x, y, -1]);
+      const rotation = rotationTo(create(), [0, 0, -1], direction);
+      const ray = fromRotationTranslation(create$3(), rotation, [x * 0.1, y * 0.1, -0.1]);
+      return applyOffset(world, ray);
+  }
+
   function convertNullableFloat(value) {
       if (value === null || value === undefined)
           return;
@@ -25721,9 +25804,8 @@ void main() {
       }
       allocateViewSubImage(layer, view) {
           this.check(layer, view._frame);
-          const stereo = view.eye !== 'none';
-          const half = Math.floor(layer._width / 2);
-          const viewport = new XRViewport(view.eye === 'right' ? half : 0, 0, stereo ? (view.eye === 'right' ? layer._width - half : half) : layer._width, layer._height, geometryAllocation);
+          const { x, y, width, height } = eyeViewport(view.eye, layer._width, layer._height);
+          const viewport = new XRViewport(x, y, width, height, geometryAllocation);
           layer._needsRedraw = false;
           return new XRWebGLSubImage(viewport, layer._color, layer._depth, layer._width, layer._height);
       }
@@ -25801,7 +25883,7 @@ void main() {
                           if (layer instanceof XRProjectionLayer) {
                               gl.disable(gl.CULL_FACE);
                               if (view.eye !== 'none') {
-                                  const left = Math.floor(layer._width / 2) / layer._width;
+                                  const left = eyeViewport('left', layer._width, layer._height).width / layer._width;
                                   const right = view.eye === 'right' && !layer.forceMonoPresentation;
                                   uv = [right ? left : 0, right ? 1 - left : left];
                               }
@@ -25813,10 +25895,7 @@ void main() {
                               const world = frame._world(layer.space);
                               if (!world)
                                   continue;
-                              matrix = multiply(matrix, world, transformMatrix(layer.transform));
-                              scale(matrix, matrix, [layer.width / 2, layer.height / 2, 1]);
-                              multiply(matrix, invert(create$3(), view._worldMatrix), matrix);
-                              multiply(matrix, projectionData(view), matrix);
+                              matrix = quadProjection(projectionData(view), view._worldMatrix, world, transformMatrix(layer.transform), layer.width, layer.height);
                           }
                           gl.uniform2f(gl.getUniformLocation(this.program, 'alphaOptions'), layer.opacity, layer.blendTextureSourceAlpha ? 1 : 0);
                           gl.uniformMatrix4fv(gl.getUniformLocation(this.program, 'matrix'), false, matrix);
@@ -26051,19 +26130,17 @@ void main() {
       constructor(frame, view) {
           super(frame, view);
           this.samples = this.rawValueToMeters === 1 ? new Float32Array(this.width * this.height) : new Uint16Array(this.width * this.height);
-          const origin = getTranslation(create$2(), view._worldMatrix);
-          const inverseProjection = invert(create$3(), projectionData(view));
-          const local = create$2();
-          const world = create$2();
+          const projection = rayProjection(projectionData(view), view._worldMatrix);
+          if (!projection)
+              return;
           for (let y = 0; y < this.height; y++)
               for (let x = 0; x < this.width; x++) {
-                  transformMat4(local, [(x + 0.5) / this.width * 2 - 1, 1 - (y + 0.5) / this.height * 2, 0], inverseProjection);
-                  transformMat4(world, local, view._worldMatrix);
-                  subtract(world, world, origin);
-                  normalize$3(world, world);
-                  const hit = frame.session._device.arScene.getHitTestResults(origin, world)[0];
+                  const ray = unprojectRay(projection, (x + 0.5) / this.width, (y + 0.5) / this.height);
+                  if (!ray)
+                      continue;
+                  const hit = frame.session._device.arScene.getHitTestResults(projection.origin, ray.direction)[0];
                   if (hit) {
-                      const depth = hit.distance * (-local[2] / length(local));
+                      const depth = hit.distance * ray.depthScale;
                       const raw = Math.round(depth / this.rawValueToMeters);
                       this.samples[y * this.width + x] = this.rawValueToMeters === 1 ? depth : raw > 0 && raw <= 65535 ? raw : 0;
                   }
@@ -30867,35 +30944,32 @@ void main() {
           this.global.cancelAnimationFrame(handle);
       }
       onFrameStart(sessionId, renderState) {
+          var _a, _b;
           const session = this.sessions.get(sessionId);
           const near = renderState.depthNear;
           const far = renderState.depthFar;
           const width = session.baseLayer.framebufferWidth;
           const height = session.baseLayer.framebufferHeight;
           if (session.immersive && !this.handheld) {
-              const aspect = Math.floor(width / 2) / height;
-              perspective(this.leftProjectionMatrix, Math.PI / 2, aspect, near, far);
-              perspective(this.rightProjectionMatrix, Math.PI / 2, (width - Math.floor(width / 2)) / height, near, far);
+              const left = eyeProjection('left', width, height, Math.PI / 2, near, far);
+              const right = eyeProjection('right', width, height, Math.PI / 2, near, far);
+              copy$1(this.leftProjectionMatrix, left.matrix);
+              copy$1(this.rightProjectionMatrix, right.matrix);
               if (session.ar && this.arScene)
-                  this.arScene.applicationAspects = [aspect, (width - Math.floor(width / 2)) / height];
-          }
-          else if (session.ar) {
-              const aspect = width / height;
-              perspective(this.projectionMatrix, Math.PI / 2, aspect, near, far);
+                  this.arScene.applicationAspects = [left.aspect, right.aspect];
           }
           else {
-              const aspect = width / height;
-              perspective(this.projectionMatrix, renderState.inlineVerticalFieldOfView, aspect, near, far);
+              const fov = session.ar ? Math.PI / 2 : renderState.inlineVerticalFieldOfView;
+              copy$1(this.projectionMatrix, eyeProjection('none', width, height, fov, near, far).matrix);
           }
-          if (session.ar && this.handheld) {
-              fromRotationTranslationScale(this.matrix, this.gamepads[1].pose.orientation, this.gamepads[1].pose.position, this.scale);
+          const tablet = session.ar && this.handheld ? this.gamepads[1].pose : null;
+          const matrices = viewerMatrices((_a = tablet === null || tablet === void 0 ? void 0 : tablet.position) !== null && _a !== void 0 ? _a : this.position, (_b = tablet === null || tablet === void 0 ? void 0 : tablet.orientation) !== null && _b !== void 0 ? _b : this.quaternion, this.scale);
+          if (matrices) {
+              copy$1(this.matrix, matrices.world);
+              copy$1(this.viewMatrix, matrices.view);
+              copy$1(this.leftViewMatrix, matrices.left);
+              copy$1(this.rightViewMatrix, matrices.right);
           }
-          else {
-              fromRotationTranslationScale(this.matrix, this.quaternion, this.position, this.scale);
-          }
-          invert(this.viewMatrix, this.matrix);
-          invert(this.leftViewMatrix, translateOnX(copy$1(this.leftViewMatrix, this.matrix), -0.02));
-          invert(this.rightViewMatrix, translateOnX(copy$1(this.rightViewMatrix, this.matrix), 0.02));
           if (session.ar && this.arScene)
               this.arScene.stereoEffectEnabled = this.stereoEffectEnabled;
           if (session.immersive) {
@@ -31026,14 +31100,8 @@ void main() {
           return session.enabledFeatures.has(type);
       }
       getViewport(sessionId, eye, layer, target) {
-          const width = layer.framebufferWidth;
-          const height = layer.framebufferHeight;
-          const stereo = eye !== 'none' && !this.handheld;
-          const half = Math.floor(width / 2);
-          target.x = stereo && eye === 'right' ? half : 0;
-          target.y = 0;
-          target.width = stereo ? (eye === 'right' ? width - half : half) : width;
-          target.height = height;
+          const viewportEye = this.handheld || eye === 'none' ? 'none' : eye === 'right' ? 'right' : 'left';
+          Object.assign(target, eyeViewport(viewportEye, layer.framebufferWidth, layer.framebufferHeight));
           return true;
       }
       getProjectionMatrix(eye) {
@@ -31063,21 +31131,15 @@ void main() {
           if (index < 0 || !this.gamepadInputSources[index].active)
               return null;
           const gamepad = this.gamepads[index];
-          let matrix = fromRotationTranslation(create$3(), gamepad.pose.orientation, gamepad.pose.position);
-          if (this.handheld) {
-              if (poseType === 'grip')
-                  return null;
-              const x = gamepad.axes[0] * this.deviceSize.width / this.deviceSize.height;
-              const y = -gamepad.axes[1];
-              const direction = normalize$3(create$2(), [x, y, -1]);
-              const rotation = rotationTo(create(), [0, 0, -1], direction);
-              const ray = fromRotationTranslation(create$3(), rotation, [x * 0.1, y * 0.1, -0.1]);
-              matrix = multiply(create$3(), this.matrix, ray);
-          }
+          if (this.handheld && poseType === 'grip')
+              return null;
+          const matrix = this.handheld
+              ? tabletRay(this.matrix, gamepad.axes[0], gamepad.axes[1], this.deviceSize.width, this.deviceSize.height)
+              : fromRotationTranslation(create$3(), gamepad.pose.orientation, gamepad.pose.position);
           const inverse = coordinateSystem._inverseBaseMatrix;
           if (!inverse)
               return null;
-          return new XRPose(XRRigidTransform._fromMatrix(multiply(create$3(), inverse, matrix)), false, geometryAllocation);
+          return new XRPose(XRRigidTransform._fromMatrix(applyOffset(inverse, matrix)), false, geometryAllocation);
       }
       onWindowResize() {
       }
@@ -31112,24 +31174,16 @@ void main() {
               canvas.remove();
           this.div.remove();
       }
+      tabletContact() {
+          const pointer = this.gamepads[0].pose;
+          return tabletCoordinates(this.viewMatrix, pointer.position, pointer.orientation, this.deviceSize.width, this.deviceSize.height);
+      }
       _isPointerCloseEnoughToTablet() {
-          const pose = this.gamepads[0].pose;
-          const matrix = fromRotationTranslation(create$3(), pose.orientation, pose.position);
-          multiply(matrix, this.viewMatrix, matrix);
-          const dx = matrix[12] / (this.deviceSize.width * 0.5);
-          const dy = matrix[13] / (this.deviceSize.height * 0.5);
-          const dz = matrix[14];
-          return dx <= 1.0 && dx >= -1 &&
-              dy <= 1.0 && dy >= -1 &&
-              dz <= 0.01 && dz >= 0.0;
+          return this.tabletContact().touching;
       }
       _getTouchCoordinates() {
-          const pose = this.gamepads[0].pose;
-          const matrix = fromRotationTranslation(create$3(), pose.orientation, pose.position);
-          multiply(matrix, this.viewMatrix, matrix);
-          const dx = matrix[12] / (this.deviceSize.width * 0.5);
-          const dy = matrix[13] / (this.deviceSize.height * 0.5);
-          return [dx, dy];
+          const { x, y } = this.tabletContact();
+          return [x, y];
       }
       _hitTest(sessionId, hitTestSources, hitTestResults) {
           let activeHitTestSourceNum = 0;
@@ -31398,11 +31452,6 @@ void main() {
           mapping: 'xr-standard',
           axes: [0, 0, 0, 0]
       };
-  };
-  const tmpVec3 = create$2();
-  const translateOnX = (matrix, distance) => {
-      set(tmpVec3, distance, 0, 0);
-      return translate(matrix, matrix, tmpVec3);
   };
 
   var _a;
@@ -32269,7 +32318,7 @@ void main() {
                                   resolve(new XRReferenceSpace(this, type, viewerMatrix));
                               }
                               else {
-                                  const world = invert(create$3(), inverse);
+                                  const world = inverseMatrix(inverse);
                                   resolve(type === 'bounded-floor'
                                       ? new XRBoundedReferenceSpace(this, () => world, HALL_PLAY_AREA)
                                       : new XRReferenceSpace(this, type, () => world));
@@ -32568,7 +32617,7 @@ void main() {
               const world = this._world(space);
               if (!world)
                   throw new DOMException('Space is not tracked.', 'OperationError');
-              const anchor = new XRAnchor(this.session, multiply(create$3(), world, transformMatrix(pose)));
+              const anchor = new XRAnchor(this.session, applyOffset(world, transformMatrix(pose)));
               return new Promise((resolve, reject) => queueMicrotask(() => {
                   if (this.session.ended) {
                       anchor.delete();
@@ -32671,14 +32720,19 @@ void main() {
           const viewerWorld = session._viewer._update();
           if (!viewerWorld)
               return null;
-          const inverseViewer = invert(create$3(), viewerWorld);
+          const inverseViewer = inverseMatrix(viewerWorld);
+          if (!inverseViewer)
+              return null;
           const transform = XRRigidTransform._fromMatrix(relative.matrix);
           const device = session._device;
           const eyes = session._mode === 'inline' || device.handheld ? ['none'] : ['left', 'right'];
-          const views = eyes.map((eye, index) => {
-              const viewWorld = invert(create$3(), device.getBaseViewMatrix(eye));
-              return new XRView(frame, eye, XRRigidTransform._fromMatrix(multiply(create$3(), relative.matrix, multiply(create$3(), inverseViewer, viewWorld))), device.getProjectionMatrix(eye), viewWorld, index, geometryAllocation);
-          });
+          const views = [];
+          for (const eye of eyes) {
+              const view = viewTransforms(relative.matrix, inverseViewer, device.getBaseViewMatrix(eye));
+              if (!view)
+                  return null;
+              views.push(new XRView(frame, eye, XRRigidTransform._fromMatrix(view.relative), device.getProjectionMatrix(eye), view.world, views.length, geometryAllocation));
+          }
           return new XRViewerPose(transform, views, relative.emulated, geometryAllocation);
       }
       enumerableMembers(XRFrame.prototype, ['session', 'predictedDisplayTime', 'getPose', 'getViewerPose', 'getJointPose', 'fillPoses', 'fillJointRadii', 'getHitTestResults', 'getHitTestResultsForTransientInput']);

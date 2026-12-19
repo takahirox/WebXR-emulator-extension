@@ -1,4 +1,5 @@
-import {mat4, vec3} from 'gl-matrix';
+import {mat4} from 'gl-matrix';
+import {applyOffset, inverseMatrix, inverseRigidTransform, offsetBounds, relativeTransform, rigidTransform, transformComponents} from '../math/transforms';
 import type {XRSession} from './runtime';
 import {interfaceBrands} from './interface-brand';
 
@@ -38,15 +39,12 @@ export class XRRigidTransform {
     const p = convertPoint(position), q = convertPoint(orientation);
     if (p[3] !== 1) throw new TypeError('Position w must equal 1.');
     if (![...p, ...q].every(Number.isFinite)) throw new TypeError('Transform components must be finite.');
-    const lengthSquared = q.reduce((sum, value) => sum + value * value, 0);
-    if (!lengthSquared || !Number.isFinite(lengthSquared)) throw new DOMException('Orientation cannot be normalized.', 'InvalidStateError');
-    const length = Math.sqrt(lengthSquared);
-    for (let i = 0; i < 4; i++) q[i] /= length;
-    // Keep double-precision geometry independent of the exported mutable array.
-    const geometry = mat4.fromRotationTranslation(new Array(16) as mat4, q, p);
+    const transform = rigidTransform(p, q);
+    if (!transform) throw new DOMException('Orientation cannot be normalized.', 'InvalidStateError');
+    const {matrix: geometry, rotation} = transform;
     let matrix: Float32Array | undefined, inverse: XRRigidTransform | undefined;
     interfaceBrands.transforms.set(this, {
-      position: new DOMPointReadOnly(...p), orientation: new DOMPointReadOnly(...q), geometry,
+      position: new DOMPointReadOnly(...p), orientation: new DOMPointReadOnly(...rotation), geometry,
       // These closures retain the allocating realm even through borrowed getters.
       matrix: () => {
         if (!matrix || matrix.buffer.byteLength === 0) matrix = new Float32Array(geometry);
@@ -54,7 +52,7 @@ export class XRRigidTransform {
       },
       inverse: () => {
         if (!inverse) {
-          inverse = XRRigidTransform._fromMatrix(mat4.invert(new Array(16) as mat4, geometry)!);
+          inverse = XRRigidTransform._fromMatrix(inverseRigidTransform(geometry)!);
           interfaceBrands.transforms.get(inverse)!.inverse = () => this;
         }
         return inverse;
@@ -62,8 +60,7 @@ export class XRRigidTransform {
     });
   }
   static _fromMatrix(matrix: mat4) {
-    const p = mat4.getTranslation([0, 0, 0], matrix);
-    const q = mat4.getRotation([0, 0, 0, 1], matrix);
+    const {position: p, rotation: q} = transformComponents(matrix);
     return new XRRigidTransform({x: p[0], y: p[1], z: p[2]}, {x: q[0], y: q[1], z: q[2], w: q[3]});
   }
   get position() { return transformState(this).position; }
@@ -91,7 +88,7 @@ export class XRSpace extends interfaceBrands.SpaceObject {
     super();
     initializeSpaceRelation(this, matrixProvider, mat4.create());
   }
-  get _inverseBaseMatrix() { return this._baseMatrix && mat4.invert(mat4.create(), this._baseMatrix); }
+  get _inverseBaseMatrix() { return this._baseMatrix && inverseMatrix(this._baseMatrix); }
   _update() { this._baseMatrix = this.matrixProvider(); return this._baseMatrix; }
   _adjustForOriginOffset(_matrix: mat4) {} // Offset is already in _baseMatrix.
 }
@@ -104,11 +101,11 @@ export class XRReferenceSpace extends XRSpace {
   constructor(session: XRSession, readonly _type: string, protected nativeMatrix: () => mat4 | null, protected offset = mat4.create()) {
     super(session, () => {
       const matrix = nativeMatrix();
-      return matrix && mat4.multiply(mat4.create(), matrix, offset);
+      return matrix && applyOffset(matrix, offset);
     });
     initializeSpaceRelation(this, nativeMatrix, offset);
     const allocate = this.createOffsetSpace.bind(this);
-    interfaceBrands.referenceOffsets.set(this, transform => allocate(mat4.multiply(mat4.create(), offset, transform)));
+    interfaceBrands.referenceOffsets.set(this, transform => allocate(applyOffset(offset, transform)));
   }
   getOffsetReferenceSpace(transform: XRRigidTransform) {
     const allocate = interfaceBrands.referenceOffsets.get(this);
@@ -127,11 +124,8 @@ export class XRBoundedReferenceSpace extends XRReferenceSpace {
   constructor(session: XRSession, nativeMatrix: () => mat4 | null,
     private readonly nativeBounds: readonly (readonly [number, number, number])[], offset = mat4.create()) {
     super(session, 'bounded-floor', nativeMatrix, offset);
-    const inverse = mat4.invert(mat4.create(), offset)!;
-    this.boundsValue = Object.freeze(nativeBounds.map(point => {
-      const p = vec3.transformMat4(vec3.create(), point, inverse);
-      return Object.freeze(new DOMPointReadOnly(p[0], p[1], p[2], 1));
-    }));
+    const bounds = offsetBounds(nativeBounds, offset)!;
+    this.boundsValue = Object.freeze(bounds.map(p => Object.freeze(new DOMPointReadOnly(p[0], p[1], p[2], 1))));
   }
   get boundsGeometry() { return this.boundsValue; }
   override getOffsetReferenceSpace(transform: XRRigidTransform): XRBoundedReferenceSpace {
@@ -158,14 +152,13 @@ export function relativePose(space: XRSpace, base: XRSpace) {
   const source = interfaceBrands.spaceRelations.get(space)!, target = interfaceBrands.spaceRelations.get(base)!;
   // A shared native origin has a statically known relative relationship even
   // when its absolute tracking is unavailable or estimated.
-  if (source.origin === target.origin) return {
-    matrix: mat4.multiply(mat4.create(), mat4.invert(mat4.create(), target.offset)!, source.offset), emulated: false,
-  };
+  if (source.origin === target.origin) {
+    const matrix = relativeTransform(source.offset, target.offset);
+    return matrix && {matrix, emulated: false};
+  }
   const world = space._update(), baseWorld = base._update();
-  return world && baseWorld ? {
-    matrix: mat4.multiply(mat4.create(), mat4.invert(mat4.create(), baseWorld)!, world),
-    emulated: source.tracking.emulatedPosition || target.tracking.emulatedPosition,
-  } : null;
+  const matrix = world && baseWorld && relativeTransform(world, baseWorld);
+  return matrix && {matrix, emulated: source.tracking.emulatedPosition || target.tracking.emulatedPosition};
 }
 export class XRPose {
   constructor(transform: XRRigidTransform, emulatedPosition: boolean, token?: symbol) {
