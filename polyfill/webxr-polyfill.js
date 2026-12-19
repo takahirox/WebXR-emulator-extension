@@ -30374,8 +30374,8 @@ void main() {
           this.resetControls = () => { };
           this.cleanup = [];
           this.appTexture = { value: dummyCanvasTexture };
+          this.touchPointerId = null;
           this.applicationAspects = null;
-          this.isTouched = false;
           this.onCameraPoseUpdate = null;
           this.onTabletPoseUpdate = null;
           this.onTouch = null;
@@ -30477,13 +30477,42 @@ void main() {
               raycaster.setFromCamera(mouse, camera);
               return raycaster.intersectObjects(targetObjects, false);
           };
-          const cancel = () => this.cancelTouch();
-          renderer.domElement.addEventListener('pointercancel', cancel);
-          renderer.domElement.addEventListener('lostpointercapture', cancel);
+          const startTouch = (event) => {
+              var _a;
+              if (!this.handheld || event.button !== 2 || this.touchPointerId !== null)
+                  return;
+              const [hit] = raycast(event);
+              if ((hit === null || hit === void 0 ? void 0 : hit.object) !== screen)
+                  return;
+              this.touchPointerId = event.pointerId;
+              cameraControls.enabled = false;
+              (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
+          };
+          const cancelPointer = (event) => {
+              if (event.pointerId === this.touchPointerId)
+                  this.cancelTouch();
+          };
+          renderer.domElement.addEventListener('pointerdown', startTouch);
+          renderer.domElement.addEventListener('pointercancel', cancelPointer);
+          renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
           renderer.domElement.addEventListener('pointerup', event => {
-              if (event.button === 2)
+              if (event.pointerId === this.touchPointerId && event.button === 2)
                   this.finishTouch();
           });
+          renderer.domElement.addEventListener('pointermove', event => {
+              var _a;
+              if (event.button === 2 && (event.buttons & 2))
+                  return startTouch(event);
+              if (event.pointerId !== this.touchPointerId)
+                  return;
+              if (event.button === 2)
+                  return this.finishTouch();
+              const [hit] = raycast(event);
+              if ((hit === null || hit === void 0 ? void 0 : hit.object) !== screen)
+                  return this.finishTouch();
+              (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
+          });
+          const cancel = () => this.cancelTouch();
           window.addEventListener('blur', cancel);
           this.cleanup.push(() => window.removeEventListener('blur', cancel));
           renderer.domElement.addEventListener('mousedown', event => {
@@ -30493,19 +30522,6 @@ void main() {
                   mouseDownTime = null;
                   if (!transformControls.dragging && raycast(event).length > 0) {
                       mouseDownTime = performance.now();
-                  }
-              }
-              else if (event.button === 2) {
-                  if (this.isTouched) {
-                      return;
-                  }
-                  const results = raycast(event);
-                  if (results.length > 0 && results[0].object === screen) {
-                      this.isTouched = true;
-                      cameraControls.enabled = false;
-                      if (this.onTouch) {
-                          this.onTouch(results[0].point.toArray());
-                      }
                   }
               }
               event.preventDefault();
@@ -30542,24 +30558,10 @@ void main() {
                           break;
                   }
               }
-              else if (event.button === 2) {
-                  this.finishTouch();
-              }
               event.preventDefault();
           }, false);
           renderer.domElement.addEventListener('mousemove', event => {
               event.preventDefault();
-              if (!this.isTouched) {
-                  return;
-              }
-              const results = raycast(event);
-              if (results.length === 0 || results[0].object !== screen) {
-                  this.finishTouch();
-                  return;
-              }
-              if (this.onTouch) {
-                  this.onTouch(results[0].point.toArray());
-              }
           }, false);
           const compositeScene = new Scene();
           const compositeCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -30660,9 +30662,13 @@ void main() {
       }
       finishTouch(cancelled = false) {
           var _a;
-          if (!this.isTouched)
+          const pointerId = this.touchPointerId;
+          if (pointerId === null)
               return;
-          this.isTouched = false;
+          this.touchPointerId = null;
+          const canvas = this.renderer.domElement;
+          if (cancelled && canvas.hasPointerCapture(pointerId))
+              canvas.releasePointerCapture(pointerId);
           this.resetControls();
           (_a = this.onRelease) === null || _a === void 0 ? void 0 : _a.call(this, cancelled);
       }
@@ -30670,11 +30676,11 @@ void main() {
       eject() {
           var _a;
           this.onTouch = this.onRelease = null;
+          this.cancelTouch();
           (_a = this.domOverlay) === null || _a === void 0 ? void 0 : _a.dispose();
           this.domOverlay = null;
           const element = this.renderer.domElement;
           element.remove();
-          this.isTouched = false;
           this.resetControls();
           this.released();
       }

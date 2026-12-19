@@ -478,16 +478,64 @@ try {
     return {x: rect.x, y: rect.y, width: rect.width, height: rect.height};
   });
   assert(canvasBox);
+  const phonePoint = {x: canvasBox.x + canvasBox.width / 2, y: canvasBox.y + canvasBox.height / 2};
+  const capture = await page.evaluateHandle(() => {
+    const canvas = (window as unknown as import('./browser-types').PanelProbeWindow).panelProbe!.renderer.domElement;
+    let mouseId = -1, touchLost = false;
+    canvas.addEventListener('pointerdown', event => {
+      if (event.pointerType === 'mouse') mouseId = event.pointerId;
+    }, {once: true});
+    canvas.addEventListener('lostpointercapture', event => {
+      if (event.pointerType === 'touch') touchLost = true;
+    }, {once: true});
+    return () => ({mouseId, mouseCaptured: canvas.hasPointerCapture(mouseId), touchLost});
+  });
   const phoneEventsBeforeTouch = await page.evaluate(() => ({...(window as unknown as SmokeWindow).smoke.state.events}));
-  await page.mouse.move(canvasBox.x + canvasBox.width / 2, canvasBox.y + canvasBox.height / 2);
+  await page.mouse.move(phonePoint.x, phonePoint.y);
   await page.mouse.down({button: 'right'});
   await page.waitForFunction(before => (window as unknown as SmokeWindow).smoke.state.transientHits > 0 && (window as unknown as SmokeWindow).smoke.state.events.selectstart > (before.selectstart || 0), phoneEventsBeforeTouch);
   const arHitCounts = await page.evaluate(() => ({persistent: (window as unknown as SmokeWindow).smoke.state.hits, transient: (window as unknown as SmokeWindow).smoke.state.transientHits}));
+  await cdp.send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [phonePoint]});
+  await cdp.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+  const nextPhoneFrame = async () => {
+    const frame = await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.frames);
+    await page.waitForFunction(before => (window as unknown as SmokeWindow).smoke.state.frames > before, frame);
+  };
+  await nextPhoneFrame();
+  const {mouseId, mouseCaptured, touchLost} = await capture.evaluate(read => read());
+  assert(mouseCaptured && touchLost, 'the touch lost capture while the mouse retained it');
+  assert.deepEqual(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.eventOrder), ['added', 'selectstart'],
+    'a second pointer losing capture leaves the original phone contact active');
   assert.deepEqual(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.inputModes), ['screen']);
   await page.mouse.up({button: 'right'});
   await page.waitForFunction(before => (window as unknown as SmokeWindow).smoke.state.events.selectend > (before.selectend || 0), phoneEventsBeforeTouch);
   await page.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.eventOrder.includes('removed'));
   assert.deepEqual(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.eventOrder), ['added', 'selectstart', 'select', 'selectend', 'removed']);
+  for (const reason of ['blur', 'hidden']) {
+    const offset = await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.eventOrder.length);
+    await page.mouse.down({button: 'right'});
+    await nextPhoneFrame();
+    assert.equal(await capture.evaluate(read => read().mouseCaptured), true, 'phone captured the right button');
+    await page.evaluate(reason => {
+      if (reason === 'blur') window.dispatchEvent(new Event('blur'));
+      else {
+        // Exercise visibility cleanup independently of the blur that normally precedes it.
+        Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
+        try { document.dispatchEvent(new Event('visibilitychange')); }
+        finally {
+          Reflect.deleteProperty(document, 'visibilityState');
+          document.dispatchEvent(new Event('visibilitychange'));
+        }
+      }
+    }, reason);
+    await nextPhoneFrame();
+    assert.equal(await capture.evaluate(read => read().mouseCaptured), false, reason + ' releases capture before mouseup');
+    await page.mouse.up({button: 'right'});
+    await nextPhoneFrame();
+    assert.deepEqual(await page.evaluate(offset => (window as unknown as SmokeWindow).smoke.state.eventOrder.slice(offset), offset),
+      ['added', 'selectstart', 'selectend', 'removed'], reason + ' ends the contact once without selection');
+  }
+  await capture.dispose();
   await page.screenshot({path: path.join(root, 'test-results/ar.png')});
   console.log('Checking AR screen color, orientation, and alpha compositing');
   async function textureMode(mode: 'transparent' | 'pattern') {
@@ -588,7 +636,8 @@ try {
   await deviceChangeProbe.dispose();
   assert.deepEqual(deviceChange, {valid: true, order: ['listener', 'property']}, 'real devicechange reaches both styles once within native dispatch');
   console.log('Checking Android AR API conformance');
-  conformance.push(await runConformance(page, 'immersive-ar', true));
+  // TransformControls calls setPointerCapture, so scripted button edges need a live pointer ID.
+  conformance.push(await runConformance(page, 'immersive-ar', true, mouseId));
   await checkProfileSwitchProbe(profileSwitchProbe);
   await profileSwitchProbe.dispose();
   console.log('Checking shared bulk buffers in an isolated page');
