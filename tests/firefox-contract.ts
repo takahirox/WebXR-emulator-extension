@@ -53,9 +53,27 @@ export async function runFirefoxContract(firefox: Firefox, origin: string) {
   await firefox.request('POST','/window',{handle:other.handle});
   check((await firefox.evaluate<unknown[]>('return window.bridge')).length===0,'panel input isolated from another tab');
   await firefox.request('DELETE','/window');await firefox.request('POST','/window',{handle:inspected});
+  await firefox.panel(`
+    window.browser.runtime.onMessage.addListener(({source, message}) => {
+      if (source === 'background' && message.action === 'device-session-state' &&
+          message.tabId === window.chrome.devtools.inspectedWindow.tabId && message.frameId === 0) {
+        window.sessionStatus = message;
+      }
+    });
+  `);
   await firefox.evaluate(`(${observeXR.toString()})()`);
   await activate(firefox,`return window.smoke.start('immersive-vr')`);
   await eventually(()=>firefox.evaluate<number>('return window.smoke.state.frames'),n=>n>=30,'fixture frames');
+  await eventually(() => firefox.panel<boolean>(`return window.sessionStatus?.state.mode === 'immersive-vr'`), Boolean, 'top-frame live status');
+  check(await firefox.panel<boolean>(`
+    const {tabId, frameId, documentId, requestId, state} = window.sessionStatus;
+    return window.browser.runtime.sendMessage({source: 'panel', message: {
+      action: 'webxr-session-command', tabId, frameId, documentId, requestId, sessionId: state.sessionId,
+      command: {kind: 'pose', target: 'device', pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}}
+    }});
+  `), 'session command acknowledged by the live Firefox frame');
+  await eventually(() => firefox.evaluate<number>('return window.smoke.state.viewerPosition[0]'), x => x === 0.125, 'scoped viewer pose');
+  await eventually(() => firefox.panel<number>('return window.sessionStatus.state.device.position[0]'), x => x === 0.125, 'page pose projected to panel');
   const inputBefore=await firefox.evaluate<any>('return window.smoke.state');
   check(await firefox.panel<number>(panelPose,[[0.5,1.5,-1],[0.65,1.4,-0.8]])===1,'real panel TransformControls moves tracked controller');
   await eventually(()=>firefox.evaluate<any>('return window.smoke.state.inputPositions.right'),p=>Math.abs(p?.[0]-0.65)<0.001,'application receives controller pose');
@@ -67,6 +85,7 @@ export async function runFirefoxContract(firefox: Firefox, origin: string) {
   const sequence=await firefox.evaluate<any>('return window.smoke.state.eventOrder');
   assert.deepEqual(sequence.filter((s:string)=>s!=='added'),['selectstart','select','selectend','squeezestart','squeeze','squeezeend']);passed.push('tracked select/squeeze sequencing');
   await firefox.evaluate('return window.smoke.stop()');
+  await eventually(() => firefox.panel<boolean>('return window.sessionStatus?.state.mode === null'), Boolean, 'ended session projection');
   const stopped=await firefox.evaluate<number>('return window.smoke.state.frames');
   await new Promise(resolve=>setTimeout(resolve,150));
   check(await firefox.evaluate<number>('return window.smoke.state.frames')===stopped,'explicit end stops XR callbacks');
