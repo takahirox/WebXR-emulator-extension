@@ -32,7 +32,7 @@ const DEFAULT_POINTER_POSITION = [0, 1.6, -0.15];
 const dummyCanvasTexture = new CanvasTexture<HTMLCanvasElement | OffscreenCanvas>(document.createElement('canvas'));
 dummyCanvasTexture.colorSpace = SRGBColorSpace;
 const raycaster = new Raycaster();
-type TouchEnd = 'release' | 'cancel' | 'blur';
+type TouchEnd = 'release' | 'cancel' | 'cancel-all';
 
 export default class ARScene {
   renderer!: WebGLRenderer;
@@ -205,7 +205,10 @@ export default class ARScene {
       transformControls.connect(canvas);
     };
     this.setSceneTool = tool => {
-      if (tool !== this.sceneTool) this.cancelTransform();
+      if (tool !== this.sceneTool) {
+        this.cancelTransform();
+        this.finishTouch('cancel-all');
+      }
       this.sceneTool = tool;
       transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
       if (tool !== 'disabled') transformControls.setMode(tool);
@@ -237,7 +240,14 @@ export default class ARScene {
     const cancelPointer = (event: PointerEvent) => {
       if (event.pointerId === this.touchPointerId) this.cancelTouch();
     };
-    renderer.domElement.addEventListener('pointerdown', startTouch);
+    renderer.domElement.addEventListener('pointerdown', event => {
+      // A second pointer's compatibility mouse click would switch tools and cancel the held touch.
+      if (this.touchPointerId !== null && event.pointerId !== this.touchPointerId) {
+        event.preventDefault();
+        return;
+      }
+      startTouch(event);
+    });
     renderer.domElement.addEventListener('pointercancel', cancelPointer);
     renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
     renderer.domElement.addEventListener('pointerup', event => {
@@ -253,7 +263,7 @@ export default class ARScene {
       if (hit?.object !== screen) return this.finishTouch();
       this.onTouch?.(hit.point.toArray());
     });
-    const cancel = () => this.finishTouch('blur');
+    const cancel = () => this.finishTouch('cancel-all');
     window.addEventListener('blur', cancel);
     this.cleanup.push(() => window.removeEventListener('blur', cancel));
 
@@ -408,8 +418,8 @@ export default class ARScene {
 
   private finishTouch(reason: TouchEnd = 'release') {
     const pointerId = this.touchPointerId;
-    // Blur also cancels releases queued since the last frame, after pointerup.
-    if (pointerId === null && reason !== 'blur') return;
+    // Blur and tool changes also cancel releases queued since the last frame, after pointerup.
+    if (pointerId === null && reason !== 'cancel-all') return;
     if (pointerId !== null) {
       // Leaving the screen can finish a selection before pointerup. Clear
       // ownership first so lostpointercapture cannot cancel it.
