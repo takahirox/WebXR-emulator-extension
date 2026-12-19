@@ -33,7 +33,7 @@ export class SessionInput {
   private held = new Map<number, Set<Action>>();
   private hidden = false;
   private cancelHeld = false;
-  private buttons: {slot: number; action: Action; pressed: boolean}[] = [];
+  private buttons: {slot: number; sourceId: number | undefined; action: Action; pressed: boolean}[] = [];
   private contacts: Contact[] = [];
   private current?: Contact;
 
@@ -54,7 +54,7 @@ export class SessionInput {
   }
 
   button(slot: number, action: Action, pressed: boolean) {
-    if (!this.hidden) this.buttons.push({slot, action, pressed});
+    if (!this.hidden) this.buttons.push({slot, sourceId: this.controllers.get(slot)?.id, action, pressed});
   }
 
   sampleControllers(active: Controller[]) {
@@ -79,10 +79,10 @@ export class SessionInput {
       this.held.clear();
       this.cancelHeld = false;
     }
-    for (const {slot, action, pressed} of buttons) {
+    for (const {slot, sourceId, action, pressed} of buttons) {
       const source = next.get(slot);
-      if (!source) continue;
-      // A retired source's release cannot complete an action on its replacement.
+      // Allow input before the first sample, but never transfer a retired source's edges.
+      if (!source || (sourceId !== undefined && source.id !== sourceId)) continue;
       const held = this.held.get(source.id) ?? new Set<Action>();
       if (pressed === held.has(action)) continue;
       if (pressed) held.add(action);

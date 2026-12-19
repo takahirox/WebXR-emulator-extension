@@ -112,3 +112,34 @@ test('button taps preserve order and commit excludes writes during dispatch', ()
   assert.notEqual(replaced.sources[0].id, a.id);
   assert.notEqual(replaced.sources[1].id, b.id);
 });
+
+test('queued taps stay with their source when one controller is replaced', () => {
+  const input = new SessionInput();
+  const right = {slot: 0, handedness: 'right', targetRayMode: 'tracked-pointer', profiles: ['test'], hasGamepad: true};
+  const left = {...right, slot: 1, handedness: 'left'};
+  const first = input.sampleControllers([right, left]);
+  const [original, retained] = first.sources;
+  first.commit();
+
+  for (const action of ['select', 'squeeze'] as const) {
+    input.button(0, action, true);
+    input.button(1, action, true);
+    input.button(0, action, false);
+    input.button(1, action, false);
+  }
+  const replacement = {...right, profiles: ['changed']};
+  const frame = input.sampleControllers([replacement, left]);
+  assert.deepEqual(frame.retired, [original.id]);
+  assert.notEqual(frame.sources[0].id, original.id);
+  assert.equal(frame.sources[1].id, retained.id);
+  assert.deepEqual(frame.actions, [
+    {id: retained.id, action: 'select', phase: 'start'},
+    {id: retained.id, action: 'select', phase: 'complete'},
+    {id: retained.id, action: 'squeeze', phase: 'start'},
+    {id: retained.id, action: 'squeeze', phase: 'complete'},
+  ]);
+  input.button(0, 'select', true);
+  frame.commit();
+  assert.deepEqual(input.sampleControllers([replacement, left]).actions,
+    [{id: frame.sources[0].id, action: 'select', phase: 'start'}]);
+});
