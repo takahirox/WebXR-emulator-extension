@@ -353,8 +353,24 @@ try {
   const firstReplies = await eventually(readStatuses, replies => replies.some(r => r.state.mode && r.frameId), 'first live frame');
   const firstRoute = firstReplies.reverse().find(r => r.state.mode && r.frameId)!;
   const move: SessionCommand = {kind: 'pose', target: 'device', pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}};
-  assert.equal(await sendCommand(firstRoute, move), true);
+  // These two doubles straddle the tolerance only after Float32 storage.
+  const accepted = {...move, pose: {...move.pose, quaternion: [0, 0, 0, 1.0009999]}};
+  const rejected = {...move, pose: {position: [0.25, 1.6, 0], quaternion: [0, 0, 0, 1.00099999]}};
+  assert.equal(await sendCommand(firstRoute, accepted), true);
   await firstFrame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === 0.125);
+  const projected = await eventually(async () => (await readStatuses()).find(r =>
+    r.frameId === firstRoute.frameId && r.state.mode && r.state.device.position[0] === 0.125 &&
+    r.state.device.quaternion[3] === Math.fround(1.0009999)), Boolean, 'acknowledged Float32 pose');
+  assert(projected);
+  assert.notEqual(await sendCommand(firstRoute, rejected), true);
+  await firstFrame.evaluate(detail => {
+    // MAIN must also reject a direct page event before mutating the viewer.
+    window.dispatchEvent(new CustomEvent('webxr-session-command', {detail}));
+    window.dispatchEvent(new CustomEvent('webxr-session-query'));
+  }, {sessionId: firstRoute.state.sessionId, command: rejected});
+  const queried = await eventually(async () => (await readStatuses()).find(r =>
+    r.frameId === firstRoute.frameId && r.revision > projected.revision), Boolean, 'fresh status after rejected pose');
+  assert.deepEqual(queried?.state, projected.state);
   const beforeGizmo = await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.frames);
   assert.equal(await panel.evaluate(() => {
     const {scene} = (window as unknown as import('./browser-types').PanelProbeWindow).panelProbe!;
@@ -389,9 +405,31 @@ try {
   const afterOverflow = await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state);
   assert.deepEqual(afterOverflow.viewerPosition, beforeOverflow.viewerPosition);
   assert.deepEqual(afterOverflow.views, beforeOverflow.views);
+  await firstFrame.evaluate(() => {
+    for (const [objectName, x, angle] of [['rightController', 0.75, 0.2], ['leftController', -0.625, -0.3]] as const) {
+      window.dispatchEvent(new CustomEvent('webxr-input-pose', {detail: {
+        objectName, position: [x, 1.5, -1], quaternion: [Math.sin(angle / 2), 0, 0, Math.cos(angle / 2)]
+      }}));
+    }
+  });
+  await firstFrame.waitForFunction(() => {
+    const {right, left} = (window as unknown as SmokeWindow).smoke.state.inputPositions;
+    return right?.[0] === 0.75 && left?.[0] === -0.625;
+  });
+  const controllerPositions = () => firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.inputPositions);
+  const beforeReload = await controllerPositions();
   await panel.evaluate(() => { location.reload(); });
   await eventually(() => panel.evaluate(() => document.querySelector('#headsetPosition')?.textContent),
     value => value === '0.13 1.60 0.00', 'reopened panel restores the first viewer pose');
+  const panelControllers = () => panel.evaluate(() => ['right', 'left'].map(hand => ({
+    position: document.querySelector('#' + hand + 'ControllerPosition')?.textContent,
+    rotation: document.querySelector('#' + hand + 'ControllerRotation')?.textContent
+  })));
+  await eventually(panelControllers, ([right, left]) =>
+    right.position === '0.75 1.50 -1.00' && left.position === '-0.63 1.50 -1.00' &&
+    right.rotation === '0.20 0.00 0.00' && left.rotation === '-0.30 0.00 0.00',
+    'reopened panel restores both controller transforms');
+  assert.deepEqual(await controllerPositions(), beforeReload, 'reopening preserves the live controller poses');
   await observeStatuses();
   await firstFrame.evaluate(() => { window.dispatchEvent(new CustomEvent('webxr-session-query')); });
   await startFrame(secondFrame);
@@ -401,6 +439,10 @@ try {
     0.125, 'starting a sibling session preserves the first viewer pose');
   assert.equal(await secondFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]),
     0, 'the sibling starts with the shared default, independent of the restored pose');
+  assert.deepEqual(await secondFrame.evaluate(() => {
+    const {right, left} = (window as unknown as SmokeWindow).smoke.state.inputPositions;
+    return [right[0], left[0]];
+  }), [0.5, -0.5], 'restored controller poses stay local to the first frame');
   const route = liveFrames.reverse().find(r => r.state.mode && r.frameId === firstRoute.frameId)!;
   const sibling = liveFrames.find(r => r.state.mode && r.frameId && r.frameId !== route.frameId)!;
   assert.equal(await sendCommand({...route, frameId: sibling.frameId}, move), false, 'wrong document rejected');
@@ -422,6 +464,8 @@ try {
   await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.stop());
   const headsetPosition = () => panel.evaluate(() => document.querySelector('#headsetPosition')?.textContent);
   await eventually(headsetPosition, value => value === '0.00 1.60 0.00', 'reopened editor drops the ended session pose');
+  assert.deepEqual((await panelControllers()).map(controller => controller.position),
+    ['0.50 1.50 -1.00', '-0.50 1.50 -1.00'], 'both restored controllers clear on session end');
   await startFrame(firstFrame);
   await eventually(readStatuses, replies => replies.some(r => r.frameId === route.frameId &&
     r.state.sessionId > route.state.sessionId && r.state.mode && r.state.device.position[0] === 0), 'new session startup pose');

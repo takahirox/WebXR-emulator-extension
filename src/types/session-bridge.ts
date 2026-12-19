@@ -13,7 +13,7 @@ export type SessionCommand =
 
 export type SessionState = {sessionId: number} & (
   | {mode: null}
-  | {mode: ImmersiveMode; handheld: false; device: Pose}
+  | {mode: ImmersiveMode; handheld: false; device: Pose; controllers: Pose[]}
   | {mode: 'immersive-ar'; handheld: true; device: Pose; observer: Pose;
      view: View; deviceTool: DeviceTool; sceneTool: SceneTool}
 );
@@ -67,13 +67,20 @@ function vector(value: unknown, size: number) {
   return result;
 }
 
+function validPose(position: number[], quaternion: number[]) {
+  // An inverse rotation can put the entire translation on one axis. Leave
+  // room for the difference between two poses when forming relative views.
+  return Math.abs(Math.hypot(...quaternion) - 1) < 0.001 &&
+    Number.isFinite(Math.fround(2 * Math.hypot(...position)));
+}
+
 export function readPose(value: unknown): Pose | undefined {
   if (!record(value)) return;
   const position = vector(value.position, 3), quaternion = vector(value.quaternion, 4);
-  if (!position || !quaternion || Math.abs(Math.hypot(...quaternion) - 1) >= 0.001) return;
-  // An inverse rotation can put the entire translation on one axis. Leave
-  // room for the difference between two poses when forming relative views.
-  if (!Number.isFinite(Math.fround(2 * Math.hypot(...position)))) return;
+  // Keep the original precision for Three.js, but require the stored camera
+  // pose to pass the same checks when it comes back through the bridge.
+  if (!position || !quaternion || !validPose(position, quaternion) ||
+      !validPose(position.map(Math.fround), quaternion.map(Math.fround))) return;
   return {position, quaternion};
 }
 
@@ -103,7 +110,19 @@ export function readState(value: unknown): SessionState | undefined {
   if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr')) return;
   const device = readPose(value.device);
   if (!device) return;
-  if (handheld === false) return {sessionId, mode, handheld, device};
+  if (handheld === false) {
+    const inputs = value.controllers;
+    if (!Array.isArray(inputs)) return;
+    const count = inputs.length;
+    if (!isIndex(count) || count > 2) return;
+    const controllers: Pose[] = [];
+    for (let slot = 0; slot < count; slot++) {
+      const pose = readPose(inputs[slot]);
+      if (!pose) return;
+      controllers.push(pose);
+    }
+    return {sessionId, mode, handheld, device, controllers};
+  }
   const {view, deviceTool, sceneTool} = value;
   const observer = readPose(value.observer);
   if (mode === 'immersive-ar' && handheld === true && observer &&
