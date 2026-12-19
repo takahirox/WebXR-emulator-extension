@@ -125,7 +125,8 @@ export class VirtualRoom {
 
   get hall() { return this.asset; }
   set hall(value: Object3D | null) {
-    if (this.disposed || value === this.asset) return;
+    if (this.disposed || (value !== null && value === this.mountedHall)) return;
+    // An explicit clear also cancels a load before the first hall mounts.
     this.generation++;
     this.revision = undefined;
     this.asset?.removeFromParent();
@@ -133,19 +134,33 @@ export class VirtualRoom {
     if (value) this.root.add(value);
   }
 
+  // Keep ownership across temporary detachment, but only sense the rendered tree.
+  private get mountedHall() {
+    for (let parent = this.asset?.parent; parent; parent = parent.parent) {
+      if (parent === this.root) return this.asset;
+    }
+    return null;
+  }
+
   // Presentation and XR callbacks use the same document's animation timestamp.
   // Always resample on the next frame, even for unversioned buffer edits.
   frame(time: number) {
-    if (!this.asset) return null;
-    if (this.revision?.time !== time) this.revision = {time, frame: new RoomFrame(this.asset, this.buffers)};
+    const hall = this.mountedHall;
+    if (!hall) {
+      this.revision = undefined;
+      return null;
+    }
+    if (this.revision?.time !== time) this.revision = {time, frame: new RoomFrame(hall, this.buffers)};
     return this.revision.frame;
   }
 
   // Independent source-mesh oracle for the browser contract and application probes.
   raycastSource(origin: ArrayLike<number>, direction: ArrayLike<number>) {
+    const hall = this.mountedHall;
+    if (!hall) return [];
     const raycaster = new Raycaster(new Vector3().fromArray(origin), new Vector3().fromArray(direction).normalize());
-    this.asset?.updateWorldMatrix(true, true);
-    return raycaster.intersectObjects(roomMeshes(this.asset), false).map(hit => ({...hit,
+    hall.updateWorldMatrix(true, true);
+    return raycaster.intersectObjects(roomMeshes(hall), false).map(hit => ({...hit,
       normal: hit.face!.normal.clone().applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize()}));
   }
 

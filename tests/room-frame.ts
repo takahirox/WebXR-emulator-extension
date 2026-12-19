@@ -55,6 +55,27 @@ test('one revision shares rendering, nearest hits and depth across late load, ed
   assert.equal(room.root.children.length, 0);
 });
 
+test('detaching the hall stops sensing and reattaching it samples its new transform', () => {
+  const room = new VirtualRoom(), hall = triangle(-2);
+  room.hall = hall;
+  const first = room.frame(1)!;
+  assert.equal(first.depthDistance(origin, forward), 2);
+
+  room.root.remove(hall);
+  assert.equal(room.frame(1), null, 'detachment invalidates the cached frame');
+  assert.equal(room.frame(2), null);
+  assert.deepEqual(room.raycastSource(origin, forward), []);
+
+  hall.position.z = -4;
+  room.root.add(hall);
+  const restored = room.frame(2)!;
+  assert.equal(restored.meshes.length, first.meshes.length);
+  assert.equal(restored.planes.length, first.planes.length);
+  assert.deepEqual(restored.hitTest(origin, forward, ['mesh', 'plane']).map(h => h.distance), [4, 4]);
+  assert.equal(restored.depthDistance(origin, forward), 4);
+  assert.equal(room.raycastSource(origin, forward)[0]?.distance, 4);
+});
+
 test('only edited buffers require uploads and position edits refresh both cached bounds', () => {
   const room = new VirtualRoom(), geometry = new BufferGeometry();
   const data = new InterleavedBuffer(new Float32Array([-1,-1,-2,0, 1,-1,-2,0, 0,1,-2,0]), 4);
@@ -195,10 +216,23 @@ test('packaged hall depth agrees with the independent source raycaster over a fu
   console.log('hall depth comparison', {hits, maxError});
 });
 
-test('late loader callbacks cannot replace a newer hall or revive a disposed room', async () => {
-  const asset = (name: string) => new TextEncoder().encode(JSON.stringify({
+function asset(name: string) {
+  return new TextEncoder().encode(JSON.stringify({
     asset: {version: '2.0'}, scenes: [{name, nodes: []}], scene: 0
   })).buffer;
+}
+
+test('clearing the hall cancels the first pending load', async () => {
+  const room = new VirtualRoom();
+  room.load(asset('pending'));
+  room.hall = null;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(room.root.children.length, 0);
+  assert.equal(room.hall, null);
+  assert.equal(room.frame(1), null);
+});
+
+test('late loader callbacks cannot replace a newer hall or revive a disposed room', async () => {
   const room = new VirtualRoom();
   room.load(asset('old'));
   room.load(asset('current'));
