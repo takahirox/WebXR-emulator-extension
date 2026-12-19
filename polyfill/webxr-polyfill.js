@@ -30756,7 +30756,7 @@ void main() {
       get hall() { return this.asset; }
       set hall(value) {
           var _a;
-          if (this.disposed || value === this.asset)
+          if (this.disposed || (value !== null && value === this.mountedHall))
               return;
           this.generation++;
           this.revision = undefined;
@@ -30765,19 +30765,32 @@ void main() {
           if (value)
               this.root.add(value);
       }
+      get mountedHall() {
+          var _a;
+          for (let parent = (_a = this.asset) === null || _a === void 0 ? void 0 : _a.parent; parent; parent = parent.parent) {
+              if (parent === this.root)
+                  return this.asset;
+          }
+          return null;
+      }
       frame(time) {
           var _a;
-          if (!this.asset)
+          const hall = this.mountedHall;
+          if (!hall) {
+              this.revision = undefined;
               return null;
+          }
           if (((_a = this.revision) === null || _a === void 0 ? void 0 : _a.time) !== time)
-              this.revision = { time, frame: new RoomFrame(this.asset, this.buffers) };
+              this.revision = { time, frame: new RoomFrame(hall, this.buffers) };
           return this.revision.frame;
       }
       raycastSource(origin, direction) {
-          var _a;
+          const hall = this.mountedHall;
+          if (!hall)
+              return [];
           const raycaster = new Raycaster(new Vector3().fromArray(origin), new Vector3().fromArray(direction).normalize());
-          (_a = this.asset) === null || _a === void 0 ? void 0 : _a.updateWorldMatrix(true, true);
-          return raycaster.intersectObjects(roomMeshes(this.asset), false).map(hit => ({ ...hit,
+          hall.updateWorldMatrix(true, true);
+          return raycaster.intersectObjects(roomMeshes(hall), false).map(hit => ({ ...hit,
               normal: hit.face.normal.clone().applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize() }));
       }
       load(buffer) {
