@@ -27824,6 +27824,7 @@ void main() {
           this.sceneTool = 'translate';
           this.disposed = false;
           this.resetControls = () => { };
+          this.cancelTransform = () => { };
           this.cleanup = [];
           this.appTexture = { value: dummyCanvasTexture };
           this.touchPointerId = null;
@@ -27892,6 +27893,11 @@ void main() {
           const transformControls = new TransformControls(camera, renderer.domElement);
           transformControls.setMode('translate');
           transformControls.attach(tablet);
+          let transformPointerId = null;
+          canvas.addEventListener('pointerdown', event => {
+              if (event.button === 0 && !transformControls.dragging)
+                  transformPointerId = event.pointerId;
+          }, true);
           transformControls.addEventListener('objectChange', () => {
               if (this.onTabletPoseUpdate) {
                   this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
@@ -27901,7 +27907,8 @@ void main() {
               cameraControls.enabled = false;
           });
           transformControls.addEventListener('mouseUp', () => {
-              cameraControls.enabled = true;
+              transformPointerId = null;
+              cameraControls.enabled = this.touchPointerId === null;
           });
           scene.add(transformControls.getHelper());
           if (!this.handheld) {
@@ -27914,8 +27921,20 @@ void main() {
           const mouse = new Vector2();
           const targetObjects = [screen, tablet];
           let mouseDownTime = null;
+          this.cancelTransform = () => {
+              mouseDownTime = null;
+              if (!transformControls.dragging)
+                  return;
+              if (transformPointerId !== null && transformPointerId !== this.touchPointerId &&
+                  canvas.hasPointerCapture(transformPointerId))
+                  canvas.releasePointerCapture(transformPointerId);
+              transformControls.pointerUp(null);
+              transformControls.connect(canvas);
+          };
           this.setSceneTool = tool => {
               var _a;
+              if (tool !== this.sceneTool)
+                  this.cancelTransform();
               this.sceneTool = tool;
               transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
               if (tool !== 'disabled')
@@ -28118,6 +28137,7 @@ void main() {
       eject() {
           var _a;
           this.onTouch = this.onRelease = null;
+          this.cancelTransform();
           this.cancelTouch();
           (_a = this.domOverlay) === null || _a === void 0 ? void 0 : _a.dispose();
           this.domOverlay = null;
@@ -31287,6 +31307,13 @@ void main() {
                       this._notifyPoseUpdate();
                   };
                   this.arScene.onTabletPoseUpdate = (positionArray, quaternionArray) => {
+                      const active = this.immersiveSession;
+                      if (!active || active.ended || !active.ar)
+                          return;
+                      const pose = this.tabletPose(active);
+                      if (positionArray.every((value, i) => value === pose.position[i]) &&
+                          quaternionArray.every((value, i) => value === pose.orientation[i]))
+                          return;
                       this._updateInputPose(positionArray, quaternionArray, 1);
                       this.arScene.updateTabletTransform(positionArray, quaternionArray);
                       this._notifyInputPoseUpdate(1);

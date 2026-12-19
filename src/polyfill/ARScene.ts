@@ -49,6 +49,7 @@ export default class ARScene {
   onSceneToolUpdate?: () => void;
   private disposed = false;
   private resetControls = () => {};
+  private cancelTransform = () => {};
   private cleanup: (() => void)[] = [];
   private readonly appTexture = {value: dummyCanvasTexture};
   private touchPointerId: number | null = null;
@@ -158,6 +159,10 @@ export default class ARScene {
     const transformControls = new TransformControls(camera, renderer.domElement);
     transformControls.setMode('translate');
     transformControls.attach(tablet);
+    let transformPointerId: number | null = null;
+    canvas.addEventListener('pointerdown', event => {
+      if (event.button === 0 && !transformControls.dragging) transformPointerId = event.pointerId;
+    }, true);
     // Hover and tool switches also fire 'change'. Only an object edit should
     // publish the phone pose to the panel's shared startup transform.
     transformControls.addEventListener('objectChange', () => {
@@ -169,7 +174,8 @@ export default class ARScene {
       cameraControls.enabled = false;
     });
     transformControls.addEventListener('mouseUp', () => {
-      cameraControls.enabled = true;
+      transformPointerId = null;
+      cameraControls.enabled = this.touchPointerId === null;
     });
     scene.add(transformControls.getHelper());
     if (!this.handheld) {
@@ -188,7 +194,18 @@ export default class ARScene {
     const targetObjects = [screen, tablet];
 
     let mouseDownTime: number | null = null;
+    this.cancelTransform = () => {
+      mouseDownTime = null;
+      if (!transformControls.dragging) return;
+      // Disabled or detached controls miss pointerup. End the drag without
+      // undoing edits, then reconnect to remove Three's drag-only move listener.
+      if (transformPointerId !== null && transformPointerId !== this.touchPointerId &&
+          canvas.hasPointerCapture(transformPointerId)) canvas.releasePointerCapture(transformPointerId);
+      transformControls.pointerUp(null);
+      transformControls.connect(canvas);
+    };
     this.setSceneTool = tool => {
+      if (tool !== this.sceneTool) this.cancelTransform();
       this.sceneTool = tool;
       transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
       if (tool !== 'disabled') transformControls.setMode(tool);
@@ -408,6 +425,7 @@ export default class ARScene {
 
   eject() {
     this.onTouch = this.onRelease = null;
+    this.cancelTransform();
     this.cancelTouch();
     this.domOverlay?.dispose(); this.domOverlay = null;
     const element = this.renderer.domElement;

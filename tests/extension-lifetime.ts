@@ -176,14 +176,82 @@ try {
         // Click the scene away from the phone without moving the observer.
         await page.locator('div > canvas').click({position: {x: 10, y: 10}});
         assert.equal(await page.evaluate(() => (window as any).projection.observer.position[0]), 0.125);
-        await page.evaluate(async () => {
+        const restartPhone = () => page.evaluate(async () => {
           const w = window as any;
           await w.smoke.stop();
           await w.smoke.start('immersive-ar');
         });
+        await restartPhone();
         assert.equal(await page.evaluate(() => (window as any).projection.observer.position[0]), 0,
           'a stationary click cannot persist the observer pose');
         assert.equal(await page.evaluate(() => (window as any).legacyCameraEvents), 0);
+
+        await page.evaluate(() => {
+          const w = window as any;
+          const {scene, tablet} = w.lifetimeSession._device.arScene;
+          w.gizmo = scene.children.find((child: any) => child.controls?.object === tablet).controls;
+          w.legacyPhoneEvents = 0;
+          window.addEventListener('device-input-pose', event => {
+            if (event.detail.objectName === 'leftController') w.legacyPhoneEvents++;
+          });
+          window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+            sessionId: w.projection.sessionId, command: {kind: 'pose', target: 'device',
+              pose: {position: [0.025, 1.6, -0.2], quaternion: [0, 0, 0, 1]}}
+          }}));
+        });
+        const dragging = () => page.evaluate(() => (window as any).gizmo.dragging);
+        const startDrag = async () => {
+          await page.waitForFunction(() => (window as any).smoke.state.frames > 0);
+          const point = await page.evaluate(() => {
+            const {tablet, camera, renderer} = (window as any).lifetimeSession._device.arScene;
+            const p = tablet.position.clone().project(camera);
+            const rect = renderer.domElement.getBoundingClientRect();
+            return {x: rect.left + (1 + p.x) * rect.width / 2, y: rect.top + (1 - p.y) * rect.height / 2};
+          });
+          await page.mouse.move(point.x, point.y);
+          await page.mouse.down();
+          assert.equal(await dragging(), true, 'pressed the phone translation gizmo');
+          return point;
+        };
+        const setTool = (tool: 'disabled' | 'translate') => page.evaluate(tool => {
+          window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+            sessionId: (window as any).projection.sessionId, command: {kind: 'scene-tool', tool}
+          }}));
+        }, tool);
+        const phoneX = () => page.evaluate(() => (window as any).projection.device.position[0]);
+        const checkNavigation = async () => {
+          const rotation = () => page.evaluate(() => (window as any).projection.observer.quaternion);
+          const before = await rotation();
+          await page.mouse.down();
+          await page.mouse.move(60, 40);
+          await page.mouse.up();
+          assert.notDeepEqual(await rotation(), before, 'observer navigation resumes after drag cancellation');
+        };
+        assert.equal(await phoneX(), 0.025);
+        const point = await startDrag();
+        await page.mouse.move(point.x, point.y);
+        await page.mouse.up();
+        await restartPhone();
+        assert.equal(await phoneX(), 0, 'a zero-delta drag cannot persist the session phone pose');
+        assert.equal(await page.evaluate(() => (window as any).legacyPhoneEvents), 0);
+
+        await startDrag();
+        await setTool('disabled');
+        assert.equal(await dragging(), false, 'disabling the tool ends the drag before release');
+        await page.mouse.up();
+        await setTool('translate');
+        await page.mouse.move(20, 20);
+        assert.equal(await phoneX(), 0, 'hover after re-enabling cannot drag the phone');
+        await checkNavigation();
+
+        await startDrag();
+        await page.evaluate(() => (window as any).smoke.stop());
+        await page.mouse.up();
+        await page.evaluate(() => (window as any).smoke.start('immersive-ar'));
+        await page.mouse.move(20, 20);
+        assert.equal(await dragging(), false, 'session end cancels the active drag');
+        assert.equal(await phoneX(), 0, 'hover after restart cannot drag the phone');
+        await checkNavigation();
       }
       await page.waitForFunction(()=>(window as any).smoke.state.frames>=30);
       const cdp=await context.newCDPSession(page);await cdp.send('ServiceWorker.enable');await cdp.send('ServiceWorker.stopAllWorkers');

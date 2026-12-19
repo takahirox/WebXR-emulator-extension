@@ -208,6 +208,13 @@ export default class EmulatedXRDevice extends XRDevice {
           this._notifyPoseUpdate();
         };
         this.arScene!.onTabletPoseUpdate = (positionArray, quaternionArray) => {
+          const active = this.immersiveSession;
+          if (!active || active.ended || !active.ar) return;
+          // TransformControls also reports objectChange for a zero-delta move.
+          // Only a real edit should replace the session pose with a shared one.
+          const pose = this.tabletPose(active);
+          if (positionArray.every((value, i) => value === pose.position[i]) &&
+              quaternionArray.every((value, i) => value === pose.orientation[i])) return;
           this._updateInputPose(positionArray, quaternionArray, 1);
           this.arScene!.updateTabletTransform(positionArray, quaternionArray);
           this._notifyInputPoseUpdate(1);
