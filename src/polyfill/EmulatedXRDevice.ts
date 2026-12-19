@@ -169,6 +169,7 @@ export default class EmulatedXRDevice extends XRDevice {
     this.sessions.set(session.id, session);
     if (immersive) {
       this.immersiveSession = session;
+      session.input.setHidden(this.global.document.hidden);
       for (const input of this.gamepadInputSources) input.active = !this.handheld;
       for (const gamepad of this.gamepads) for (const button of gamepad.buttons) {
         button.pressed = false; button.value = 0;
@@ -245,11 +246,14 @@ export default class EmulatedXRDevice extends XRDevice {
     else session.input.release();
   }
 
-  cancelTouch(sessionId: number) {
-    if (!this.handheld || this.immersiveSession?.id !== sessionId) return;
-    this.arScene?.cancelTouch();
-    this.immersiveSession.touching = false;
-    this.immersiveSession.input.release(true);
+  setInputHidden(sessionId: number, hidden: boolean) {
+    const session = this.immersiveSession;
+    if (session?.id !== sessionId) return;
+    session.input.setHidden(hidden);
+    if (hidden && this.handheld) {
+      this.arScene?.cancelTouch();
+      session.touching = false;
+    }
   }
 
   onFrameStart(sessionId: number, time: number, renderState: RenderState): InputStep[] {
@@ -572,6 +576,7 @@ export default class EmulatedXRDevice extends XRDevice {
   _updateInputButtonPressed(pressed: boolean, controllerIndex: number, buttonIndex: number) {
     const button = this.gamepads[controllerIndex]?.buttons[buttonIndex];
     if (!button || button.pressed === pressed) return;
+    // Keep the physical sample current even when session actions are suppressed.
     button.pressed = pressed;
     button.value = pressed ? 1 : 0;
     const input = this.gamepadInputSources[controllerIndex];
@@ -597,7 +602,7 @@ export default class EmulatedXRDevice extends XRDevice {
     gamepad.axes[this.handheld ? 0 : 2] = x;
     gamepad.axes[this.handheld ? 1 : 3] = y;
     if (this.handheld && controllerIndex === 0 && gamepad.buttons[0].pressed) {
-      this.immersiveSession?.input.touch(x, y);
+      this.immersiveSession?.input.move(x, y);
     }
   }
 

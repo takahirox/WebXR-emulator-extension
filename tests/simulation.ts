@@ -44,6 +44,48 @@ test('tap, movement and release retain each contact and its final coordinates', 
   assert.deepEqual(input.sampleContacts().steps, []);
 });
 
+test('hiding cancels a released exposed contact and discards later unsampled taps', () => {
+  const input = new SessionInput();
+  input.touch(0, 0);
+  const first = input.sampleContacts();
+  first.commit();
+  input.release();
+  input.touch(1, 1);
+  input.release();
+  input.touch(2, 2);
+  input.setHidden(true);
+  input.touch(3, 3);
+  input.release();
+  input.setHidden(false);
+  const restored = input.sampleContacts();
+  assert.deepEqual(restored.steps.map(step => step.actions),
+    [[{id: first.steps[0].id, action: 'select', phase: 'cancel'}]]);
+  restored.commit();
+  assert.deepEqual(input.sampleContacts().steps, []);
+});
+
+test('hiding drops queued button edges and cancels held actions before fresh input', () => {
+  const input = new SessionInput();
+  const right = {slot: 0, handedness: 'right', targetRayMode: 'tracked-pointer', profiles: ['test'], hasGamepad: true};
+  input.button(0, 'select', true);
+  const first = input.sampleControllers([right]);
+  const {id} = first.sources[0];
+  first.commit();
+  input.button(0, 'select', false);
+  input.button(0, 'squeeze', true);
+  input.setHidden(true);
+  input.button(0, 'select', true);
+  input.button(0, 'select', false);
+  input.setHidden(false);
+  input.button(0, 'squeeze', false);
+  input.button(0, 'select', true);
+  const restored = input.sampleControllers([right]);
+  assert.deepEqual(restored.actions, [{id, action: 'select', phase: 'cancel'}, {id, action: 'select', phase: 'start'}]);
+  restored.commit();
+  input.button(0, 'select', false);
+  assert.deepEqual(input.sampleControllers([right]).actions, [{id, action: 'select', phase: 'complete'}]);
+});
+
 test('button taps preserve order and commit excludes writes during dispatch', () => {
   const input = new SessionInput();
   const right = {slot: 0, handedness: 'right', targetRayMode: 'tracked-pointer', profiles: ['test'], hasGamepad: true};

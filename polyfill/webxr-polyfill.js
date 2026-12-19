@@ -26558,11 +26558,25 @@ void main() {
           this.nextId = 0;
           this.controllers = new Map();
           this.held = new Map();
+          this.hidden = false;
+          this.cancelHeld = false;
           this.buttons = [];
           this.contacts = [];
       }
+      setHidden(hidden) {
+          this.hidden = hidden;
+          if (!hidden)
+              return;
+          this.current = undefined;
+          this.contacts = this.contacts.filter(contact => contact.exposed);
+          for (const contact of this.contacts)
+              contact.end = 'cancel';
+          this.buttons = [];
+          this.cancelHeld = true;
+      }
       button(slot, action, pressed) {
-          this.buttons.push({ slot, action, pressed });
+          if (!this.hidden)
+              this.buttons.push({ slot, action, pressed });
       }
       sampleControllers(active) {
           var _a;
@@ -26580,9 +26594,17 @@ void main() {
           this.controllers = next;
           for (const id of retired)
               this.held.delete(id);
-          const count = this.buttons.length;
+          const buttons = this.buttons, count = buttons.length;
           const actions = [];
-          for (const { slot, action, pressed } of this.buttons) {
+          if (this.cancelHeld) {
+              for (const [id, held] of this.held) {
+                  for (const action of held)
+                      actions.push({ id, action, phase: 'cancel' });
+              }
+              this.held.clear();
+              this.cancelHeld = false;
+          }
+          for (const { slot, action, pressed } of buttons) {
               const source = next.get(slot);
               if (!source)
                   continue;
@@ -26596,17 +26618,24 @@ void main() {
               this.held.set(source.id, held);
               actions.push({ id: source.id, action, phase: pressed ? 'start' : 'complete' });
           }
-          return { sources: [...next.values()], retired, actions, commit: () => { this.buttons.splice(0, count); } };
+          return { sources: [...next.values()], retired, actions, commit: () => { buttons.splice(0, count); } };
       }
       touch(x, y) {
+          if (this.hidden)
+              return;
           if (!this.current) {
               this.current = { id: ++this.nextId, x, y, exposed: false };
               this.contacts.push(this.current);
           }
           else {
-              this.current.x = x;
-              this.current.y = y;
+              this.move(x, y);
           }
+      }
+      move(x, y) {
+          if (!this.current)
+              return;
+          this.current.x = x;
+          this.current.y = y;
       }
       release(cancelled = false) {
           const contact = this.current;
@@ -30960,6 +30989,7 @@ void main() {
           this.sessions.set(session.id, session);
           if (immersive) {
               this.immersiveSession = session;
+              session.input.setHidden(this.global.document.hidden);
               for (const input of this.gamepadInputSources)
                   input.active = !this.handheld;
               for (const gamepad of this.gamepads)
@@ -31036,13 +31066,16 @@ void main() {
           else
               session.input.release();
       }
-      cancelTouch(sessionId) {
-          var _a, _b;
-          if (!this.handheld || ((_a = this.immersiveSession) === null || _a === void 0 ? void 0 : _a.id) !== sessionId)
+      setInputHidden(sessionId, hidden) {
+          var _a;
+          const session = this.immersiveSession;
+          if ((session === null || session === void 0 ? void 0 : session.id) !== sessionId)
               return;
-          (_b = this.arScene) === null || _b === void 0 ? void 0 : _b.cancelTouch();
-          this.immersiveSession.touching = false;
-          this.immersiveSession.input.release(true);
+          session.input.setHidden(hidden);
+          if (hidden && this.handheld) {
+              (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.cancelTouch();
+              session.touching = false;
+          }
       }
       onFrameStart(sessionId, time, renderState) {
           var _a;
@@ -31365,7 +31398,7 @@ void main() {
           gamepad.axes[this.handheld ? 0 : 2] = x;
           gamepad.axes[this.handheld ? 1 : 3] = y;
           if (this.handheld && controllerIndex === 0 && gamepad.buttons[0].pressed) {
-              (_a = this.immersiveSession) === null || _a === void 0 ? void 0 : _a.input.touch(x, y);
+              (_a = this.immersiveSession) === null || _a === void 0 ? void 0 : _a.input.move(x, y);
           }
       }
       _initializeControllers(config) {
@@ -32379,8 +32412,8 @@ void main() {
               var _a;
               if (this.ended || value === this.visibility)
                   return;
+              this._device.setInputHidden(this._id, value === 'hidden');
               if (value === 'hidden') {
-                  this._device.cancelTouch(this._id);
                   for (const source of this.inputWrappers.values())
                       (_a = sourceHaptics.get(source)) === null || _a === void 0 ? void 0 : _a.cancel();
               }

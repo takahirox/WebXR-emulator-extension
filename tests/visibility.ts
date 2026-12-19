@@ -83,6 +83,52 @@ export async function visibilityCases(mode: SessionMode) {
     try { session.tick(performance.now()); }
     finally { session._device.cancelAnimationFrame(session.frameHandle); session.frameHandle = handle; }
   }
+  async function hideBetweenSamples(session: any, exposed: boolean) {
+    const device = session._device;
+    const buttons = device.handheld ? [0] : [0, 1];
+    const press = (pressed: boolean) => {
+      for (const button of buttons) device._updateInputButtonPressed(pressed, 0, button);
+    };
+    const events: string[] = [], sources: any[] = [];
+    for (const name of ['selectstart', 'select', 'selectend', 'squeezestart', 'squeeze', 'squeezeend']) {
+      session.addEventListener(name, (event: any) => { events.push(name); sources.push(event.inputSource); });
+    }
+    // Hold only this session's next sample until the real tab switch. Otherwise
+    // native RAF can consume the release before the driver selects another tab.
+    device.cancelAnimationFrame(session.frameHandle);
+    press(true);
+    if (exposed) pump(session);
+    const source = session.inputSources[0];
+    const starts = device.handheld ? 'selectstart' : 'selectstart,squeezestart';
+    check(events.join() === (exposed ? starts : ''), 'only sampled presses start before hiding');
+    press(false);
+    await nativeVisibility('hidden');
+    session.frameHandle = device.requestAnimationFrame(session.tick);
+    press(true); press(false); press(true);
+    pump(session);
+    check(events.join() === (exposed ? starts : ''), 'hidden button changes emit no actions');
+    return () => {
+      pump(session);
+      const ends = device.handheld ? 'selectend' : 'selectend,squeezeend';
+      const expected = exposed ? starts + ',' + ends : '';
+      check(events.join() === expected && sources.every(item => item === source),
+        'restoration cancels only exposed actions on their original source');
+      events.length = 0;
+      if (device.handheld) {
+        device._updateInputAxes(0, 0.25, 0.5);
+        press(false); pump(session);
+        check(!events.length && !session.inputSources.length, 'movement and release cannot revive a hidden touch');
+      } else {
+        check(buttons.every(index => source.gamepad.buttons[index].pressed), 'restoration samples held buttons');
+        press(false); pump(session);
+        check(!events.length && buttons.every(index => !source.gamepad.buttons[index].pressed),
+          'release after a hidden press cannot complete an action');
+        press(true); press(false); pump(session);
+        check(events.join() === starts + ',select,selectend,squeeze,squeezeend',
+          'fresh visible controller taps still complete once');
+      }
+    };
+  }
   function snapshot(records: Awaited<ReturnType<typeof create>>[], label: string) {
     for (const r of records) {
       check(r.session.visibilityState === document.visibilityState, `${label}: ${r.name} mirrors document`);
@@ -126,7 +172,8 @@ export async function visibilityCases(mode: SessionMode) {
       }
       const actuator = immersive?.session.inputSources[0]?.gamepad?.vibrationActuator;
       const haptic = actuator?.playEffect('dual-rumble', exit === 'explicit' ? {startDelay:5000,strongMagnitude:1} : {duration:5000,strongMagnitude:1});
-      await nativeVisibility('hidden');
+      const checkRestored = immersive ? await hideBetweenSamples(immersive.session, exit === 'device') : null;
+      if (!immersive) await nativeVisibility('hidden');
       if (actuator) {
         check(await haptic === 'preempted', 'native hidden document preempts active/delayed haptics');
         for (const operation of [() => actuator.playEffect('dual-rumble'), () => actuator.reset()]) {
@@ -138,6 +185,7 @@ export async function visibilityCases(mode: SessionMode) {
       if (immersive) {
         check(records.every(r => r.calls.length === 0), 'hidden immersive retains callbacks');
         await nativeVisibility('visible');
+        checkRestored!();
         if (actuator) check(await actuator.playEffect('dual-rumble') === 'complete', 'native visibility restoration enables haptics');
         snapshot(records, `${exit}/shown-during-immersive`);
         check(records.every(r => r.calls.length === 0), 'show during immersive keeps callbacks suspended');

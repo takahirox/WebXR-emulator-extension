@@ -31,12 +31,26 @@ export class SessionInput {
   private nextId = 0;
   private controllers = new Map<number, Controller & {id: number}>();
   private held = new Map<number, Set<Action>>();
+  private hidden = false;
+  private cancelHeld = false;
   private buttons: {slot: number; action: Action; pressed: boolean}[] = [];
   private contacts: Contact[] = [];
   private current?: Contact;
 
+  setHidden(hidden: boolean) {
+    this.hidden = hidden;
+    if (!hidden) return;
+    // Only starts already exposed to the application need a matching end.
+    // A release may have cleared current without being sampled yet.
+    this.current = undefined;
+    this.contacts = this.contacts.filter(contact => contact.exposed);
+    for (const contact of this.contacts) contact.end = 'cancel';
+    this.buttons = [];
+    this.cancelHeld = true;
+  }
+
   button(slot: number, action: Action, pressed: boolean) {
-    this.buttons.push({slot, action, pressed});
+    if (!this.hidden) this.buttons.push({slot, action, pressed});
   }
 
   sampleControllers(active: Controller[]) {
@@ -52,9 +66,16 @@ export class SessionInput {
     }
     this.controllers = next;
     for (const id of retired) this.held.delete(id);
-    const count = this.buttons.length;
+    const buttons = this.buttons, count = buttons.length;
     const actions: InputAction[] = [];
-    for (const {slot, action, pressed} of this.buttons) {
+    if (this.cancelHeld) {
+      for (const [id, held] of this.held) {
+        for (const action of held) actions.push({id, action, phase: 'cancel'});
+      }
+      this.held.clear();
+      this.cancelHeld = false;
+    }
+    for (const {slot, action, pressed} of buttons) {
       const source = next.get(slot);
       if (!source) continue;
       // A retired source's release cannot complete an action on its replacement.
@@ -65,17 +86,23 @@ export class SessionInput {
       this.held.set(source.id, held);
       actions.push({id: source.id, action, phase: pressed ? 'start' : 'complete'});
     }
-    return {sources: [...next.values()], retired, actions, commit: () => { this.buttons.splice(0, count); }};
+    return {sources: [...next.values()], retired, actions, commit: () => { buttons.splice(0, count); }};
   }
 
   touch(x: number, y: number) {
+    if (this.hidden) return;
     if (!this.current) {
       this.current = {id: ++this.nextId, x, y, exposed: false};
       this.contacts.push(this.current);
     } else {
-      this.current.x = x;
-      this.current.y = y;
+      this.move(x, y);
     }
+  }
+
+  move(x: number, y: number) {
+    if (!this.current) return;
+    this.current.x = x;
+    this.current.y = y;
   }
 
   release(cancelled = false) {
