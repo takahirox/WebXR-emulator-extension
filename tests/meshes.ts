@@ -54,8 +54,8 @@ export async function meshCases(mode: SessionMode) {
       for(const realm of [w,other]) {check(Object.getOwnPropertyDescriptor(realm.XRMeshSet.prototype,'size')!.get!.call(empty)===0,'borrowed cross-realm size');throws(()=>realm.XRMeshSet.prototype.forEach.call(empty,42),'TypeError','empty callback conversion');}
     });
     const deadline=Date.now()+20000;
-    while(!session._device.arScene?.room) {if(Date.now()>deadline)throw new Error('room timeout');await new Promise(r=>setTimeout(r,30));}
-    room=session._device.arScene.room;
+    while(!session._device.room.hall) {if(Date.now()>deadline)throw new Error('room timeout');await new Promise(r=>setTimeout(r,30));}
+    room=session._device.room.hall;
     const hit=await session.requestHitTestSource({space:await session.requestReferenceSpace('viewer'),entityTypes:['mesh']});
     const first=await frame(session,(f,t)=>{
       const set=f.detectedMeshes,meshes=[...set],mesh=meshes[0];
@@ -127,14 +127,14 @@ export async function meshCases(mode: SessionMode) {
     const provider=first.space.matrixProvider;first.space.matrixProvider=()=>null;
     await frame(session,f=>{check(f.detectedMeshes.has(first.mesh) && f.getPose(first.space,reference)===null,'tracked membership with unavailable pose');});first.space.matrixProvider=provider;
     const peer=sessions.find(s=>s!==session),foreign=await peer.requestReferenceSpace('viewer');
-    session._device.arScene.room=null;
+    session._device.room.hall=null;
     await frame(session,f=>{
       check(f.detectedMeshes.size===0 && f.getPose(first.space,reference)===null,'removal/incomplete world: empty and null old pose');
       throws(()=>f.getPose(first.space,foreign),'InvalidStateError','foreign base rejected before null tracking');
       check(first.set.has(first.mesh),'old frame membership snapshot');
       throws(()=>f.detectedMeshes.forEach(null),'TypeError','empty removal callback validated');
     });
-    session._device.arScene.room=room;
+    session._device.room.hall=room;
     const fresh=await frame(session,f=>{check(f.detectedMeshes.size>0 && !f.detectedMeshes.has(first.mesh),'reacquisition fresh identity/nonmember false');return [...f.detectedMeshes][0];});
     await session.end();
     check(session._environment.snapshot().meshes.size===0 && fresh.meshSpace._update()===null,'shutdown retires tracking');
@@ -145,7 +145,7 @@ export async function meshCases(mode: SessionMode) {
     const childSession=await request({requiredFeatures:['mesh-detection','plane-detection']},other);sessions.push(childSession);
     const childLayer=await layer(childSession,other),childReference=await childSession.requestReferenceSpace('local');
     const childDeadline=Date.now()+20000;
-    while(!childSession._device.arScene?.room) {if(Date.now()>childDeadline)throw new Error('child room timeout');await new Promise(r=>setTimeout(r,30));}
+    while(!childSession._device.room.hall) {if(Date.now()>childDeadline)throw new Error('child room timeout');await new Promise(r=>setTimeout(r,30));}
     const childFirst=await frame(childSession,f=>{
       const set=f.detectedMeshes,meshes=[...set],planes=f.detectedPlanes;
       check(meshes.length>0 && planes.size>0,'populated child-realm AR mesh and plane collections');
@@ -186,5 +186,5 @@ export async function meshCases(mode: SessionMode) {
     await frame(disabled,f=>check(f.detectedMeshes.size===0,'AR unenabled active collection empty'));
     await disabled.end();
     return {mode,assertions:passed.length,passed,measurements};
-  } finally {if(session?._device.arScene && room)session._device.arScene.room=room;for(const s of sessions)if(!s.ended)await s.end();child.remove();}
+  } finally {if(session?._device.arScene && room)session._device.room.hall=room;for(const s of sessions)if(!s.ended)await s.end();child.remove();}
 }

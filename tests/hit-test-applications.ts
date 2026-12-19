@@ -35,7 +35,7 @@ function observeHitTests() {
         const o = [0, 1, 2].map(i => b[i] * ray.origin.x + b[4 + i] * ray.origin.y + b[8 + i] * ray.origin.z + b[12 + i]);
         const d = [0, 1, 2].map(i => b[i] * ray.direction.x + b[4 + i] * ray.direction.y + b[8 + i] * ray.direction.z);
         // The direct source-mesh raycaster is independent of plane-region hits.
-        const room = frame.session._device.arScene.getHitTestResults(o, d)[0];
+        const room = frame.session._device.room.raycastSource(o, d)[0];
         probe.last = {local: [p.x, p.y, p.z], world, room: room?.point.toArray(), normal: room?.normal.toArray(), viewer: w.firefoxViewer, error: room ? Math.hypot(...world.map((v, i) => v - room.point.toArray()[i])) : null};
         w.hitReference = space;
       }

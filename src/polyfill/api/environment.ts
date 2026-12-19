@@ -2,7 +2,6 @@
 import './geometry';
 import type {XRSession} from './runtime';
 import {interfaceBrands} from './interface-brand';
-export {roomMeshes, roomSurfaces, type Surface} from './room-surfaces';
 
 function planeState(value: XRPlane) {
   const state = interfaceBrands.planeValues.get(value);

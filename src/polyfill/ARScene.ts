@@ -3,10 +3,8 @@ import {
   CanvasTexture,
   Color,
   DirectionalLight,
-  Object3D,
   OrthographicCamera,
   Mesh,
-  Matrix3,
   MeshBasicMaterial,
   MeshStandardMaterial,
   WebGLRenderer,
@@ -17,16 +15,12 @@ import {
   Scene,
   SRGBColorSpace,
   SphereGeometry,
-  TextureLoader,
-  Vector2,
-  Vector3
+  Vector2
 } from 'three';
 import { TransformControls } from 'three/addons/controls/TransformControls.js'
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import MyControls from './MyControls';
 import type DOMOverlay from './DOMOverlay';
-import {roomMeshes} from './api/environment';
-import {roomHitTestGeometry, intersectHitTestGeometry, type HitTestGeometry} from './api/hit-test-geometry';
+import type {VirtualRoom} from './VirtualRoom';
 import type {DeviceSize} from '../types/contracts';
 
 // @TODO: These default values should be imported from somewhere common place
@@ -46,7 +40,6 @@ export default class ARScene {
   pointer!: Mesh & {material: MeshBasicMaterial};
   screen!: Mesh & {material: MeshBasicMaterial};
   tabletCamera!: PerspectiveCamera;
-  room: Object3D | null = null;
   stereoEffectEnabled = true;
   domOverlay: DOMOverlay | null = null;
   private disposed = false;
@@ -59,7 +52,7 @@ export default class ARScene {
   onTouch: ((position: number[]) => void) | null;
   onRelease: (() => void) | null;
 
-  constructor(deviceSize: DeviceSize, private handheld = true, private realm: Window = window) {
+  constructor(private room: VirtualRoom, deviceSize: DeviceSize, private handheld = true, private realm: Window = window) {
 
     // for mouse click on the tablet screen
     this.isTouched = false;
@@ -90,6 +83,7 @@ export default class ARScene {
     const renderTarget = new WebGLRenderTarget(1024, 1024);
 
     const scene = new Scene();
+    scene.add(this.room.root);
     scene.background = new Color(0x444444);
 
     const camera = new PerspectiveCamera(90, width / height, 0.001, 1000.0);
@@ -310,10 +304,11 @@ export default class ARScene {
     compositeScene.add(composite);
     this.cleanup.push(() => { composite.geometry.dispose(); composite.material.dispose(); });
 
-    const animate = () => {
+    const animate = (time: number) => {
       if (this.disposed) return;
-      requestAnimationFrame(animate);
+      window.requestAnimationFrame(animate);
       if (!renderer.domElement.isConnected) return;
+      this.room.frame(time);
       if (!this.handheld) {
         cameraControls.update();
         this.appTexture.value.needsUpdate = true;
@@ -373,7 +368,7 @@ export default class ARScene {
       this.domOverlay?.update();
     };
 
-    animate();
+    window.requestAnimationFrame(animate);
 
     //
 
@@ -395,7 +390,6 @@ export default class ARScene {
     this.tablet = tablet;
     this.pointer = pointer;
     this.tabletCamera = tabletCamera;
-    this.room = null;
   }
 
   inject(div: HTMLElement) {
@@ -446,38 +440,6 @@ export default class ARScene {
   releaseCanvas() {
     if (this.appTexture.value !== dummyCanvasTexture) this.appTexture.value.dispose();
     this.appTexture.value = dummyCanvasTexture;
-  }
-
-  // Raycasting for AR hit testing API
-  getHitTestGeometry() { return roomHitTestGeometry(this.room); }
-
-  getHitTestResults(origin: ArrayLike<number>, direction: ArrayLike<number>, types?: readonly string[], geometry?: HitTestGeometry) {
-    if (types) return intersectHitTestGeometry(origin, direction, geometry ?? this.getHitTestGeometry(), types);
-    // Depth and independent room probes use the source mesh raycaster directly.
-    raycaster.set(new Vector3().fromArray(origin), new Vector3().fromArray(direction));
-    this.room?.updateWorldMatrix(true, true);
-    return raycaster.intersectObjects(roomMeshes(this.room), false).map(hit => ({...hit,
-      normal: hit.face!.normal.clone().applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize(), entityType: 'mesh' as const}));
-  }
-
-  loadVirtualRoomAsset(buffer: ArrayBuffer) {
-    const loader = new GLTFLoader();
-    loader.register(parser => {
-      // ImageBitmapLoader fetches embedded blob URLs under connect-src. Use
-      // image elements so the room retains its existing img-src CSP contract.
-      parser.textureLoader = new TextureLoader(parser.options.manager)
-        .setCrossOrigin(parser.options.crossOrigin)
-        .setRequestHeader(parser.options.requestHeader);
-      return {name: 'WEBXR_emulator_image_textures'};
-    });
-    // The shared runtime's loader requires a buffer in its own realm. The
-    // extension bridge can deliver a genuine ArrayBuffer from a child realm.
-    loader.parse(new Uint8Array(buffer).slice().buffer, '', gltf => {
-      this.scene.add(gltf.scene);
-      this.room = gltf.scene;
-    }, error => {
-      console.error(error);
-    });
   }
 
   updateCameraTransform(positionArray: ArrayLike<number>, quaternionArray: ArrayLike<number>) {

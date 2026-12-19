@@ -1,8 +1,7 @@
 import {XRSpace} from './geometry';
 import type {XRSession} from './runtime';
 import type {XRPlane, XRPlaneSet} from './environment';
-import {planeRegions} from './plane-regions';
-import {roomMeshes, type Surface} from './room-surfaces';
+import type {Surface} from './room-surfaces';
 import {mat4} from 'gl-matrix';
 
 /** Same-origin injections share protected readers and a backend tracker. The
@@ -46,7 +45,7 @@ export function createPlaneAllocations(sessions: WeakSet<object>) {
       state.signature = surface.vertices.slice();
       state.polygon = Object.freeze(Array.from({length: surface.vertices.length/3}, (_,i) => Object.freeze(new DOMPointReadOnly(surface.vertices[i*3],0,surface.vertices[i*3+2],1))));
     }
-    state.orientation = surface.orientation; state.matrix = surface.matrix;
+    state.orientation = surface.orientation; state.matrix = new Float32Array(surface.matrix);
   }
   const trackers = new WeakMap<PlaneTracker, {session: XRSession; planes: Map<string, XRPlane>;
     planePrototype: XRPlane; setPrototype: XRPlaneSet}>();
@@ -58,12 +57,12 @@ export function createPlaneAllocations(sessions: WeakSet<object>) {
     update(time: number) {
       if (!Number.isFinite(time)) throw new TypeError('Expected finite frame time.');
       const {session, planes, planePrototype} = trackers.get(this)!;
-      const surfaces = roomMeshes(session._device.arScene?.room ?? null).flatMap(planeRegions);
+      const surfaces = !session.ended && session.enabledFeatures.includes('plane-detection') ? session._device.roomFrame?.planes ?? [] : [];
       const keys = new Set(surfaces.map(surface => surface.key));
       for (const [key, plane] of planes) if (!keys.has(key)) {
         tracking.get(plane)!.matrix = null; planes.delete(key);
       }
-      if (!session.ended && session.enabledFeatures.includes('plane-detection')) for (const surface of surfaces) {
+      for (const surface of surfaces) {
         let plane = planes.get(surface.key);
         if (!plane) planes.set(surface.key, plane = allocatePlane(session, planePrototype));
         updatePlane(plane, surface, time);
