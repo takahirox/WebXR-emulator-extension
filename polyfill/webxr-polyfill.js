@@ -30463,37 +30463,62 @@ void main() {
       return meshes;
   }
   function meshSource(mesh) {
-      var _a, _b, _c, _d;
+      var _a, _b, _c;
       const { geometry, material } = mesh;
       const position = geometry.getAttribute('position'), index = geometry.index;
       const matrixWorld = mesh.matrixWorld.clone();
-      const triangles = [];
+      const triangles = new Map();
       const mirrored = matrixWorld.determinant() < 0;
       const { start, count } = geometry.drawRange;
       const vertices = Array.from({ length: (_a = position === null || position === void 0 ? void 0 : position.count) !== null && _a !== void 0 ? _a : 0 }, (_, i) => new Vector3().fromBufferAttribute(position, i));
-      for (let offset = 0; offset + 2 < ((_b = index === null || index === void 0 ? void 0 : index.count) !== null && _b !== void 0 ? _b : vertices.length); offset += 3) {
+      const length = (_b = index === null || index === void 0 ? void 0 : index.count) !== null && _b !== void 0 ? _b : vertices.length;
+      function capture(offset, depthOnly) {
+          if (offset + 2 >= length)
+              return;
           const points = [0, 1, 2].map(i => vertices[index ? index.getX(offset + i) : offset + i]);
           if (!points.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z)))
-              continue;
-          let depthSide;
-          if (mesh.layers.isEnabled(0) && offset >= start && offset < start + count) {
-              const group = Array.isArray(material) && geometry.groups.find(g => offset >= g.start && offset < g.start + g.count);
-              depthSide = Array.isArray(material) ? group ? (_d = material[(_c = group.materialIndex) !== null && _c !== void 0 ? _c : 0]) === null || _d === void 0 ? void 0 : _d.side : undefined : material.side;
-              if (mirrored && depthSide !== undefined && depthSide !== DoubleSide)
-                  depthSide = depthSide === FrontSide ? BackSide : FrontSide;
-          }
-          triangles.push({ offset, points, depthSide });
+              return;
+          const triangle = { offset, points, depthOnly, depthSide: undefined };
+          triangles.set(offset, triangle);
+          return triangle;
       }
-      return { uuid: mesh.uuid, matrixWorld, triangles };
+      for (let offset = 0; offset + 2 < length; offset += 3)
+          capture(offset, false);
+      function depthRange(first, end, side) {
+          var _a;
+          if (mirrored && side !== DoubleSide)
+              side = side === FrontSide ? BackSide : FrontSide;
+          for (let offset = Math.max(first, start); offset < Math.min(length, end, start + count); offset += 3) {
+              const triangle = (_a = triangles.get(offset)) !== null && _a !== void 0 ? _a : capture(offset, true);
+              if (!triangle)
+                  continue;
+              const previous = triangle.depthSide;
+              triangle.depthSide = previous === undefined || previous === side ? side : DoubleSide;
+          }
+      }
+      if (mesh.layers.isEnabled(0)) {
+          if (Array.isArray(material)) {
+              for (const group of geometry.groups) {
+                  const entry = material[(_c = group.materialIndex) !== null && _c !== void 0 ? _c : 0];
+                  if (entry)
+                      depthRange(group.start, group.start + group.count, entry.side);
+              }
+          }
+          else
+              depthRange(0, length, material.side);
+      }
+      return { uuid: mesh.uuid, matrixWorld, triangles: [...triangles.values()] };
   }
   function worldTriangles(mesh) {
-      return mesh.triangles.map(({ offset, points, depthSide }) => ({
-          key: `${mesh.uuid}:${offset}`, points: points.map(p => p.clone().applyMatrix4(mesh.matrixWorld)), depthSide
+      return mesh.triangles.map(({ offset, points, depthSide, depthOnly }) => ({
+          key: `${mesh.uuid}:${offset}`, points: points.map(p => p.clone().applyMatrix4(mesh.matrixWorld)), depthSide, depthOnly
       }));
   }
   function meshSurfaces(triangles) {
       const surfaces = [];
-      for (const { key, points } of triangles) {
+      for (const { key, points, depthOnly } of triangles) {
+          if (depthOnly)
+              continue;
           const x = points[1].clone().sub(points[0]);
           const edge = points[2].clone().sub(points[0]);
           const y = x.clone().cross(edge);
@@ -30516,7 +30541,9 @@ void main() {
   const edgeKey = (a, b) => [a, b].map(p => p.toArray().map(v => Math.round(v / epsilon)).join(',')).sort().join(':');
   function planeRegions(mesh) {
       const triangles = [];
-      for (const { offset, points } of mesh.triangles) {
+      for (const { offset, points, depthOnly } of mesh.triangles) {
+          if (depthOnly)
+              continue;
           const normal = points[1].clone().sub(points[0]).cross(points[2].clone().sub(points[0]));
           const area = normal.length() / 2;
           if (area < 1e-10)
@@ -30624,10 +30651,38 @@ void main() {
       return hits.sort((a, b) => a.distance - b.distance);
   }
 
+  function syncBuffer(attribute, previous) {
+      const buffer = 'data' in attribute ? attribute.data : attribute;
+      const array = buffer.array;
+      if (previous && previous.length === array.length && array.every((value, i) => value === previous[i]))
+          return previous;
+      if (previous) {
+          buffer.clearUpdateRanges();
+          buffer.needsUpdate = true;
+      }
+      return array.slice();
+  }
+  function syncGeometry(geometry, buffers) {
+      const previous = buffers.get(geometry);
+      const attribute = geometry.getAttribute('position');
+      const position = attribute && syncBuffer(attribute, previous === null || previous === void 0 ? void 0 : previous.position);
+      const index = geometry.index ? syncBuffer(geometry.index, previous === null || previous === void 0 ? void 0 : previous.index) : undefined;
+      if (position !== (previous === null || previous === void 0 ? void 0 : previous.position)) {
+          if (geometry.boundingSphere)
+              geometry.computeBoundingSphere();
+          if (geometry.boundingBox)
+              geometry.computeBoundingBox();
+      }
+      buffers.set(geometry, { position, index });
+  }
   class RoomFrame {
-      constructor(hall) {
+      constructor(hall, buffers) {
           hall.updateWorldMatrix(true, true);
-          this.sources = roomMeshes(hall).map(meshSource);
+          this.sources = roomMeshes(hall).map(mesh => {
+              if (buffers)
+                  syncGeometry(mesh.geometry, buffers);
+              return meshSource(mesh);
+          });
       }
       get triangles() { var _a; return (_a = this.world) !== null && _a !== void 0 ? _a : (this.world = this.sources.flatMap(worldTriangles)); }
       get meshes() { var _a; return (_a = this.meshRegions) !== null && _a !== void 0 ? _a : (this.meshRegions = meshSurfaces(this.triangles)); }
@@ -30672,6 +30727,7 @@ void main() {
   class VirtualRoom {
       constructor() {
           this.root = new Group();
+          this.buffers = new WeakMap();
           this.asset = null;
           this.generation = 0;
           this.disposed = false;
@@ -30693,7 +30749,7 @@ void main() {
           if (!this.asset)
               return null;
           if (((_a = this.revision) === null || _a === void 0 ? void 0 : _a.time) !== time)
-              this.revision = { time, frame: new RoomFrame(this.asset) };
+              this.revision = { time, frame: new RoomFrame(this.asset, this.buffers) };
           return this.revision.frame;
       }
       raycastSource(origin, direction) {

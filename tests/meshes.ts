@@ -134,7 +134,41 @@ export async function meshCases(mode: SessionMode) {
       check(first.set.has(first.mesh),'old frame membership snapshot');
       throws(()=>f.detectedMeshes.forEach(null),'TypeError','empty removal callback validated');
     });
-    session._device.room.hall=room;
+    // Reuse the extension's renderer and Three.js realm for a known red triangle.
+    const {arScene,room:virtualRoom}=session._device;
+    const {renderer,screen,pointer}=arScene, camera=arScene.camera.clone();
+    const geometry=screen.geometry.clone(), positions=geometry.getAttribute('position');
+    positions.setXYZ(0,-1,-1,-2).setXYZ(1,1,-1,-2).setXYZ(2,0,1,-2).setXYZ(3,4,1,-2);
+    geometry.setIndex([0,1,2]);
+    geometry.computeBoundingBox();
+    const material=new pointer.material.constructor({color:0xff0000});
+    virtualRoom.hall=new screen.constructor(geometry,material);
+    camera.quaternion.identity();
+    const gl=renderer.getContext(), pixel=new Uint8Array(4);
+    async function comparePixel(x:number, expected:boolean, label:string) {
+      await frame(session,()=>{
+        camera.position.set(x,0,0);
+        renderer.render(virtualRoom.root,camera);
+        gl.readPixels(gl.drawingBufferWidth>>1,gl.drawingBufferHeight>>1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+        const red=pixel[0]>240 && pixel[1]<10 && pixel[2]<10;
+        const snapshot=session._device.roomFrame, origin=[x,0,0], direction=[0,0,-1];
+        check(red===expected,label+' rendered pixel');
+        check(snapshot.hitTest(origin,direction,['mesh']).length===Number(red),label+' mesh hit');
+        check(snapshot.depthDistance(origin,direction)===(red?2:null),label+' depth');
+        check(virtualRoom.raycastSource(origin,direction).length===Number(red),label+' source bounds');
+      });
+    }
+    try {
+      await comparePixel(0,true,'initial triangle');
+      for(let i=0;i<positions.count;i++) positions.setX(i,positions.getX(i)+6);
+      await comparePixel(6,true,'unversioned position edit');
+      geometry.index.setX(2,3);
+      await comparePixel(6,false,'unversioned index edit');
+    } finally {
+      virtualRoom.hall=room;
+      geometry.dispose();
+      material.dispose();
+    }
     const fresh=await frame(session,f=>{check(f.detectedMeshes.size>0 && !f.detectedMeshes.has(first.mesh),'reacquisition fresh identity/nonmember false');return [...f.detectedMeshes][0];});
     await session.end();
     check(session._environment.snapshot().meshes.size===0 && fresh.meshSpace._update()===null,'shutdown retires tracking');

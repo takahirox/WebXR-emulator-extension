@@ -15,7 +15,8 @@ const edgeKey = (a: Vector3,b: Vector3) => [a,b].map(p=>p.toArray().map(v=>Math.
  * The number of strips is bounded by boundary vertices times boundary edges. */
 export function planeRegions(mesh: MeshSource): Surface[] {
   const triangles: Region[] = [];
-  for (const {offset, points} of mesh.triangles) {
+  for (const {offset, points, depthOnly} of mesh.triangles) {
+    if (depthOnly) continue;
     const normal = points[1].clone().sub(points[0]).cross(points[2].clone().sub(points[0]));
     const area = normal.length()/2;
     if (area < 1e-10) continue;
