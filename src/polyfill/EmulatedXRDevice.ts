@@ -242,7 +242,7 @@ export default class EmulatedXRDevice extends XRDevice {
         };
         scene.onRelease = reason => {
           session.touching = false;
-          if (reason === 'blur') session.input.cancelContacts();
+          if (reason === 'cancel-all') session.input.cancelContacts();
           else session.input.release(reason === 'cancel');
         };
       }

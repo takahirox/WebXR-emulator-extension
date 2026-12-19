@@ -27936,8 +27936,10 @@ void main() {
           };
           this.setSceneTool = tool => {
               var _a;
-              if (tool !== this.sceneTool)
+              if (tool !== this.sceneTool) {
                   this.cancelTransform();
+                  this.finishTouch('cancel-all');
+              }
               this.sceneTool = tool;
               transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
               if (tool !== 'disabled')
@@ -27971,7 +27973,13 @@ void main() {
               if (event.pointerId === this.touchPointerId)
                   this.cancelTouch();
           };
-          renderer.domElement.addEventListener('pointerdown', startTouch);
+          renderer.domElement.addEventListener('pointerdown', event => {
+              if (this.touchPointerId !== null && event.pointerId !== this.touchPointerId) {
+                  event.preventDefault();
+                  return;
+              }
+              startTouch(event);
+          });
           renderer.domElement.addEventListener('pointercancel', cancelPointer);
           renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
           renderer.domElement.addEventListener('pointerup', event => {
@@ -27991,7 +27999,7 @@ void main() {
                   return this.finishTouch();
               (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
           });
-          const cancel = () => this.finishTouch('blur');
+          const cancel = () => this.finishTouch('cancel-all');
           window.addEventListener('blur', cancel);
           this.cleanup.push(() => window.removeEventListener('blur', cancel));
           renderer.domElement.addEventListener('mousedown', event => {
@@ -28125,7 +28133,7 @@ void main() {
       finishTouch(reason = 'release') {
           var _a;
           const pointerId = this.touchPointerId;
-          if (pointerId === null && reason !== 'blur')
+          if (pointerId === null && reason !== 'cancel-all')
               return;
           if (pointerId !== null) {
               this.touchPointerId = null;
@@ -31346,7 +31354,7 @@ void main() {
                   };
                   scene.onRelease = reason => {
                       session.touching = false;
-                      if (reason === 'blur')
+                      if (reason === 'cancel-all')
                           session.input.cancelContacts();
                       else
                           session.input.release(reason === 'cancel');

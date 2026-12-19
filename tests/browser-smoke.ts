@@ -679,14 +679,23 @@ try {
   await page.waitForFunction(before => (window as unknown as SmokeWindow).smoke.state.events.selectend > (before.selectend || 0), phoneEventsBeforeTouch);
   await page.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.eventOrder.includes('removed'));
   assert.deepEqual(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.eventOrder), ['added', 'selectstart', 'select', 'selectend', 'removed']);
-  for (const reason of ['blur', 'hidden']) {
+  for (const reason of ['blur', 'hidden', 'scene-tool']) {
     const offset = await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.eventOrder.length);
+    const contactEvents = () => page.evaluate(offset => (window as unknown as SmokeWindow).smoke.state.eventOrder.slice(offset), offset);
     await page.mouse.down({button: 'right'});
     await nextPhoneFrame();
     assert.equal(await capture.evaluate(read => read().mouseCaptured), true, 'phone captured the right button');
+    assert.deepEqual(await contactEvents(), ['added', 'selectstart'], 'the application saw the contact before cancellation');
     await page.evaluate(reason => {
       if (reason === 'blur') window.dispatchEvent(new Event('blur'));
-      else {
+      else if (reason === 'scene-tool') {
+        window.addEventListener('device-session-state', event => {
+          window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+            sessionId: event.detail.state.sessionId, command: {kind: 'scene-tool', tool: 'rotate'}
+          }}));
+        }, {once: true});
+        window.dispatchEvent(new CustomEvent('webxr-session-query'));
+      } else {
         // Exercise visibility cleanup independently of the blur that normally precedes it.
         Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
         try { document.dispatchEvent(new Event('visibilitychange')); }
@@ -698,10 +707,11 @@ try {
     }, reason);
     await nextPhoneFrame();
     assert.equal(await capture.evaluate(read => read().mouseCaptured), false, reason + ' releases capture before mouseup');
+    const cancelled = ['added', 'selectstart', 'selectend', 'removed'];
+    assert.deepEqual(await contactEvents(), cancelled, reason + ' ends the contact once without selection');
     await page.mouse.up({button: 'right'});
     await nextPhoneFrame();
-    assert.deepEqual(await page.evaluate(offset => (window as unknown as SmokeWindow).smoke.state.eventOrder.slice(offset), offset),
-      ['added', 'selectstart', 'selectend', 'removed'], reason + ' ends the contact once without selection');
+    assert.deepEqual(await contactEvents(), cancelled, reason + ' ignores the later release');
   }
   const setPhoneGizmo = (enabled: boolean) => page.evaluate(enabled => {
     const {scene} = (window as unknown as import('./browser-types').PanelProbeWindow).panelProbe!;
