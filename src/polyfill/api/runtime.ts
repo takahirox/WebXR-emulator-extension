@@ -466,7 +466,7 @@ class XRSession extends SessionBase {
     const frame = new XRFrame(this, time, false, runtimeAllocation); frame._active = true;
     try { this._emit(new XRInputSourceEvent(type, {frame, inputSource})); } finally { frame._active = false; }
   }
-  private deliverInput(step: InputStep, time: number) {
+  #deliverInput(step: InputStep, time: number) {
     const removed: XRInputSource[] = [], added: XRInputSource[] = [];
     for (const id of step.retired) {
       const source = this.inputWrappers.get(id)!;
@@ -523,7 +523,7 @@ class XRSession extends SessionBase {
       depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
     this._viewer._update();
     for (const step of steps) {
-      this.deliverInput(step, time);
+      this.#deliverInput(step, time);
       if (this.ended) return;
     }
     this._device.computeHitTests(this._id);
