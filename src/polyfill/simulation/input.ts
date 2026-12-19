@@ -40,13 +40,17 @@ export class SessionInput {
   setHidden(hidden: boolean) {
     this.hidden = hidden;
     if (!hidden) return;
+    this.cancelContacts();
+    this.buttons = [];
+    this.cancelHeld = true;
+  }
+
+  cancelContacts() {
     // Only starts already exposed to the application need a matching end.
     // A release may have cleared current without being sampled yet.
     this.current = undefined;
     this.contacts = this.contacts.filter(contact => contact.exposed);
     for (const contact of this.contacts) contact.end = 'cancel';
-    this.buttons = [];
-    this.cancelHeld = true;
   }
 
   button(slot: number, action: Action, pressed: boolean) {

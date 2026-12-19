@@ -290,6 +290,18 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
               name + ' releases the last pose after selectend');
           });
         }
+        reset();
+        touch(true); touch(false);
+        window.dispatchEvent(new Event('blur'));
+        await next(() => check(!order.length && !session.inputSources.length, 'blur discards a released tap before its first sample'));
+        touch(true);
+        const exposed = await next(() => session.inputSources[0]);
+        touch(false);
+        window.dispatchEvent(new Event('blur'));
+        await next(() => {
+          check(order.join() === 'added,selectstart,selectend,removed' && events.every(item => item === exposed) &&
+            !session.inputSources.length, 'blur cancels a queued release without completing the selection');
+        });
         const device = session._device, local = await session.requestReferenceSpace('local');
         const viewerX = () => next(frame => frame.getViewerPose(local)!.transform.position.x);
         const observer = [...device.position], phone = [...device.gamepads[1].pose.position];
