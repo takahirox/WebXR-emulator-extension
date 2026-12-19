@@ -16,7 +16,7 @@ import {
 } from 'gl-matrix';
 import {applyOffset} from './math/transforms';
 import {eyeViewport, tabletCoordinates, tabletRay, viewerMatrices} from './math/views';
-import {sampleController, sampleFrame} from './simulation/frame';
+import {sampleController, sampleFrame, type PoseSample} from './simulation/frame';
 import {SessionInput} from './simulation/input';
 import ARScene from './ARScene';
 import {VirtualRoom, type RoomFrame} from './VirtualRoom';
@@ -217,11 +217,12 @@ export default class EmulatedXRDevice extends XRDevice {
         this.pendingRoom = session.id;
         this.notify('webxr-virtual-room-request', {sessionId: session.id});
       }
-      this.arScene.updateCameraTransform(this.position, this.quaternion);
+      const camera = this.cameraPose(session);
+      this.arScene.updateCameraTransform(camera.position, camera.orientation);
       if (this.handheld) {
         const scene = this.arScene;
         if (scene.sceneTool !== 'translate') scene.setSceneTool('translate');
-        const tablet = this.gamepads[1].pose;
+        const tablet = this.tabletPose(session);
         scene.updateTabletTransform(tablet.position, tablet.orientation);
         scene.onTouch = position => {
           if (session.ended || this.global.document.hidden) return;
@@ -266,9 +267,17 @@ export default class EmulatedXRDevice extends XRDevice {
     this.global.cancelAnimationFrame(handle);
   }
 
+  private cameraPose(session: Session) {
+    return session.cameraPose ?? {position: this.position, orientation: this.quaternion};
+  }
+
+  private tabletPose(session: Session) {
+    return session.tabletPose ?? this.gamepads[1].pose;
+  }
+
   private sampleTouch(session: Session, sampledView?: mat4) {
     if (!session.touching) return;
-    const tablet = this.gamepads[1].pose, pointer = this.gamepads[0].pose;
+    const tablet = this.tabletPose(session), pointer = this.gamepads[0].pose;
     const view = sampledView ?? viewerMatrices(tablet.position, tablet.orientation, this.scale)?.view;
     const contact = view && tabletCoordinates(view, pointer.position, pointer.orientation,
       this.deviceSize.width, this.deviceSize.height);
@@ -291,7 +300,7 @@ export default class EmulatedXRDevice extends XRDevice {
     const layer = session.baseLayer!;
     // Only the legacy adapter knows that the phone occupies the second
     // controller slot and the headset controls the external camera.
-    const viewer = this.handheld ? this.gamepads[1].pose : {position: this.position, orientation: this.quaternion};
+    const viewer = this.handheld ? this.tabletPose(session) : this.cameraPose(session);
     const mode = !session.immersive ? 'inline' : this.handheld ? 'mono' : 'stereo';
     const frame = sampleFrame(time, mode, viewer, this.scale,
       {...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight});
@@ -586,14 +595,15 @@ export default class EmulatedXRDevice extends XRDevice {
       return;
     }
     const sessionId = session.id;
-    const camera = {position: Array.from(this.position), quaternion: Array.from(this.quaternion)};
+    const {position, orientation} = this.cameraPose(session);
+    const camera = {position: Array.from(position), quaternion: Array.from(orientation)};
     if (!this.handheld) {
       this.notifySession({sessionId, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
         handheld: false, device: camera});
     } else if (session.ar && this.arScene) {
-      const phone = this.gamepads[1].pose;
+      const phone = this.tabletPose(session);
       this.notifySession({sessionId, mode: 'immersive-ar', handheld: true,
-        device: {position: phone.position.slice(), quaternion: phone.orientation.slice()}, observer: camera,
+        device: {position: Array.from(phone.position), quaternion: Array.from(phone.orientation)}, observer: camera,
         view: session.view, deviceTool: session.deviceTool, sceneTool: this.arScene.sceneTool});
     }
   }
@@ -605,6 +615,7 @@ export default class EmulatedXRDevice extends XRDevice {
   }
 
   _updatePose(positionArray: ArrayLike<number>, quaternionArray: ArrayLike<number>) {
+    if (this.immersiveSession) this.immersiveSession.cameraPose = undefined;
     for (let i = 0; i < 3; i++) {
       this.position[i] = positionArray[i];
     }
@@ -615,6 +626,7 @@ export default class EmulatedXRDevice extends XRDevice {
 
   _updateInputPose(positionArray: ArrayLike<number>, quaternionArray: ArrayLike<number>, index: number) {
     if (index >= this.gamepads.length) { return; }
+    if (this.handheld && index === 1 && this.immersiveSession) this.immersiveSession.tabletPose = undefined;
     const gamepad = this.gamepads[index];
     const pose = gamepad.pose;
     for (let i = 0; i < 3; i++) {
@@ -700,10 +712,10 @@ export default class EmulatedXRDevice extends XRDevice {
           const {position, quaternion} = command.kind === 'pose' ? command.pose :
             {position: phone ? [0, 1.6, -0.2] : DEFAULT_HEADSET_POSITION, quaternion: [0, 0, 0, 1]};
           if (phone) {
-            this._updateInputPose(position, quaternion, 1);
+            session.tabletPose = {position: Array.from(position), orientation: Array.from(quaternion)};
             this.arScene!.updateTabletTransform(position, quaternion);
           } else {
-            this._updatePose(position, quaternion);
+            session.cameraPose = {position: new Float32Array(position), orientation: new Float32Array(quaternion)};
             this.arScene?.updateCameraTransform(position, quaternion);
           }
           break;
@@ -786,6 +798,10 @@ export default class EmulatedXRDevice extends XRDevice {
 let SESSION_ID = 0;
 
 class Session {
+  // Scoped commands override shared startup transforms only until a legacy
+  // edit of that target or the end of this session.
+  cameraPose?: PoseSample;
+  tabletPose?: PoseSample;
   view: View = 'scene';
   deviceTool: DeviceTool = 'touch';
   readonly input = new SessionInput();

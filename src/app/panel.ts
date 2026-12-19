@@ -53,7 +53,11 @@ const sessions = new SessionBridge(tabId);
 type Transform = Pick<THREE.Object3D, 'position' | 'quaternion'>;
 // A restored node displays one frame's pose. Keep its previous transform for
 // startup handshakes until a legacy edit or reset replaces the shared pose.
-const restoredPoses = new WeakMap<THREE.Object3D, {startup: Transform; displayed: Transform}>();
+const panelPoses = new WeakMap<THREE.Object3D, {startup: Transform; displayed: Transform}>();
+function rememberPose(node: THREE.Object3D, startup?: Transform) {
+  const displayed = {position: node.position.clone(), quaternion: node.quaternion.clone()};
+  panelPoses.set(node, {startup: startup ?? displayed, displayed});
+}
 chrome.devtools.network.onNavigated.addListener(() => {
   clearHaptics();
   sessions.disconnect();
@@ -98,9 +102,9 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
         if (!node) {
           return;
         }
-        restoredPoses.delete(node);
         node.position.fromArray(message.position);
         node.quaternion.fromArray(message.quaternion);
+        rememberPose(node);
         updateHeadsetPropertyComponent();
         render();
       }
@@ -114,9 +118,9 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
         if (!node) {
           return;
         }
-        restoredPoses.delete(node);
         node.position.fromArray(message.position);
         node.quaternion.fromArray(message.quaternion);
+        rememberPose(node);
         updateControllerPropertyComponent(key);
         render();
       }
@@ -178,7 +182,7 @@ const notifyPoses = (frameId?: number) => {
   for (const key in assetNodes) {
     const node = assetNodes[key];
     if (!node) continue;
-    const pose = restoredPoses.get(node)?.startup ?? node;
+    const pose = panelPoses.get(node)?.startup ?? node;
     if (key === DEVICE.HEADSET) {
       notifyPoseChange(pose, frameId);
     } else {
@@ -333,6 +337,7 @@ orbitControls.update(); // seems like this line is necessary if I set non-zero a
 // transform controls for device assets
 
 const createTransformControls = (target: THREE.Object3D, onChange: () => void) => {
+  rememberPose(target);
   const controls = new TransformControls(camera, renderer.domElement);
   controls.setSpace('local');
   controls.attach(target);
@@ -350,9 +355,9 @@ const createTransformControls = (target: THREE.Object3D, onChange: () => void) =
 
   controls.addEventListener('change', () => {
     // TransformControls also fires change for hover and mode switches.
-    const displayed = restoredPoses.get(target)?.displayed;
-    if (!displayed || !target.position.equals(displayed.position) || !target.quaternion.equals(displayed.quaternion)) {
-      restoredPoses.delete(target);
+    const {displayed} = panelPoses.get(target)!;
+    if (!target.position.equals(displayed.position) || !target.quaternion.equals(displayed.quaternion)) {
+      rememberPose(target);
       onChange();
     }
     render();
@@ -380,12 +385,10 @@ const setupTransformControlsMode = (controls: TransformControls, capabilities: C
 // Reflect the selected session without sending defaults back to the page.
 let restoringPanel = true;
 function restorePose(node: THREE.Object3D, pose: Pose) {
-  const startup = restoredPoses.get(node)?.startup ?? {
-    position: node.position.clone(), quaternion: node.quaternion.clone()
-  };
+  const {startup} = panelPoses.get(node)!;
   node.position.fromArray(pose.position);
   node.quaternion.fromArray(pose.quaternion);
-  restoredPoses.set(node, {startup, displayed: {position: node.position.clone(), quaternion: node.quaternion.clone()}});
+  rememberPose(node, startup);
 }
 
 function restoreSessionPoses() {
@@ -871,9 +874,9 @@ document.getElementById('resetPoseButton')!.addEventListener('click', event => {
                             key === DEVICE.LEFT_CONTROLLER ? DEVICE.TABLET :
                             key;
     }
-    restoredPoses.delete(device);
     device.position.copy(defaultTransforms[defaultTransformKey].position);
     device.rotation.copy(defaultTransforms[defaultTransformKey].rotation);
+    rememberPose(device);
   }
   updateHeadsetPropertyComponent();
   updateControllerPropertyComponent(DEVICE.RIGHT_CONTROLLER);
