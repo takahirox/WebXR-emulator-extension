@@ -27749,6 +27749,8 @@ void main() {
           this.update();
       }
       rotateCamera() {
+          if (this._rotateEnd.equals(this._rotateStart))
+              return;
           const vector2 = new Vector2().copy(this._rotateEnd).sub(this._rotateStart);
           const rotation = new Vector3(vector2.y, vector2.x, 0);
           const quaternion = new Quaternion().setFromEuler(new Euler().setFromVector3(rotation));
@@ -27757,6 +27759,8 @@ void main() {
           this.dispatchEvent(changeEvent);
       }
       forwardCamera() {
+          if (this._forwardEnd.y === this._forwardStart.y)
+              return;
           const vector2 = new Vector2().copy(this._forwardEnd).sub(this._forwardStart);
           const direction = new Vector3(0, 0, vector2.y).applyQuaternion(this.object.quaternion);
           this.object.position.add(direction);
@@ -27764,6 +27768,8 @@ void main() {
           this.dispatchEvent(changeEvent);
       }
       panCamera() {
+          if (this._panEnd.equals(this._panStart))
+              return;
           const vector2 = new Vector2().copy(this._panEnd).sub(this._panStart);
           const direction = new Vector3(-vector2.x, vector2.y, 0).applyQuaternion(this.object.quaternion);
           this.object.position.add(direction);

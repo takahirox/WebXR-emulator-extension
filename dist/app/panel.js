@@ -28450,9 +28450,11 @@ void main() {
 	        this.frames.set(frameId, message);
 	        if (state.mode && this.selected === undefined)
 	            this.selected = frameId;
-	        if (!state.mode && this.selected === frameId)
+	        if (this.selected !== frameId)
+	            return false;
+	        if (!state.mode)
 	            this.selected = undefined;
-	        return this.selected === frameId;
+	        return true;
 	    }
 	    select(frameId) {
 	        var _a;
@@ -28535,6 +28537,7 @@ void main() {
 	}
 	chrome.devtools.network.onNavigated.addListener(() => {
 	    clearHaptics();
+	    clearRestoredPoses();
 	    sessions.disconnect();
 	    sessions.refresh();
 	});
@@ -28551,10 +28554,18 @@ void main() {
 	    if (!isDeviceMessage(message) || message.tabId !== tabId)
 	        return;
 	    switch (message.action) {
-	        case 'device-session-state':
-	            if (sessions.receive(message) && restoringPanel)
+	        case 'device-session-state': {
+	            if (!sessions.receive(message))
+	                break;
+	            const session = `${message.frameId}:${message.documentId}:${message.state.sessionId}`;
+	            if (!message.state.mode || session !== restoredSession)
+	                clearRestoredPoses();
+	            if (restoringPanel && message.state.mode) {
+	                restoredSession = session;
 	                restoreSessionPoses();
+	            }
 	            break;
+	        }
 	        case 'device-haptics':
 	            updateHaptics(message, (_a = message.frameId) !== null && _a !== void 0 ? _a : 0);
 	            break;
@@ -28800,6 +28811,28 @@ void main() {
 	    }
 	};
 	let restoringPanel = true;
+	let restoredSession;
+	function clearRestoredPoses() {
+	    if (!restoredSession)
+	        return;
+	    restoredSession = undefined;
+	    for (const key of [DEVICE.HEADSET, DEVICE.LEFT_CONTROLLER]) {
+	        const node = assetNodes[key];
+	        if (!node)
+	            continue;
+	        const { startup, displayed } = panelPoses.get(node);
+	        if (startup === displayed)
+	            continue;
+	        node.position.copy(startup.position);
+	        node.quaternion.copy(startup.quaternion);
+	        rememberPose(node);
+	        if (key === DEVICE.HEADSET)
+	            updateHeadsetPropertyComponent();
+	        else
+	            updateControllerPropertyComponent(key);
+	    }
+	    render();
+	}
 	function restorePose(node, pose) {
 	    const { startup } = panelPoses.get(node);
 	    node.position.fromArray(pose.position);
