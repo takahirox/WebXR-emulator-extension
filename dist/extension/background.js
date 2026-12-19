@@ -114,8 +114,10 @@
                     isIndex(value.tabId) && isIndex(value.frameId) && isIndex(value.sessionId) && value.sessionId > 0 &&
                     !!readCommand(value.command);
             case 'webxr-device': return isRecord(value.deviceDefinition);
-            case 'webxr-pose': return !!readPose(value);
-            case 'webxr-input-pose': return !!readPose(value) && isController(value.objectName);
+            case 'webxr-pose':
+            case 'webxr-input-pose':
+                return (value.frameId === undefined || isIndex(value.frameId)) && !!readPose(value) &&
+                    (value.action === 'webxr-pose' || isController(value.objectName));
             case 'webxr-input-button': return isController(value.objectName) &&
                 typeof value.pressed === 'boolean' && Number.isInteger(value.buttonIndex) &&
                 value.buttonIndex >= 0;
@@ -141,7 +143,8 @@
             sender.url === chrome.runtime.getURL('src/app/panel.html') &&
             isIndex(message.tabId) && isPanelMessage(message)) {
             const delivery = { source: 'background', message };
-            if (message.action === 'webxr-session-command') {
+            if (message.action === 'webxr-session-command' ||
+                ((message.action === 'webxr-pose' || message.action === 'webxr-input-pose') && message.frameId !== undefined)) {
                 chrome.tabs.sendMessage(message.tabId, delivery, { frameId: message.frameId }, complete);
             }
             else {

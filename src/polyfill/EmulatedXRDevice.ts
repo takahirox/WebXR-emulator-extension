@@ -34,6 +34,21 @@ const DIV_Z_INDEX = '9999';
 const DEFAULT_RESOLUTION = {width: 1024, height: 2048};
 const DEFAULT_DEVICE_SIZE = {width: 0.05, height: 0.1, depth: 0.005};
 
+const bufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')!.get!;
+function isRoomBuffer(value: unknown): value is ArrayBuffer {
+  try {
+    // The intrinsic accepts other realms' ArrayBuffers but rejects lookalikes
+    // and shared memory. Check the GLB 2 header before invoking Three.js.
+    const length = bufferLength.call(value);
+    if (length < 20) return false;
+    const header = new DataView(value as ArrayBuffer, 0, 20);
+    return header.getUint32(0, true) === 0x46546c67 && header.getUint32(4, true) === 2 &&
+      header.getUint32(8, true) === length && header.getUint32(16, true) === 0x4e4f534a;
+  } catch {
+    return false;
+  }
+}
+
 // @TODO: Duplicated with content-scripts.js. Move to somewhere common place?
 
 export default class EmulatedXRDevice extends XRDevice {
@@ -758,12 +773,11 @@ export default class EmulatedXRDevice extends XRDevice {
       this._updateStereoEffect(event.detail.enabled);
     });
 
-    this.global.addEventListener('webxr-virtual-room-response', event => {
+    this.global.addEventListener('webxr-virtual-room-response', async event => {
       const {sessionId, buffer} = event.detail ?? {};
       if (!this.pendingRoom || sessionId !== this.pendingRoom || this.immersiveSession?.ended ||
-          this.immersiveSession?.id !== sessionId || !buffer?.byteLength) return;
-      this.pendingRoom = undefined;
-      this.room.load(buffer);
+          this.immersiveSession?.id !== sessionId || !isRoomBuffer(buffer)) return;
+      if (await this.room.load(buffer, 'initial') && this.pendingRoom === sessionId) this.pendingRoom = undefined;
     });
   }
 };

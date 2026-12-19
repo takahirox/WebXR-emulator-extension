@@ -20,7 +20,8 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender, respond)
       sender.url === chrome.runtime.getURL('src/app/panel.html') &&
       isIndex(message.tabId) && isPanelMessage(message)) {
     const delivery = {source: 'background', message};
-    if (message.action === 'webxr-session-command') {
+    if (message.action === 'webxr-session-command' ||
+        ((message.action === 'webxr-pose' || message.action === 'webxr-input-pose') && message.frameId !== undefined)) {
       chrome.tabs.sendMessage(message.tabId, delivery, {frameId: message.frameId}, complete);
     } else {
       // Discovery and existing configuration/input broadcasts reach all frames.

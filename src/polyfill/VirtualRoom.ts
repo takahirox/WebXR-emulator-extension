@@ -164,9 +164,11 @@ export class VirtualRoom {
       normal: hit.face!.normal.clone().applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize()}));
   }
 
-  load(buffer: ArrayBuffer) {
-    if (this.disposed) return;
-    const generation = ++this.generation;
+  async load(buffer: ArrayBuffer, mode: 'initial' | 'replace' = 'replace') {
+    if (this.disposed || (mode === 'initial' && this.asset)) return false;
+    // Responses to one pending request race to mount the first usable hall.
+    // A failed parse must not cancel a valid response already being parsed.
+    const generation = mode === 'initial' ? this.generation : ++this.generation;
     const loader = new GLTFLoader();
     loader.register(parser => {
       // ImageBitmapLoader fetches embedded blob URLs under connect-src. Use
@@ -176,14 +178,21 @@ export class VirtualRoom {
         .setRequestHeader(parser.options.requestHeader);
       return {name: 'WEBXR_emulator_image_textures'};
     });
-    // The extension bridge can supply a buffer from another realm.
-    loader.parse(new Uint8Array(buffer).slice().buffer, '', gltf => {
-      if (generation !== this.generation) return releaseHall(gltf.scene);
-      if (this.asset) releaseHall(this.asset);
-      this.hall = gltf.scene;
-    }, error => {
-      if (generation === this.generation) console.error(error);
-    });
+    let gltf;
+    try {
+      // Copy into this realm and handle both synchronous and deferred parse failures.
+      gltf = await loader.parseAsync(new Uint8Array(buffer).slice().buffer, '');
+    } catch {
+      return false;
+    }
+    if (!gltf.scene) return false;
+    if (generation !== this.generation || (mode === 'initial' && !roomMeshes(gltf.scene).length)) {
+      releaseHall(gltf.scene);
+      return false;
+    }
+    if (this.asset) releaseHall(this.asset);
+    this.hall = gltf.scene;
+    return true;
   }
 
   dispose() {
