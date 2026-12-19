@@ -170,6 +170,8 @@ export async function handCases(mode: SessionMode) {
         // Regression: a branded superclass instance with a complete caller-owned
         // backend used to pass the sessions.has(_id) test and allocate 25 joints.
         const raw={},fakeSource=new registry.InputSourceObject(),fakeSession=new registry.SessionObject(),id=123456;
+        check(!('deliverInput' in own.s),'sessions expose no input delivery method for caller-owned source records');
+        throws(()=>new realm.XRInputSource(own.s,raw),'TypeError','a genuine session cannot authorize caller-owned input sources');
         Object.assign(fakeSession,{_id:id,ended:false,enabledFeatures:['hand-tracking'],inputSources:[fakeSource],_device:{
           global:realm,sessions:new Map([[id,{}]]),gamepadInputSources:[{inputSource:raw}],
           gamepads:[{hand:'left',pose:{position:[0,1,0],orientation:[0,0,0,1]},buttons:[{pressed:false}]}],

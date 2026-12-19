@@ -3,18 +3,20 @@ import type { PolyfillGlobal, BaseLayer, RenderState, Viewport } from '../types/
 import {geometryAllocation, XRSpace} from './api/geometry';
 import type XRHitTestSource from './api/XRHitTestSource';
 import type {EmulatorEvents} from '../types/contracts';
-import {DeviceAdapter as XRDevice, ControllerInput as GamepadXRInputSource, type DeviceInput as XRInputSource} from './device-adapter';
+import {DeviceAdapter as XRDevice, ControllerInput as GamepadXRInputSource, controllerName, controllerSlot, type DeviceInput as XRInputSource, type InputStep, type ScreenInput} from './device-adapter';
 import XRTransientInputHitTestSource from './api/XRTransientInputHitTestSource';
 import {interfaceBrands} from './api/interface-brand';
 import {rayState} from './api/XRRay';
-import {XRSpace as OwnedSpace, XRRigidTransform, transformMatrix, XRPose} from './api/geometry';
+import {XRRigidTransform, XRPose} from './api/geometry';
 import {
   vec3,
   quat,
   mat4
 } from 'gl-matrix';
 import {applyOffset} from './math/transforms';
-import {eyeProjection, eyeViewport, tabletCoordinates, tabletRay, viewerMatrices} from './math/views';
+import {eyeViewport, tabletCoordinates, tabletRay, viewerMatrices} from './math/views';
+import {sampleController, sampleFrame} from './simulation/frame';
+import {SessionInput} from './simulation/input';
 import ARScene from './ARScene';
 import {VirtualRoom, type RoomFrame} from './VirtualRoom';
 import DOMOverlay from './DOMOverlay';
@@ -53,20 +55,11 @@ export default class EmulatedXRDevice extends XRDevice {
   arScene: ARScene | null;
   room = new VirtualRoom();
   roomFrame: RoomFrame | null = null;
-  touched: boolean;
-  isPointerAndTabledCloseEnough: boolean;
+  private immersiveSession?: Session;
   hitTestSources: XRHitTestSource[];
   hitTestResults: Map<XRHitTestSource, mat4[]>;
   hitTestSourcesForTransientInput: XRTransientInputHitTestSource[];
   hitTestResultsForTransientInput: Map<XRTransientInputHitTestSource, mat4[]>;
-  matrix: mat4;
-  projectionMatrix: mat4;
-  leftProjectionMatrix: mat4;
-  rightProjectionMatrix: mat4;
-  viewMatrix: mat4;
-  leftViewMatrix: mat4;
-  rightViewMatrix: mat4;
-
   // @TODO: write config parameter comment
 
   constructor(global: PolyfillGlobal, config: DeviceConfig = {}) {
@@ -81,13 +74,6 @@ export default class EmulatedXRDevice extends XRDevice {
     this.position = vec3.copy(vec3.create(), DEFAULT_HEADSET_POSITION);
     this.quaternion = quat.create();
     this.scale = vec3.fromValues(1, 1, 1);
-    this.matrix = mat4.create();
-    this.projectionMatrix = mat4.create();
-    this.leftProjectionMatrix = mat4.create();
-    this.rightProjectionMatrix = mat4.create();
-    this.viewMatrix = mat4.create();
-    this.leftViewMatrix = mat4.create();
-    this.rightViewMatrix = mat4.create();
 
     // controllers
     this.gamepads = [];
@@ -115,8 +101,6 @@ export default class EmulatedXRDevice extends XRDevice {
     this.resolution = config.resolution !== undefined ? config.resolution : DEFAULT_RESOLUTION;
     this.deviceSize = config.size !== undefined ? config.size : DEFAULT_DEVICE_SIZE;
     this.arScene = null;
-    this.touched = false;
-    this.isPointerAndTabledCloseEnough = false; // UGH... @TODO: Rename
 
     this.hitTestSources = [];
     this.hitTestResults = new Map();
@@ -187,13 +171,9 @@ export default class EmulatedXRDevice extends XRDevice {
     const session = new Session(mode, enabledFeatures);
     this.sessions.set(session.id, session);
     if (immersive) {
-      this.touched = false;
-      this.isPointerAndTabledCloseEnough = false;
-      for (const input of this.gamepadInputSources) {
-        input.active = !this.handheld;
-        input.primaryActionPressed = false;
-        input.primarySqueezeActionPressed = false;
-      }
+      this.immersiveSession = session;
+      session.input.setHidden(this.global.document.hidden);
+      for (const input of this.gamepadInputSources) input.active = !this.handheld;
       for (const gamepad of this.gamepads) for (const button of gamepad.buttons) {
         button.pressed = false; button.value = 0;
       }
@@ -202,17 +182,6 @@ export default class EmulatedXRDevice extends XRDevice {
       if (!this.arScene) {
         this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
         this._requestVirtualRoomAsset();
-        this.arScene!.onTouch = position => {
-          this.touched = true;
-          for (let i = 0; i < 3; i++) {
-            this.gamepads[0].pose.position[i] = position[i];
-          }
-          this.arScene!.updatePointerTransform(this.gamepads[0].pose.position, this.gamepads[0].pose.orientation);
-          this._notifyInputPoseUpdate(0);
-        };
-        this.arScene!.onRelease = () => {
-          this.touched = false;
-        };
         this.arScene!.onCameraPoseUpdate = (positionArray, quaternionArray) => {
           this._updatePose(positionArray, quaternionArray);
           this.arScene!.updateCameraTransform(positionArray, quaternionArray);
@@ -226,7 +195,23 @@ export default class EmulatedXRDevice extends XRDevice {
       }
       this.arScene.updateCameraTransform(this.position, this.quaternion);
       if (this.handheld) {
-        this.arScene.updateTabletTransform(this.gamepads[1].pose.position, this.gamepads[1].pose.orientation);
+        const scene = this.arScene;
+        const tablet = this.gamepads[1].pose;
+        scene.updateTabletTransform(tablet.position, tablet.orientation);
+        scene.onTouch = position => {
+          if (session.ended || this.global.document.hidden) return;
+          const pointer = this.gamepads[0].pose;
+          this._updateInputPose(position, pointer.orientation, 0);
+          session.touching = true;
+          this.sampleTouch(session);
+          scene.updatePointerTransform(pointer.position, pointer.orientation);
+          this._notifyInputPoseUpdate(0);
+        };
+        scene.onRelease = reason => {
+          session.touching = false;
+          if (reason === 'blur') session.input.cancelContacts();
+          else session.input.release(reason === 'cancel');
+        };
       }
       this.arScene!.inject(this.div);
     }
@@ -255,89 +240,76 @@ export default class EmulatedXRDevice extends XRDevice {
     this.global.cancelAnimationFrame(handle);
   }
 
-  onFrameStart(sessionId: number, time: number, renderState: RenderState) {
+  private sampleTouch(session: Session, sampledView?: mat4) {
+    if (!session.touching) return;
+    const tablet = this.gamepads[1].pose, pointer = this.gamepads[0].pose;
+    const view = sampledView ?? viewerMatrices(tablet.position, tablet.orientation, this.scale)?.view;
+    const contact = view && tabletCoordinates(view, pointer.position, pointer.orientation,
+      this.deviceSize.width, this.deviceSize.height);
+    if (contact?.touching) session.input.touch(contact.x, -contact.y);
+    else session.input.release();
+  }
+
+  setInputHidden(sessionId: number, hidden: boolean) {
+    const session = this.immersiveSession;
+    if (session?.id !== sessionId) return;
+    session.input.setHidden(hidden);
+    if (hidden && this.handheld) {
+      this.arScene?.cancelTouch();
+      session.touching = false;
+    }
+  }
+
+  onFrameStart(sessionId: number, time: number, renderState: RenderState): InputStep[] {
     const session = this.sessions.get(sessionId)!;
+    const layer = session.baseLayer!;
+    // Only the legacy adapter knows that the phone occupies the second
+    // controller slot and the headset controls the external camera.
+    const viewer = this.handheld ? this.gamepads[1].pose : {position: this.position, orientation: this.quaternion};
+    const mode = !session.immersive ? 'inline' : this.handheld ? 'mono' : 'stereo';
+    const frame = sampleFrame(time, mode, viewer, this.scale,
+      {...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight});
+    session.frame = frame;
     if (session.ar) this.roomFrame = this.room.frame(time);
-    // guaranteed by the caller that session.baseLayer is not null
-    const near = renderState.depthNear;
-    const far = renderState.depthFar;
-    const width = session.baseLayer!.framebufferWidth;
-    const height = session.baseLayer!.framebufferHeight;
-
-    if (session.immersive && !this.handheld) {
-      const left = eyeProjection('left', width, height, Math.PI / 2, near, far);
-      const right = eyeProjection('right', width, height, Math.PI / 2, near, far);
-      mat4.copy(this.leftProjectionMatrix, left.matrix);
-      mat4.copy(this.rightProjectionMatrix, right.matrix);
-      if (session.ar && this.arScene) this.arScene.applicationAspects = [left.aspect, right.aspect];
-    } else {
-      const fov = session.ar ? Math.PI / 2 : renderState.inlineVerticalFieldOfView;
-      mat4.copy(this.projectionMatrix, eyeProjection('none', width, height, fov, near, far).matrix);
+    if (frame.matrices) session.matrices = frame.matrices;
+    if (!session.immersive) return [];
+    if (session.ar && this.arScene) {
+      this.arScene.stereoEffectEnabled = this.stereoEffectEnabled;
+      const {left, right} = frame.projections;
+      if (left && right) this.arScene.applicationAspects = [left.aspect, right.aspect];
     }
 
-    const tablet = session.ar && this.handheld ? this.gamepads[1].pose : null;
-    const matrices = viewerMatrices(tablet?.position ?? this.position, tablet?.orientation ?? this.quaternion, this.scale);
-    if (matrices) {
-      mat4.copy(this.matrix, matrices.world);
-      mat4.copy(this.viewMatrix, matrices.view);
-      mat4.copy(this.leftViewMatrix, matrices.left);
-      mat4.copy(this.rightViewMatrix, matrices.right);
-    }
-
-    if (session.ar && this.arScene) this.arScene.stereoEffectEnabled = this.stereoEffectEnabled;
-    if (session.immersive) {
-      if (session.ar && this.handheld) {
-        if (this.touched && this._isPointerCloseEnoughToTablet()) {
-          if (!this.isPointerAndTabledCloseEnough) {
-            this._updateInputButtonPressed(true, 0, 0);
-            this.isPointerAndTabledCloseEnough = true;
-            this.arScene!.touched();
-          }
-          const coordinates = this._getTouchCoordinates();
-          this._updateInputAxes(0, coordinates[0], -coordinates[1]);
-        } else {
-          if (this.isPointerAndTabledCloseEnough) {
-            this._updateInputButtonPressed(false, 0, 0);
-            this.isPointerAndTabledCloseEnough = false;
-            this.arScene!.released();
-          }
-          this._updateInputAxes(0, 0, 0);
-        }
+    if (this.handheld) {
+      this.sampleTouch(session, session.matrices.view);
+      const {steps, commit} = session.input.sampleContacts();
+      session.commit = commit;
+      const batches: InputStep[] = [];
+      for (const {id, x, y, actions, retire} of steps) {
+        const ray = tabletRay(session.matrices.world, x, y, this.deviceSize.width, this.deviceSize.height);
+        const raw = session.screen ?? {handedness: 'none', targetRayMode: 'screen',
+          profiles: ['generic-touchscreen'], gamepad: null, ray};
+        raw.ray = ray;
+        session.screen = retire ? undefined : raw;
+        batches.push({sources: [{id, raw}], actions, retired: [], retireAfterActions: retire ? id : undefined});
       }
-
-      for (let i = 0; i < this.gamepads.length; ++i) {
-        const gamepad = this.gamepads[i];
-        const inputSourceImpl = this.gamepadInputSources[i];
-        inputSourceImpl.updateFromGamepad(gamepad);
-        if (this.handheld && i === 0) {
-          inputSourceImpl.handedness = 'none';
-          inputSourceImpl.targetRayMode = 'screen';
-        }
-        if (inputSourceImpl.primaryButtonIndex !== -1) {
-          const primaryActionPressed = gamepad.buttons[inputSourceImpl.primaryButtonIndex].pressed;
-          if (primaryActionPressed && !inputSourceImpl.primaryActionPressed) {
-            if (this.handheld) inputSourceImpl.active = true;
-            this.dispatchEvent('@@webxr-polyfill/input-select-start', { sessionId: session.id, inputSource: inputSourceImpl.inputSource });
-          } else if (!primaryActionPressed && inputSourceImpl.primaryActionPressed) {
-            if (this.handheld) {
-              inputSourceImpl.active = false;
-            }
-            this.dispatchEvent('@@webxr-polyfill/input-select-end', { sessionId: session.id, inputSource: inputSourceImpl.inputSource });
-          }
-          // Action state is committed in onFrameEnd().
-        }
-        if (inputSourceImpl.primarySqueezeButtonIndex !== -1) {
-          const primarySqueezeActionPressed = gamepad.buttons[inputSourceImpl.primarySqueezeButtonIndex].pressed;
-          if (primarySqueezeActionPressed && !inputSourceImpl.primarySqueezeActionPressed) {
-            this.dispatchEvent('@@webxr-polyfill/input-squeeze-start', { sessionId: session.id, inputSource: inputSourceImpl.inputSource });
-          } else if (!primarySqueezeActionPressed && inputSourceImpl.primarySqueezeActionPressed) {
-            this.dispatchEvent('@@webxr-polyfill/input-squeeze-end', { sessionId: session.id, inputSource: inputSourceImpl.inputSource });
-          }
-          inputSourceImpl.primarySqueezeActionPressed = primarySqueezeActionPressed;
-        }
-      }
-
+      if (session.screen) this.arScene!.touched();
+      else this.arScene!.released();
+      return batches;
     }
+
+    session.controllers = this.gamepads.map((gamepad, slot) => {
+      this.gamepadInputSources[slot].updateFromGamepad(gamepad, frame.time);
+      return sampleController(gamepad.pose, gamepad.hand === 'left', gamepad.buttons[0]?.pressed ?? false);
+    });
+    const active = [];
+    for (const [slot, input] of this.gamepadInputSources.entries()) {
+      if (!input.active) continue;
+      const {handedness, targetRayMode, profiles, gamepad} = input.inputSource;
+      active.push({slot, handedness, targetRayMode, profiles, hasGamepad: gamepad !== null});
+    }
+    const {sources, actions, retired, commit} = session.input.sampleControllers(active);
+    session.commit = commit;
+    return [{sources: sources.map(({id, slot}) => ({id, raw: this.gamepadInputSources[slot].inputSource})), actions, retired}];
   }
 
   computeHitTests(sessionId: number) {
@@ -347,18 +319,9 @@ export default class EmulatedXRDevice extends XRDevice {
   }
 
   onFrameEnd(sessionId: number) {
-    // Save action state after dispatch so the next device frame detects edges.
     const session = this.sessions.get(sessionId)!;
-    if (session.immersive) {
-      for (let i = 0; i < this.gamepads.length; ++i) {
-        const gamepad = this.gamepads[i];
-        const inputSourceImpl = this.gamepadInputSources[i];
-        if (inputSourceImpl.primaryButtonIndex !== -1) {
-          const primaryActionPressed = gamepad.buttons[inputSourceImpl.primaryButtonIndex].pressed;
-          inputSourceImpl.primaryActionPressed = primaryActionPressed; 
-        }
-      }
-    }
+    session.commit?.();
+    session.commit = undefined;
   }
 
   async requestFrameOfReferenceTransform(type: string, options: unknown) {
@@ -381,8 +344,8 @@ export default class EmulatedXRDevice extends XRDevice {
   }
 
   endSession(sessionId: number) {
-    const session = this.sessions.get(sessionId)!;
-    if (session.ended) return;
+    const session = this.sessions.get(sessionId);
+    if (!session || session.ended) return;
     session.ended = true;
     if (session.immersive) {
       if (session.baseLayer) this._removeBaseLayerCanvasFromDiv(sessionId);
@@ -392,8 +355,7 @@ export default class EmulatedXRDevice extends XRDevice {
         this.arScene.releaseCanvas();
       }
       this.div.remove();
-      this.touched = false;
-      this.isPointerAndTabledCloseEnough = false;
+      this.immersiveSession = undefined;
       for (const input of this.gamepadInputSources) input.active = false;
       for (const source of [...this.hitTestSources, ...this.hitTestSourcesForTransientInput]) if (source._session._id === sessionId) source._deactivate();
       this.hitTestSources = this.hitTestSources.filter(source => source._session._id !== sessionId);
@@ -420,38 +382,28 @@ export default class EmulatedXRDevice extends XRDevice {
     return true;
   }
 
-  getProjectionMatrix(eye: string) {
-    return eye === 'none' ? this.projectionMatrix :
-           eye === 'left' ? this.leftProjectionMatrix : this.rightProjectionMatrix;
+  getProjectionMatrix(eye: 'none' | 'left' | 'right', sessionId: number) {
+    return this.sessions.get(sessionId)!.frame!.projections[eye]!.matrix;
   }
 
-  getBasePoseMatrix() {
-    return this.matrix;
+  getBasePoseMatrix(sessionId = this.immersiveSession?.id) {
+    return sessionId === undefined ? mat4.create() : this.sessions.get(sessionId)?.matrices.world ?? mat4.create();
   }
 
-  getBaseViewMatrix(eye: string) {
-    if (eye === 'none') { return this.viewMatrix; }
-    return eye === 'left' ? this.leftViewMatrix : this.rightViewMatrix;
+  getBaseViewMatrix(eye: string, sessionId: number) {
+    const matrices = this.sessions.get(sessionId)!.matrices;
+    return eye === 'none' ? matrices.view : eye === 'left' ? matrices.left : matrices.right;
   }
 
-  getInputSources() {
-    const inputSources = [];
-    for (const inputSourceImpl of this.gamepadInputSources) {
-      if (inputSourceImpl.active) {
-        inputSources.push(inputSourceImpl.inputSource);
-      }
-    }
-    return inputSources;
+  getControllerSample(sessionId: number, slot: number) {
+    return this.gamepads[slot] && this.sessions.get(sessionId)?.controllers[slot];
   }
 
   getInputPose(inputSource: XRInputSource, coordinateSystem: XRSpace, poseType: string) {
     const index = this.gamepadInputSources.findIndex(input => input.inputSource === inputSource);
-    if (index < 0 || !this.gamepadInputSources[index].active) return null;
-    const gamepad = this.gamepads[index];
     if (this.handheld && poseType === 'grip') return null;
-    const matrix = this.handheld
-      ? tabletRay(this.matrix, gamepad.axes[0], gamepad.axes[1], this.deviceSize.width, this.deviceSize.height)
-      : mat4.fromRotationTranslation(mat4.create(), gamepad.pose.orientation, gamepad.pose.position);
+    const matrix = this.handheld ? (inputSource as ScreenInput).ray : this.immersiveSession?.controllers[index]?.matrix;
+    if (!matrix) return null;
     const inverse = coordinateSystem._inverseBaseMatrix;
     if (!inverse) return null;
     return new XRPose(XRRigidTransform._fromMatrix(applyOffset(inverse, matrix)), false, geometryAllocation);
@@ -504,20 +456,6 @@ export default class EmulatedXRDevice extends XRDevice {
     this.div.remove();
   }
 
-  private tabletContact() {
-    const pointer = this.gamepads[0].pose;
-    return tabletCoordinates(this.viewMatrix, pointer.position, pointer.orientation, this.deviceSize.width, this.deviceSize.height);
-  }
-
-  _isPointerCloseEnoughToTablet() {
-    return this.tabletContact().touching;
-  }
-
-  _getTouchCoordinates() {
-    const {x, y} = this.tabletContact();
-    return [x, y];
-  }
-
   // Hit Test
 
   _hitTest<T extends XRHitTestSource | XRTransientInputHitTestSource>(sessionId: number, hitTestSources: T[], hitTestResults: Map<T, mat4[]>) {
@@ -542,16 +480,9 @@ export default class EmulatedXRDevice extends XRDevice {
       let baseMatrix;
       if (interfaceBrands.transientHitSources.has(source)) {
         const transient = source as XRTransientInputHitTestSource;
-        if (!this.gamepadInputSources[0].active) {
-          continue;
-        }
-        if (!this.gamepadInputSources[0].inputSource.profiles.includes(transient._profile)) {
-          continue;
-        }
-        const world = new OwnedSpace(source._session, () => mat4.create()); world._update();
-        const pose = this.getInputPose(this.gamepadInputSources[0].inputSource, world, 'target-ray');
-        baseMatrix = pose ? transformMatrix(pose.transform) : undefined;
-        if (!baseMatrix) continue;
+        const screen = this.sessions.get(sessionId)?.screen;
+        if (!screen?.profiles.includes(transient._profile)) continue;
+        baseMatrix = screen.ray;
       } else {
         baseMatrix = (source as XRHitTestSource)._space._update();
         if (!baseMatrix) {
@@ -597,7 +528,7 @@ export default class EmulatedXRDevice extends XRDevice {
   // controllerIndex: 0 => Right, 1 => Left
   _notifyInputPoseUpdate(controllerIndex: number) {
     const pose = this.gamepads[controllerIndex].pose;
-    const objectName = controllerIndex === 0 ? 'rightController' : 'leftController';
+    const objectName = controllerName(controllerIndex);
     this.notify('device-input-pose', {
       position: pose.position,
       quaternion: pose.orientation,
@@ -647,11 +578,26 @@ export default class EmulatedXRDevice extends XRDevice {
   }
 
   _updateInputButtonPressed(pressed: boolean, controllerIndex: number, buttonIndex: number) {
-    if (controllerIndex >= this.gamepads.length) { return; }
-    const gamepad = this.gamepads[controllerIndex];
-    if (buttonIndex >= gamepad.buttons.length) { return; }
-    gamepad.buttons[buttonIndex].pressed = pressed;
-    gamepad.buttons[buttonIndex].value = pressed ? 1.0 : 0.0;
+    const button = this.gamepads[controllerIndex]?.buttons[buttonIndex];
+    if (!button || button.pressed === pressed) return;
+    // Keep the physical sample current even when session actions are suppressed.
+    button.pressed = pressed;
+    button.value = pressed ? 1 : 0;
+    const input = this.gamepadInputSources[controllerIndex];
+    if (this.handheld) {
+      // Direct device button samples encode a contact at the current axes.
+      // Panel button messages remain disabled for the phone.
+      if (controllerIndex === 0 && buttonIndex === input.primaryButtonIndex) {
+        const [x, y] = this.gamepads[controllerIndex].axes;
+        if (pressed) this.immersiveSession?.input.touch(x, y);
+        else this.immersiveSession?.input.release();
+      }
+      return;
+    }
+    if (!input.active) return;
+    const action = buttonIndex === input.primaryButtonIndex ? 'select' :
+      buttonIndex === input.primarySqueezeButtonIndex ? 'squeeze' : null;
+    if (action) this.immersiveSession?.input.button(controllerIndex, action, pressed);
   }
 
   _updateInputAxes(controllerIndex: number, x: number, y: number) {
@@ -659,6 +605,9 @@ export default class EmulatedXRDevice extends XRDevice {
     const gamepad = this.gamepads[controllerIndex];
     gamepad.axes[this.handheld ? 0 : 2] = x;
     gamepad.axes[this.handheld ? 1 : 3] = y;
+    if (this.handheld && controllerIndex === 0 && gamepad.buttons[0].pressed) {
+      this.immersiveSession?.input.move(x, y);
+    }
   }
 
   _initializeControllers(config: DeviceConfig) {
@@ -676,10 +625,7 @@ export default class EmulatedXRDevice extends XRDevice {
       const gamepad = createGamepad(id, i === 0 ? 'right' : 'left', buttonNum, hasPosition);
       gamepad.pose.position = this.handheld ? [0, 1.6, i === 0 ? -0.15 : -0.2] : [i === 0 ? 0.5 : -0.5, 1.5, -1];
       this.gamepads.push(gamepad);
-      // The virtual phone pointer becomes a screen input when updated each frame.
-      const imputSourceImpl = new GamepadXRInputSource(primaryButtonIndex, primarySqueezeButtonIndex);
-      imputSourceImpl.active = !this.handheld; // Override property for transient imput
-      this.gamepadInputSources.push(imputSourceImpl);
+      this.gamepadInputSources.push(new GamepadXRInputSource(primaryButtonIndex, primarySqueezeButtonIndex));
     }
   }
 
@@ -721,54 +667,21 @@ export default class EmulatedXRDevice extends XRDevice {
     this.global.addEventListener('webxr-input-pose', event => {
       const positionArray = event.detail.position;
       const quaternionArray = event.detail.quaternion;
-      const objectName = event.detail.objectName;
-
+      const slot = controllerSlot(event.detail.objectName);
+      if (slot < 0) return;
+      this._updateInputPose(positionArray, quaternionArray, slot);
       if (this.handheld) {
-        // In AR-mode, right controller corresponds to pointer and left controller corresponds to tablet
-        switch (objectName) {
-          case 'rightController':
-            this._updateInputPose(positionArray, quaternionArray, 0);
-            if (this.arScene) {
-              this.arScene!.updatePointerTransform(positionArray, quaternionArray);
-            }
-            break;
-          case 'leftController':
-            this._updateInputPose(positionArray, quaternionArray, 1);
-            if (this.arScene) {
-              this.arScene!.updateTabletTransform(positionArray, quaternionArray);
-            }
-            break;
-        }
-      } else {
-        switch (objectName) {
-          case 'rightController':
-          case 'leftController':
-            this._updateInputPose(positionArray, quaternionArray,
-              objectName === 'rightController' ? 0 : 1); // @TODO: remove magic number
-            break;
-        }
+        if (slot === 0) this.arScene?.updatePointerTransform(positionArray, quaternionArray);
+        else this.arScene?.updateTabletTransform(positionArray, quaternionArray);
       }
     });
 
     this.global.addEventListener('webxr-input-button', event => {
-      // The phone receives transient screen touches instead of controller buttons.
-      if (this.handheld) {
-        return;
-      }
-
-      const pressed = event.detail.pressed;
-      const objectName = event.detail.objectName;
-      const buttonIndex = event.detail.buttonIndex;
-
-      switch (objectName) {
-        case 'rightController':
-        case 'leftController':
-          this._updateInputButtonPressed(pressed,
-            objectName === 'rightController' ? 0 : 1, // @TODO: remove magic number
-            buttonIndex);
-          break;
-      }
-    }, false);
+      if (this.handheld) return;
+      const {objectName, buttonIndex, pressed} = event.detail;
+      const slot = controllerSlot(objectName);
+      if (slot >= 0) this._updateInputButtonPressed(pressed, slot, buttonIndex);
+    });
 
     this.global.addEventListener('webxr-stereo-effect', event => {
       this._updateStereoEffect(event.detail.enabled);
@@ -785,6 +698,13 @@ export default class EmulatedXRDevice extends XRDevice {
 let SESSION_ID = 0;
 
 class Session {
+  readonly input = new SessionInput();
+  matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1])!;
+  frame?: ReturnType<typeof sampleFrame>;
+  controllers: ReturnType<typeof sampleController>[] = [];
+  screen?: ScreenInput;
+  touching = false;
+  commit?: () => void;
   mode: SessionMode;
   immersive: boolean;
   vr: boolean;

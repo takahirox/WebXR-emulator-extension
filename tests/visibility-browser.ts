@@ -19,6 +19,7 @@ const report: any = {issue: 43, browser, status: 'running', startedAt: new Date(
   'Chromium connects with noDefaults:true to a directly launched fresh profile: Playwright default focus emulation otherwise keeps documents visible even in background tabs/minimized windows.',
   'Chromium retains normal background scheduling flags and clicks the real entry button with force:true to bypass Playwright RAF stability checks; focus/visibility are never emulated.',
   'Invoke real session tick with performance.now(), cancel its extra RAF, and retain the original handle to test hidden/suppressed processing without tab-throttling ambiguity.',
+  'Pause the next immersive sample across a native tab switch to hide after button release, then resume RAF and check action delivery.',
   'Inspect queued callback counts and document listener identity; temporarily wrap document add/removeEventListener and restore in finally.',
   'Device-driven exit uses the real adapter endSession notification; session entry uses real activation buttons.',
 ]};
@@ -115,6 +116,9 @@ try {
     report.versions = {browser: context.browser()!.version(), node: process.version, playwright: JSON.parse(await readFile('node_modules/playwright/package.json', 'utf8')).version,
       executableSHA256: createHash('sha256').update(await readFile(executable)).digest('hex')};
     const worker = await eventually(async () => context.serviceWorkers().find(worker => worker.url().endsWith('/dist/extension/background.js')), Boolean, 'actual extension worker');
+    // Prepare the background tab first. Opening it just before the first
+    // sample can let its auto-opened DevTools take focus during the test.
+    const other = context.pages().find(tab => tab.url() === 'about:blank') ?? await context.newPage();
     const page = await context.newPage(); await page.bringToFront();
     await page.goto(origin + '/csp', {waitUntil: 'domcontentloaded'}).catch(async error => {
       report.navigation = await page.evaluate(() => ({url: location.href, ready: document.readyState, visible: document.visibilityState}));
@@ -135,7 +139,6 @@ try {
     const panelInfo = await eventually(async () => (await getTargets(cdp)).find(t => t.url.endsWith('/src/app/panel.html')), Boolean, 'actual panel target');
     const panel = await attachTarget(cdp, panelInfo!.targetId); targets.push(panel);
     await eventually(() => panel.evaluate(() => !!document.querySelector('#deviceSelect')), Boolean, 'panel controls');
-    const other = await context.newPage();
     for (const [device, selected, mode] of scenarios) {
       let lastGate = 0;
       console.log('scenario', browser, device, mode);

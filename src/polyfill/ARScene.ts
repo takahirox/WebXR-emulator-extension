@@ -31,6 +31,7 @@ const DEFAULT_POINTER_POSITION = [0, 1.6, -0.15];
 const dummyCanvasTexture = new CanvasTexture<HTMLCanvasElement | OffscreenCanvas>(document.createElement('canvas'));
 dummyCanvasTexture.colorSpace = SRGBColorSpace;
 const raycaster = new Raycaster();
+type TouchEnd = 'release' | 'cancel' | 'blur';
 
 export default class ARScene {
   renderer!: WebGLRenderer;
@@ -46,16 +47,14 @@ export default class ARScene {
   private resetControls = () => {};
   private cleanup: (() => void)[] = [];
   private readonly appTexture = {value: dummyCanvasTexture};
-  isTouched: boolean;
+  private touchPointerId: number | null = null;
   onCameraPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
   onTabletPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
   onTouch: ((position: number[]) => void) | null;
-  onRelease: (() => void) | null;
+  onRelease: ((reason?: TouchEnd) => void) | null;
 
   constructor(private room: VirtualRoom, deviceSize: DeviceSize, private handheld = true, private realm: Window = window) {
 
-    // for mouse click on the tablet screen
-    this.isTouched = false;
     this.onCameraPoseUpdate = null;
     this.onTabletPoseUpdate = null;
     this.onTouch = null; // callback fired when mouse clicks the tablet screen
@@ -202,6 +201,39 @@ export default class ARScene {
       return raycaster.intersectObjects(targetObjects, false);
     };
 
+    const startTouch = (event: PointerEvent) => {
+      if (!this.handheld || event.button !== 2 || this.touchPointerId !== null) return;
+      const [hit] = raycast(event);
+      if (hit?.object !== screen) return;
+      // The phone must receive an outside release even with TransformControls disabled.
+      if (!document.pointerLockElement) canvas.setPointerCapture(event.pointerId);
+      this.touchPointerId = event.pointerId;
+      cameraControls.enabled = false;
+      this.onTouch?.(hit.point.toArray());
+    };
+    const cancelPointer = (event: PointerEvent) => {
+      if (event.pointerId === this.touchPointerId) this.cancelTouch();
+    };
+    renderer.domElement.addEventListener('pointerdown', startTouch);
+    renderer.domElement.addEventListener('pointercancel', cancelPointer);
+    renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
+    renderer.domElement.addEventListener('pointerup', event => {
+      // Complete a normal release before its implicit lostpointercapture.
+      if (event.pointerId === this.touchPointerId && event.button === 2) this.finishTouch();
+    });
+    renderer.domElement.addEventListener('pointermove', event => {
+      // With another button held, right-button changes arrive as pointermove.
+      if (event.button === 2 && (event.buttons & 2)) return startTouch(event);
+      if (event.pointerId !== this.touchPointerId) return;
+      if (event.button === 2) return this.finishTouch();
+      const [hit] = raycast(event);
+      if (hit?.object !== screen) return this.finishTouch();
+      this.onTouch?.(hit.point.toArray());
+    });
+    const cancel = () => this.finishTouch('blur');
+    window.addEventListener('blur', cancel);
+    this.cleanup.push(() => window.removeEventListener('blur', cancel));
+
     renderer.domElement.addEventListener('mousedown', event => {
       if (!this.handheld) return;
       if (event.button === 0) {
@@ -209,19 +241,6 @@ export default class ARScene {
         mouseDownTime = null;
         if (!transformControls.dragging && raycast(event).length > 0) {
           mouseDownTime = performance.now();
-        }
-      } else if (event.button === 2) {
-        // right click for input event 
-        if (this.isTouched) {
-          return;
-        }
-        const results = raycast(event);
-        if (results.length > 0 && results[0].object === screen) {
-          this.isTouched = true;
-          cameraControls.enabled = false;
-          if (this.onTouch) {
-            this.onTouch(results[0].point.toArray());
-          }
         }
       }
       event.preventDefault();
@@ -258,36 +277,12 @@ export default class ARScene {
             transformControls.setMode('rotate');
             break;
         }
-      } else if (event.button === 2) {
-        // right click for input event
-        cameraControls.enabled = true;
-        if (!this.isTouched) {
-          return;
-        }
-        this.isTouched = false;
-        if (this.onRelease) {
-          this.onRelease();
-        }
       }
       event.preventDefault();
     }, false);
 
     renderer.domElement.addEventListener('mousemove', event => {
       event.preventDefault();
-      if (!this.isTouched) {
-        return;
-      }
-      const results = raycast(event);
-      if (results.length === 0 || results[0].object !== screen) {
-        this.isTouched = false;
-        if (this.onRelease) {
-          this.onRelease();
-        }
-        return;
-      }
-      if (this.onTouch) {
-        this.onTouch(results[0].point.toArray());
-      }
     }, false);
 
     // animation frame
@@ -405,11 +400,29 @@ export default class ARScene {
     }
   }
 
+  private finishTouch(reason: TouchEnd = 'release') {
+    const pointerId = this.touchPointerId;
+    // Blur also cancels releases queued since the last frame, after pointerup.
+    if (pointerId === null && reason !== 'blur') return;
+    if (pointerId !== null) {
+      // Leaving the screen can finish a selection before pointerup. Clear
+      // ownership first so lostpointercapture cannot cancel it.
+      this.touchPointerId = null;
+      const canvas = this.renderer.domElement;
+      if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
+      this.resetControls();
+    }
+    this.onRelease?.(reason);
+  }
+
+  cancelTouch() { this.finishTouch('cancel'); }
+
   eject() {
+    this.onTouch = this.onRelease = null;
+    this.cancelTouch();
     this.domOverlay?.dispose(); this.domOverlay = null;
     const element = this.renderer.domElement;
     element.remove();
-    this.isTouched = false;
     this.resetControls();
     this.released();
   }

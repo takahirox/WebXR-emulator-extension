@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {readdirSync, readFileSync} from 'node:fs';
+import path from 'node:path';
 import {test} from 'node:test';
 import {mat4, vec3} from 'gl-matrix';
 import ts from 'typescript';
@@ -14,17 +15,19 @@ function near(actual: ArrayLike<number>, expected: ArrayLike<number>, tolerance 
 }
 
 test('numeric modules only depend on each other and gl-matrix and compile without browser globals', () => {
-  const directory = 'src/polyfill/math';
-  const files = readdirSync(directory).filter(name => name.endsWith('.ts'));
+  const files = ['math', 'simulation'].flatMap(name => {
+    const directory = 'src/polyfill/' + name;
+    return readdirSync(directory).filter(file => file.endsWith('.ts')).map(file => directory + '/' + file);
+  });
   assert(files.length > 0);
   for (const file of files) {
-    const source = readFileSync(`${directory}/${file}`, 'utf8');
+    const source = readFileSync(file, 'utf8');
     for (const {fileName} of ts.preProcessFile(source, true, true).importedFiles) {
-      assert(fileName === 'gl-matrix' || files.some(other => fileName === './' + other.slice(0, -3)),
+      assert(fileName === 'gl-matrix' || files.includes(path.posix.join(path.posix.dirname(file), fileName + '.ts')),
         `${file} imports ${fileName}`);
     }
   }
-  const program = ts.createProgram(files.map(file => `${directory}/${file}`), {
+  const program = ts.createProgram(files, {
     target: ts.ScriptTarget.ES2018, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
     strict: true, noEmit: true, lib: ['lib.es2018.d.ts'], types: [],
   });

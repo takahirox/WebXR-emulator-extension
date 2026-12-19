@@ -31,14 +31,15 @@ export function createHandAllocations(inputs: WeakSet<object>,
       const radius = Math.fround(index === 0 ? 0.018 : name.endsWith('tip') ? 0.007 : 0.009);
       const update = () => {
         if (session.ended || !Array.from(session.inputSources).includes(source)) return null;
-        const gamepad = session._device.gamepads[controller]; if (!gamepad) return null;
-        const matrix = mat4.fromRotationTranslation(mat4.create(), gamepad.pose.orientation, gamepad.pose.position);
+        const sample = session._device.getControllerSample(session._id, controller);
+        if (!sample) return null;
+        const matrix = mat4.clone(sample.matrix);
         if (index === 0) return matrix;
         // Deterministic simulated skeleton, in metres. Controller translation
         // and rotation move the hand; the panel trigger curls its fingers.
         const finger = index <= 4 ? 0 : 1 + Math.floor((index - 5) / 5);
         const joint = index <= 4 ? index : 1 + (index - 5) % 5;
-        const side = gamepad.hand === 'left' ? -1 : 1, curled = gamepad.buttons[0].pressed;
+        const side = sample.left ? -1 : 1, curled = sample.pressed;
         const position = (bone: number): vec3 => vec3.fromValues((finger - 2) * 0.019 * side, curled ? -bone * 0.009 : 0, -0.025 - bone * (curled ? 0.008 : 0.025));
         const origin = position(joint);
         const target = name.endsWith('tip') ? vec3.add(vec3.create(), origin, vec3.subtract(vec3.create(), origin, position(joint - 1))) : position(joint + 1);

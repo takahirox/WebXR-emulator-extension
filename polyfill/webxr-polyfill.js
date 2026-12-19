@@ -180,25 +180,6 @@ function WebXRPolyfillInjection() {
     out[15] = a[15];
     return out;
   }
-  function copy$1(out, a) {
-    out[0] = a[0];
-    out[1] = a[1];
-    out[2] = a[2];
-    out[3] = a[3];
-    out[4] = a[4];
-    out[5] = a[5];
-    out[6] = a[6];
-    out[7] = a[7];
-    out[8] = a[8];
-    out[9] = a[9];
-    out[10] = a[10];
-    out[11] = a[11];
-    out[12] = a[12];
-    out[13] = a[13];
-    out[14] = a[14];
-    out[15] = a[15];
-    return out;
-  }
   function invert(out, a) {
     var a00 = a[0],
       a01 = a[1],
@@ -1334,15 +1315,15 @@ function WebXRPolyfillInjection() {
               const update = () => {
                   if (session.ended || !Array.from(session.inputSources).includes(source))
                       return null;
-                  const gamepad = session._device.gamepads[controller];
-                  if (!gamepad)
+                  const sample = session._device.getControllerSample(session._id, controller);
+                  if (!sample)
                       return null;
-                  const matrix = fromRotationTranslation(create$3(), gamepad.pose.orientation, gamepad.pose.position);
+                  const matrix = clone$1(sample.matrix);
                   if (index === 0)
                       return matrix;
                   const finger = index <= 4 ? 0 : 1 + Math.floor((index - 5) / 5);
                   const joint = index <= 4 ? index : 1 + (index - 5) % 5;
-                  const side = gamepad.hand === 'left' ? -1 : 1, curled = gamepad.buttons[0].pressed;
+                  const side = sample.left ? -1 : 1, curled = sample.pressed;
                   const position = (bone) => fromValues((finger - 2) * 0.019 * side, curled ? -bone * 0.009 : 0, -0.025 - bone * (curled ? 0.008 : 0.025));
                   const origin = position(joint);
                   const target = name.endsWith('tip') ? add$1(create$2(), origin, subtract(create$2(), origin, position(joint - 1))) : position(joint + 1);
@@ -3111,6 +3092,9 @@ function WebXRPolyfillInjection() {
       };
   }
 
+  const controllerNames = ['rightController', 'leftController'];
+  function controllerName(slot) { return controllerNames[slot]; }
+  function controllerSlot(name) { return controllerNames.findIndex(value => value === name); }
   class DeviceAdapter {
       constructor(global) {
           this.global = global;
@@ -3136,8 +3120,6 @@ function WebXRPolyfillInjection() {
           this.active = false;
           this.handedness = 'none';
           this.targetRayMode = 'tracked-pointer';
-          this.primaryActionPressed = false;
-          this.primarySqueezeActionPressed = false;
           this.axes = Object.freeze([]);
           this.buttons = Object.freeze([]);
           this.timestamp = 0;
@@ -3153,13 +3135,13 @@ function WebXRPolyfillInjection() {
           this.inputSource = {
               get handedness() { return controller.handedness; },
               get targetRayMode() { return controller.targetRayMode; },
-              get profiles() { return controller.targetRayMode === 'screen' ? ['generic-touchscreen'] : ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']; },
+              get profiles() { return ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']; },
               get gamepad() { return controller.gamepadValue; },
           };
       }
-      updateFromGamepad(gamepad) {
+      updateFromGamepad(gamepad, time) {
           this.handedness = gamepad.hand;
-          this.timestamp = performance.now();
+          this.timestamp = time;
           this.axes = Object.freeze([...gamepad.axes]);
           this.buttons = Object.freeze(gamepad.buttons.map((button, index) => Object.freeze(index === 2 ? { pressed: false, touched: false, value: 0 } : { ...button, touched: button.pressed })));
       }
@@ -3232,6 +3214,137 @@ function WebXRPolyfillInjection() {
   }
   enumerableMembers(XRRay.prototype, ['origin', 'direction', 'matrix']);
   Object.defineProperty(XRRay.prototype, Symbol.toStringTag, { value: 'XRRay', configurable: true });
+
+  function sampleFrame(time, mode, viewer, scale, projection) {
+      const { width, height, depthNear, depthFar, inlineVerticalFieldOfView } = projection;
+      const project = (eye) => eyeProjection(eye, width, height, mode === 'inline' ? inlineVerticalFieldOfView : Math.PI / 2, depthNear, depthFar);
+      const projections = mode === 'stereo' ? { left: project('left'), right: project('right') } : { none: project('none') };
+      return { time, matrices: viewerMatrices(viewer.position, viewer.orientation, scale), projections };
+  }
+  function sampleController(pose, left, pressed) {
+      return { matrix: fromRotationTranslation(create$3(), pose.orientation, pose.position), left, pressed };
+  }
+
+  function sameController(a, b) {
+      return a.handedness === b.handedness && a.targetRayMode === b.targetRayMode &&
+          a.hasGamepad === b.hasGamepad && a.profiles.length === b.profiles.length &&
+          a.profiles.every((profile, index) => profile === b.profiles[index]);
+  }
+  class SessionInput {
+      constructor() {
+          this.nextId = 0;
+          this.controllers = new Map();
+          this.held = new Map();
+          this.hidden = false;
+          this.cancelHeld = false;
+          this.buttons = [];
+          this.contacts = [];
+      }
+      setHidden(hidden) {
+          this.hidden = hidden;
+          if (!hidden)
+              return;
+          this.cancelContacts();
+          this.buttons = [];
+          this.cancelHeld = true;
+      }
+      cancelContacts() {
+          this.current = undefined;
+          this.contacts = this.contacts.filter(contact => contact.exposed);
+          for (const contact of this.contacts)
+              contact.end = 'cancel';
+      }
+      button(slot, action, pressed) {
+          var _a;
+          if (!this.hidden)
+              this.buttons.push({ slot, sourceId: (_a = this.controllers.get(slot)) === null || _a === void 0 ? void 0 : _a.id, action, pressed });
+      }
+      sampleControllers(active) {
+          var _a;
+          const next = new Map();
+          const retired = [];
+          for (const controller of active) {
+              const previous = this.controllers.get(controller.slot);
+              next.set(controller.slot, previous && sameController(previous, controller) ? previous :
+                  { ...controller, id: ++this.nextId, profiles: [...controller.profiles] });
+          }
+          for (const [slot, previous] of this.controllers) {
+              if (next.get(slot) !== previous)
+                  retired.push(previous.id);
+          }
+          this.controllers = next;
+          for (const id of retired)
+              this.held.delete(id);
+          const buttons = this.buttons, count = buttons.length;
+          const actions = [];
+          if (this.cancelHeld) {
+              for (const [id, held] of this.held) {
+                  for (const action of held)
+                      actions.push({ id, action, phase: 'cancel' });
+              }
+              this.held.clear();
+              this.cancelHeld = false;
+          }
+          for (const { slot, sourceId, action, pressed } of buttons) {
+              const source = next.get(slot);
+              if (!source || (sourceId !== undefined && source.id !== sourceId))
+                  continue;
+              const held = (_a = this.held.get(source.id)) !== null && _a !== void 0 ? _a : new Set();
+              if (pressed === held.has(action))
+                  continue;
+              if (pressed)
+                  held.add(action);
+              else
+                  held.delete(action);
+              this.held.set(source.id, held);
+              actions.push({ id: source.id, action, phase: pressed ? 'start' : 'complete' });
+          }
+          return { sources: [...next.values()], retired, actions, commit: () => { buttons.splice(0, count); } };
+      }
+      touch(x, y) {
+          if (this.hidden)
+              return;
+          if (!this.current) {
+              this.current = { id: ++this.nextId, x, y, exposed: false };
+              this.contacts.push(this.current);
+          }
+          else {
+              this.move(x, y);
+          }
+      }
+      move(x, y) {
+          if (!this.current)
+              return;
+          this.current.x = x;
+          this.current.y = y;
+      }
+      release(cancelled = false) {
+          const contact = this.current;
+          if (!contact)
+              return;
+          this.current = undefined;
+          if (cancelled && !contact.exposed)
+              this.contacts.pop();
+          else
+              contact.end = cancelled ? 'cancel' : 'complete';
+      }
+      sampleContacts() {
+          let finished = 0;
+          const steps = this.contacts.map(contact => {
+              const { id, x, y, end } = contact;
+              const actions = [];
+              if (!contact.exposed)
+                  actions.push({ id, action: 'select', phase: 'start' });
+              contact.exposed = true;
+              if (end) {
+                  actions.push({ id, action: 'select', phase: end });
+                  finished++;
+              }
+              return { id, x, y, actions, retire: Boolean(end) };
+          });
+          return { steps, commit: () => { this.contacts.splice(0, finished); } };
+      }
+  }
 
   const REVISION = '186';
   const CullFaceNone = 0;
@@ -27654,8 +27767,8 @@ void main() {
           this.resetControls = () => { };
           this.cleanup = [];
           this.appTexture = { value: dummyCanvasTexture };
+          this.touchPointerId = null;
           this.applicationAspects = null;
-          this.isTouched = false;
           this.onCameraPoseUpdate = null;
           this.onTabletPoseUpdate = null;
           this.onTouch = null;
@@ -27758,6 +27871,46 @@ void main() {
               raycaster.setFromCamera(mouse, camera);
               return raycaster.intersectObjects(targetObjects, false);
           };
+          const startTouch = (event) => {
+              var _a;
+              if (!this.handheld || event.button !== 2 || this.touchPointerId !== null)
+                  return;
+              const [hit] = raycast(event);
+              if ((hit === null || hit === void 0 ? void 0 : hit.object) !== screen)
+                  return;
+              if (!document.pointerLockElement)
+                  canvas.setPointerCapture(event.pointerId);
+              this.touchPointerId = event.pointerId;
+              cameraControls.enabled = false;
+              (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
+          };
+          const cancelPointer = (event) => {
+              if (event.pointerId === this.touchPointerId)
+                  this.cancelTouch();
+          };
+          renderer.domElement.addEventListener('pointerdown', startTouch);
+          renderer.domElement.addEventListener('pointercancel', cancelPointer);
+          renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
+          renderer.domElement.addEventListener('pointerup', event => {
+              if (event.pointerId === this.touchPointerId && event.button === 2)
+                  this.finishTouch();
+          });
+          renderer.domElement.addEventListener('pointermove', event => {
+              var _a;
+              if (event.button === 2 && (event.buttons & 2))
+                  return startTouch(event);
+              if (event.pointerId !== this.touchPointerId)
+                  return;
+              if (event.button === 2)
+                  return this.finishTouch();
+              const [hit] = raycast(event);
+              if ((hit === null || hit === void 0 ? void 0 : hit.object) !== screen)
+                  return this.finishTouch();
+              (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
+          });
+          const cancel = () => this.finishTouch('blur');
+          window.addEventListener('blur', cancel);
+          this.cleanup.push(() => window.removeEventListener('blur', cancel));
           renderer.domElement.addEventListener('mousedown', event => {
               if (!this.handheld)
                   return;
@@ -27765,19 +27918,6 @@ void main() {
                   mouseDownTime = null;
                   if (!transformControls.dragging && raycast(event).length > 0) {
                       mouseDownTime = performance.now();
-                  }
-              }
-              else if (event.button === 2) {
-                  if (this.isTouched) {
-                      return;
-                  }
-                  const results = raycast(event);
-                  if (results.length > 0 && results[0].object === screen) {
-                      this.isTouched = true;
-                      cameraControls.enabled = false;
-                      if (this.onTouch) {
-                          this.onTouch(results[0].point.toArray());
-                      }
                   }
               }
               event.preventDefault();
@@ -27814,34 +27954,10 @@ void main() {
                           break;
                   }
               }
-              else if (event.button === 2) {
-                  cameraControls.enabled = true;
-                  if (!this.isTouched) {
-                      return;
-                  }
-                  this.isTouched = false;
-                  if (this.onRelease) {
-                      this.onRelease();
-                  }
-              }
               event.preventDefault();
           }, false);
           renderer.domElement.addEventListener('mousemove', event => {
               event.preventDefault();
-              if (!this.isTouched) {
-                  return;
-              }
-              const results = raycast(event);
-              if (results.length === 0 || results[0].object !== screen) {
-                  this.isTouched = false;
-                  if (this.onRelease) {
-                      this.onRelease();
-                  }
-                  return;
-              }
-              if (this.onTouch) {
-                  this.onTouch(results[0].point.toArray());
-              }
           }, false);
           const compositeScene = new Scene();
           const compositeCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -27940,13 +28056,29 @@ void main() {
               document.addEventListener('DOMContentLoaded', appendCanvas);
           }
       }
+      finishTouch(reason = 'release') {
+          var _a;
+          const pointerId = this.touchPointerId;
+          if (pointerId === null && reason !== 'blur')
+              return;
+          if (pointerId !== null) {
+              this.touchPointerId = null;
+              const canvas = this.renderer.domElement;
+              if (canvas.hasPointerCapture(pointerId))
+                  canvas.releasePointerCapture(pointerId);
+              this.resetControls();
+          }
+          (_a = this.onRelease) === null || _a === void 0 ? void 0 : _a.call(this, reason);
+      }
+      cancelTouch() { this.finishTouch('cancel'); }
       eject() {
           var _a;
+          this.onTouch = this.onRelease = null;
+          this.cancelTouch();
           (_a = this.domOverlay) === null || _a === void 0 ? void 0 : _a.dispose();
           this.domOverlay = null;
           const element = this.renderer.domElement;
           element.remove();
-          this.isTouched = false;
           this.resetControls();
           this.released();
       }
@@ -30985,13 +31117,6 @@ void main() {
           this.position = copy(create$2(), DEFAULT_HEADSET_POSITION);
           this.quaternion = create();
           this.scale = fromValues(1, 1, 1);
-          this.matrix = create$3();
-          this.projectionMatrix = create$3();
-          this.leftProjectionMatrix = create$3();
-          this.rightProjectionMatrix = create$3();
-          this.viewMatrix = create$3();
-          this.leftViewMatrix = create$3();
-          this.rightViewMatrix = create$3();
           this.gamepads = [];
           this.gamepadInputSources = [];
           this.stereoEffectEnabled = config.stereoEffect !== undefined ? config.stereoEffect : true;
@@ -31009,8 +31134,6 @@ void main() {
           this.resolution = config.resolution !== undefined ? config.resolution : DEFAULT_RESOLUTION;
           this.deviceSize = config.size !== undefined ? config.size : DEFAULT_DEVICE_SIZE;
           this.arScene = null;
-          this.touched = false;
-          this.isPointerAndTabledCloseEnough = false;
           this.hitTestSources = [];
           this.hitTestResults = new Map();
           this.hitTestSourcesForTransientInput = [];
@@ -31073,13 +31196,10 @@ void main() {
           const session = new Session(mode, enabledFeatures);
           this.sessions.set(session.id, session);
           if (immersive) {
-              this.touched = false;
-              this.isPointerAndTabledCloseEnough = false;
-              for (const input of this.gamepadInputSources) {
+              this.immersiveSession = session;
+              session.input.setHidden(this.global.document.hidden);
+              for (const input of this.gamepadInputSources)
                   input.active = !this.handheld;
-                  input.primaryActionPressed = false;
-                  input.primarySqueezeActionPressed = false;
-              }
               for (const gamepad of this.gamepads)
                   for (const button of gamepad.buttons) {
                       button.pressed = false;
@@ -31090,17 +31210,6 @@ void main() {
               if (!this.arScene) {
                   this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
                   this._requestVirtualRoomAsset();
-                  this.arScene.onTouch = position => {
-                      this.touched = true;
-                      for (let i = 0; i < 3; i++) {
-                          this.gamepads[0].pose.position[i] = position[i];
-                      }
-                      this.arScene.updatePointerTransform(this.gamepads[0].pose.position, this.gamepads[0].pose.orientation);
-                      this._notifyInputPoseUpdate(0);
-                  };
-                  this.arScene.onRelease = () => {
-                      this.touched = false;
-                  };
                   this.arScene.onCameraPoseUpdate = (positionArray, quaternionArray) => {
                       this._updatePose(positionArray, quaternionArray);
                       this.arScene.updateCameraTransform(positionArray, quaternionArray);
@@ -31114,7 +31223,26 @@ void main() {
               }
               this.arScene.updateCameraTransform(this.position, this.quaternion);
               if (this.handheld) {
-                  this.arScene.updateTabletTransform(this.gamepads[1].pose.position, this.gamepads[1].pose.orientation);
+                  const scene = this.arScene;
+                  const tablet = this.gamepads[1].pose;
+                  scene.updateTabletTransform(tablet.position, tablet.orientation);
+                  scene.onTouch = position => {
+                      if (session.ended || this.global.document.hidden)
+                          return;
+                      const pointer = this.gamepads[0].pose;
+                      this._updateInputPose(position, pointer.orientation, 0);
+                      session.touching = true;
+                      this.sampleTouch(session);
+                      scene.updatePointerTransform(pointer.position, pointer.orientation);
+                      this._notifyInputPoseUpdate(0);
+                  };
+                  scene.onRelease = reason => {
+                      session.touching = false;
+                      if (reason === 'blur')
+                          session.input.cancelContacts();
+                      else
+                          session.input.release(reason === 'cancel');
+                  };
               }
               this.arScene.inject(this.div);
           }
@@ -31137,91 +31265,83 @@ void main() {
       cancelAnimationFrame(handle) {
           this.global.cancelAnimationFrame(handle);
       }
+      sampleTouch(session, sampledView) {
+          var _a;
+          if (!session.touching)
+              return;
+          const tablet = this.gamepads[1].pose, pointer = this.gamepads[0].pose;
+          const view = sampledView !== null && sampledView !== void 0 ? sampledView : (_a = viewerMatrices(tablet.position, tablet.orientation, this.scale)) === null || _a === void 0 ? void 0 : _a.view;
+          const contact = view && tabletCoordinates(view, pointer.position, pointer.orientation, this.deviceSize.width, this.deviceSize.height);
+          if (contact === null || contact === void 0 ? void 0 : contact.touching)
+              session.input.touch(contact.x, -contact.y);
+          else
+              session.input.release();
+      }
+      setInputHidden(sessionId, hidden) {
+          var _a;
+          const session = this.immersiveSession;
+          if ((session === null || session === void 0 ? void 0 : session.id) !== sessionId)
+              return;
+          session.input.setHidden(hidden);
+          if (hidden && this.handheld) {
+              (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.cancelTouch();
+              session.touching = false;
+          }
+      }
       onFrameStart(sessionId, time, renderState) {
-          var _a, _b;
+          var _a;
           const session = this.sessions.get(sessionId);
+          const layer = session.baseLayer;
+          const viewer = this.handheld ? this.gamepads[1].pose : { position: this.position, orientation: this.quaternion };
+          const mode = !session.immersive ? 'inline' : this.handheld ? 'mono' : 'stereo';
+          const frame = sampleFrame(time, mode, viewer, this.scale, { ...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight });
+          session.frame = frame;
           if (session.ar)
               this.roomFrame = this.room.frame(time);
-          const near = renderState.depthNear;
-          const far = renderState.depthFar;
-          const width = session.baseLayer.framebufferWidth;
-          const height = session.baseLayer.framebufferHeight;
-          if (session.immersive && !this.handheld) {
-              const left = eyeProjection('left', width, height, Math.PI / 2, near, far);
-              const right = eyeProjection('right', width, height, Math.PI / 2, near, far);
-              copy$1(this.leftProjectionMatrix, left.matrix);
-              copy$1(this.rightProjectionMatrix, right.matrix);
-              if (session.ar && this.arScene)
+          if (frame.matrices)
+              session.matrices = frame.matrices;
+          if (!session.immersive)
+              return [];
+          if (session.ar && this.arScene) {
+              this.arScene.stereoEffectEnabled = this.stereoEffectEnabled;
+              const { left, right } = frame.projections;
+              if (left && right)
                   this.arScene.applicationAspects = [left.aspect, right.aspect];
           }
-          else {
-              const fov = session.ar ? Math.PI / 2 : renderState.inlineVerticalFieldOfView;
-              copy$1(this.projectionMatrix, eyeProjection('none', width, height, fov, near, far).matrix);
-          }
-          const tablet = session.ar && this.handheld ? this.gamepads[1].pose : null;
-          const matrices = viewerMatrices((_a = tablet === null || tablet === void 0 ? void 0 : tablet.position) !== null && _a !== void 0 ? _a : this.position, (_b = tablet === null || tablet === void 0 ? void 0 : tablet.orientation) !== null && _b !== void 0 ? _b : this.quaternion, this.scale);
-          if (matrices) {
-              copy$1(this.matrix, matrices.world);
-              copy$1(this.viewMatrix, matrices.view);
-              copy$1(this.leftViewMatrix, matrices.left);
-              copy$1(this.rightViewMatrix, matrices.right);
-          }
-          if (session.ar && this.arScene)
-              this.arScene.stereoEffectEnabled = this.stereoEffectEnabled;
-          if (session.immersive) {
-              if (session.ar && this.handheld) {
-                  if (this.touched && this._isPointerCloseEnoughToTablet()) {
-                      if (!this.isPointerAndTabledCloseEnough) {
-                          this._updateInputButtonPressed(true, 0, 0);
-                          this.isPointerAndTabledCloseEnough = true;
-                          this.arScene.touched();
-                      }
-                      const coordinates = this._getTouchCoordinates();
-                      this._updateInputAxes(0, coordinates[0], -coordinates[1]);
-                  }
-                  else {
-                      if (this.isPointerAndTabledCloseEnough) {
-                          this._updateInputButtonPressed(false, 0, 0);
-                          this.isPointerAndTabledCloseEnough = false;
-                          this.arScene.released();
-                      }
-                      this._updateInputAxes(0, 0, 0);
-                  }
+          if (this.handheld) {
+              this.sampleTouch(session, session.matrices.view);
+              const { steps, commit } = session.input.sampleContacts();
+              session.commit = commit;
+              const batches = [];
+              for (const { id, x, y, actions, retire } of steps) {
+                  const ray = tabletRay(session.matrices.world, x, y, this.deviceSize.width, this.deviceSize.height);
+                  const raw = (_a = session.screen) !== null && _a !== void 0 ? _a : { handedness: 'none', targetRayMode: 'screen',
+                      profiles: ['generic-touchscreen'], gamepad: null, ray };
+                  raw.ray = ray;
+                  session.screen = retire ? undefined : raw;
+                  batches.push({ sources: [{ id, raw }], actions, retired: [], retireAfterActions: retire ? id : undefined });
               }
-              for (let i = 0; i < this.gamepads.length; ++i) {
-                  const gamepad = this.gamepads[i];
-                  const inputSourceImpl = this.gamepadInputSources[i];
-                  inputSourceImpl.updateFromGamepad(gamepad);
-                  if (this.handheld && i === 0) {
-                      inputSourceImpl.handedness = 'none';
-                      inputSourceImpl.targetRayMode = 'screen';
-                  }
-                  if (inputSourceImpl.primaryButtonIndex !== -1) {
-                      const primaryActionPressed = gamepad.buttons[inputSourceImpl.primaryButtonIndex].pressed;
-                      if (primaryActionPressed && !inputSourceImpl.primaryActionPressed) {
-                          if (this.handheld)
-                              inputSourceImpl.active = true;
-                          this.dispatchEvent('@@webxr-polyfill/input-select-start', { sessionId: session.id, inputSource: inputSourceImpl.inputSource });
-                      }
-                      else if (!primaryActionPressed && inputSourceImpl.primaryActionPressed) {
-                          if (this.handheld) {
-                              inputSourceImpl.active = false;
-                          }
-                          this.dispatchEvent('@@webxr-polyfill/input-select-end', { sessionId: session.id, inputSource: inputSourceImpl.inputSource });
-                      }
-                  }
-                  if (inputSourceImpl.primarySqueezeButtonIndex !== -1) {
-                      const primarySqueezeActionPressed = gamepad.buttons[inputSourceImpl.primarySqueezeButtonIndex].pressed;
-                      if (primarySqueezeActionPressed && !inputSourceImpl.primarySqueezeActionPressed) {
-                          this.dispatchEvent('@@webxr-polyfill/input-squeeze-start', { sessionId: session.id, inputSource: inputSourceImpl.inputSource });
-                      }
-                      else if (!primarySqueezeActionPressed && inputSourceImpl.primarySqueezeActionPressed) {
-                          this.dispatchEvent('@@webxr-polyfill/input-squeeze-end', { sessionId: session.id, inputSource: inputSourceImpl.inputSource });
-                      }
-                      inputSourceImpl.primarySqueezeActionPressed = primarySqueezeActionPressed;
-                  }
-              }
+              if (session.screen)
+                  this.arScene.touched();
+              else
+                  this.arScene.released();
+              return batches;
           }
+          session.controllers = this.gamepads.map((gamepad, slot) => {
+              var _a, _b;
+              this.gamepadInputSources[slot].updateFromGamepad(gamepad, frame.time);
+              return sampleController(gamepad.pose, gamepad.hand === 'left', (_b = (_a = gamepad.buttons[0]) === null || _a === void 0 ? void 0 : _a.pressed) !== null && _b !== void 0 ? _b : false);
+          });
+          const active = [];
+          for (const [slot, input] of this.gamepadInputSources.entries()) {
+              if (!input.active)
+                  continue;
+              const { handedness, targetRayMode, profiles, gamepad } = input.inputSource;
+              active.push({ slot, handedness, targetRayMode, profiles, hasGamepad: gamepad !== null });
+          }
+          const { sources, actions, retired, commit } = session.input.sampleControllers(active);
+          session.commit = commit;
+          return [{ sources: sources.map(({ id, slot }) => ({ id, raw: this.gamepadInputSources[slot].inputSource })), actions, retired }];
       }
       computeHitTests(sessionId) {
           var _a;
@@ -31232,17 +31352,10 @@ void main() {
               this._hitTest(sessionId, this.hitTestSourcesForTransientInput, this.hitTestResultsForTransientInput);
       }
       onFrameEnd(sessionId) {
+          var _a;
           const session = this.sessions.get(sessionId);
-          if (session.immersive) {
-              for (let i = 0; i < this.gamepads.length; ++i) {
-                  const gamepad = this.gamepads[i];
-                  const inputSourceImpl = this.gamepadInputSources[i];
-                  if (inputSourceImpl.primaryButtonIndex !== -1) {
-                      const primaryActionPressed = gamepad.buttons[inputSourceImpl.primaryButtonIndex].pressed;
-                      inputSourceImpl.primaryActionPressed = primaryActionPressed;
-                  }
-              }
-          }
+          (_a = session.commit) === null || _a === void 0 ? void 0 : _a.call(session);
+          session.commit = undefined;
       }
       async requestFrameOfReferenceTransform(type, options) {
           const matrix = create$3();
@@ -31261,7 +31374,7 @@ void main() {
       }
       endSession(sessionId) {
           const session = this.sessions.get(sessionId);
-          if (session.ended)
+          if (!session || session.ended)
               return;
           session.ended = true;
           if (session.immersive) {
@@ -31273,8 +31386,7 @@ void main() {
                   this.arScene.releaseCanvas();
               }
               this.div.remove();
-              this.touched = false;
-              this.isPointerAndTabledCloseEnough = false;
+              this.immersiveSession = undefined;
               for (const input of this.gamepadInputSources)
                   input.active = false;
               for (const source of [...this.hitTestSources, ...this.hitTestSourcesForTransientInput])
@@ -31301,38 +31413,30 @@ void main() {
           Object.assign(target, eyeViewport(viewportEye, layer.framebufferWidth, layer.framebufferHeight));
           return true;
       }
-      getProjectionMatrix(eye) {
-          return eye === 'none' ? this.projectionMatrix :
-              eye === 'left' ? this.leftProjectionMatrix : this.rightProjectionMatrix;
+      getProjectionMatrix(eye, sessionId) {
+          return this.sessions.get(sessionId).frame.projections[eye].matrix;
       }
-      getBasePoseMatrix() {
-          return this.matrix;
+      getBasePoseMatrix(sessionId) {
+          var _a, _b, _c;
+          if (sessionId === void 0) { sessionId = (_a = this.immersiveSession) === null || _a === void 0 ? void 0 : _a.id; }
+          return sessionId === undefined ? create$3() : (_c = (_b = this.sessions.get(sessionId)) === null || _b === void 0 ? void 0 : _b.matrices.world) !== null && _c !== void 0 ? _c : create$3();
       }
-      getBaseViewMatrix(eye) {
-          if (eye === 'none') {
-              return this.viewMatrix;
-          }
-          return eye === 'left' ? this.leftViewMatrix : this.rightViewMatrix;
+      getBaseViewMatrix(eye, sessionId) {
+          const matrices = this.sessions.get(sessionId).matrices;
+          return eye === 'none' ? matrices.view : eye === 'left' ? matrices.left : matrices.right;
       }
-      getInputSources() {
-          const inputSources = [];
-          for (const inputSourceImpl of this.gamepadInputSources) {
-              if (inputSourceImpl.active) {
-                  inputSources.push(inputSourceImpl.inputSource);
-              }
-          }
-          return inputSources;
+      getControllerSample(sessionId, slot) {
+          var _a;
+          return this.gamepads[slot] && ((_a = this.sessions.get(sessionId)) === null || _a === void 0 ? void 0 : _a.controllers[slot]);
       }
       getInputPose(inputSource, coordinateSystem, poseType) {
+          var _a, _b;
           const index = this.gamepadInputSources.findIndex(input => input.inputSource === inputSource);
-          if (index < 0 || !this.gamepadInputSources[index].active)
-              return null;
-          const gamepad = this.gamepads[index];
           if (this.handheld && poseType === 'grip')
               return null;
-          const matrix = this.handheld
-              ? tabletRay(this.matrix, gamepad.axes[0], gamepad.axes[1], this.deviceSize.width, this.deviceSize.height)
-              : fromRotationTranslation(create$3(), gamepad.pose.orientation, gamepad.pose.position);
+          const matrix = this.handheld ? inputSource.ray : (_b = (_a = this.immersiveSession) === null || _a === void 0 ? void 0 : _a.controllers[index]) === null || _b === void 0 ? void 0 : _b.matrix;
+          if (!matrix)
+              return null;
           const inverse = coordinateSystem._inverseBaseMatrix;
           if (!inverse)
               return null;
@@ -31371,19 +31475,8 @@ void main() {
               canvas.remove();
           this.div.remove();
       }
-      tabletContact() {
-          const pointer = this.gamepads[0].pose;
-          return tabletCoordinates(this.viewMatrix, pointer.position, pointer.orientation, this.deviceSize.width, this.deviceSize.height);
-      }
-      _isPointerCloseEnoughToTablet() {
-          return this.tabletContact().touching;
-      }
-      _getTouchCoordinates() {
-          const { x, y } = this.tabletContact();
-          return [x, y];
-      }
       _hitTest(sessionId, hitTestSources, hitTestResults) {
-          var _a, _b;
+          var _a, _b, _c;
           let activeHitTestSourceNum = 0;
           for (let i = 0; i < hitTestSources.length; i++) {
               const source = hitTestSources[i];
@@ -31403,18 +31496,10 @@ void main() {
               let baseMatrix;
               if (interfaceBrands.transientHitSources.has(source)) {
                   const transient = source;
-                  if (!this.gamepadInputSources[0].active) {
+                  const screen = (_a = this.sessions.get(sessionId)) === null || _a === void 0 ? void 0 : _a.screen;
+                  if (!(screen === null || screen === void 0 ? void 0 : screen.profiles.includes(transient._profile)))
                       continue;
-                  }
-                  if (!this.gamepadInputSources[0].inputSource.profiles.includes(transient._profile)) {
-                      continue;
-                  }
-                  const world = new XRSpace(source._session, () => create$3());
-                  world._update();
-                  const pose = this.getInputPose(this.gamepadInputSources[0].inputSource, world, 'target-ray');
-                  baseMatrix = pose ? transformMatrix(pose.transform) : undefined;
-                  if (!baseMatrix)
-                      continue;
+                  baseMatrix = screen.ray;
               }
               else {
                   baseMatrix = source._space._update();
@@ -31427,7 +31512,7 @@ void main() {
               const direction = set(create$2(), offsetRay.direction.x, offsetRay.direction.y, offsetRay.direction.z);
               transformMat4(origin, origin, baseMatrix);
               transformQuat(direction, direction, getRotation(create(), baseMatrix));
-              const arHitTestResults = (_b = (_a = this.roomFrame) === null || _a === void 0 ? void 0 : _a.hitTest(origin, direction, source._entityTypes)) !== null && _b !== void 0 ? _b : [];
+              const arHitTestResults = (_c = (_b = this.roomFrame) === null || _b === void 0 ? void 0 : _b.hitTest(origin, direction, source._entityTypes)) !== null && _c !== void 0 ? _c : [];
               const results = [];
               for (const result of arHitTestResults) {
                   const normal = result.normal;
@@ -31452,7 +31537,7 @@ void main() {
       }
       _notifyInputPoseUpdate(controllerIndex) {
           const pose = this.gamepads[controllerIndex].pose;
-          const objectName = controllerIndex === 0 ? 'rightController' : 'leftController';
+          const objectName = controllerName(controllerIndex);
           this.notify('device-input-pose', {
               position: pose.position,
               quaternion: pose.orientation,
@@ -31493,23 +31578,41 @@ void main() {
           }
       }
       _updateInputButtonPressed(pressed, controllerIndex, buttonIndex) {
-          if (controllerIndex >= this.gamepads.length) {
+          var _a, _b, _c, _d;
+          const button = (_a = this.gamepads[controllerIndex]) === null || _a === void 0 ? void 0 : _a.buttons[buttonIndex];
+          if (!button || button.pressed === pressed)
+              return;
+          button.pressed = pressed;
+          button.value = pressed ? 1 : 0;
+          const input = this.gamepadInputSources[controllerIndex];
+          if (this.handheld) {
+              if (controllerIndex === 0 && buttonIndex === input.primaryButtonIndex) {
+                  const [x, y] = this.gamepads[controllerIndex].axes;
+                  if (pressed)
+                      (_b = this.immersiveSession) === null || _b === void 0 ? void 0 : _b.input.touch(x, y);
+                  else
+                      (_c = this.immersiveSession) === null || _c === void 0 ? void 0 : _c.input.release();
+              }
               return;
           }
-          const gamepad = this.gamepads[controllerIndex];
-          if (buttonIndex >= gamepad.buttons.length) {
+          if (!input.active)
               return;
-          }
-          gamepad.buttons[buttonIndex].pressed = pressed;
-          gamepad.buttons[buttonIndex].value = pressed ? 1.0 : 0.0;
+          const action = buttonIndex === input.primaryButtonIndex ? 'select' :
+              buttonIndex === input.primarySqueezeButtonIndex ? 'squeeze' : null;
+          if (action)
+              (_d = this.immersiveSession) === null || _d === void 0 ? void 0 : _d.input.button(controllerIndex, action, pressed);
       }
       _updateInputAxes(controllerIndex, x, y) {
+          var _a;
           if (controllerIndex >= this.gamepads.length) {
               return;
           }
           const gamepad = this.gamepads[controllerIndex];
           gamepad.axes[this.handheld ? 0 : 2] = x;
           gamepad.axes[this.handheld ? 1 : 3] = y;
+          if (this.handheld && controllerIndex === 0 && gamepad.buttons[0].pressed) {
+              (_a = this.immersiveSession) === null || _a === void 0 ? void 0 : _a.input.move(x, y);
+          }
       }
       _initializeControllers(config) {
           const hasController = config.controllers !== undefined;
@@ -31526,9 +31629,7 @@ void main() {
               const gamepad = createGamepad(id, i === 0 ? 'right' : 'left', buttonNum, hasPosition);
               gamepad.pose.position = this.handheld ? [0, 1.6, i === 0 ? -0.15 : -0.2] : [i === 0 ? 0.5 : -0.5, 1.5, -1];
               this.gamepads.push(gamepad);
-              const imputSourceImpl = new ControllerInput(primaryButtonIndex, primarySqueezeButtonIndex);
-              imputSourceImpl.active = !this.handheld;
-              this.gamepadInputSources.push(imputSourceImpl);
+              this.gamepadInputSources.push(new ControllerInput(primaryButtonIndex, primarySqueezeButtonIndex));
           }
       }
       _setupEventListeners() {
@@ -31563,49 +31664,28 @@ void main() {
               (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.updateCameraTransform(positionArray, quaternionArray);
           }, false);
           this.global.addEventListener('webxr-input-pose', event => {
+              var _a, _b;
               const positionArray = event.detail.position;
               const quaternionArray = event.detail.quaternion;
-              const objectName = event.detail.objectName;
+              const slot = controllerSlot(event.detail.objectName);
+              if (slot < 0)
+                  return;
+              this._updateInputPose(positionArray, quaternionArray, slot);
               if (this.handheld) {
-                  switch (objectName) {
-                      case 'rightController':
-                          this._updateInputPose(positionArray, quaternionArray, 0);
-                          if (this.arScene) {
-                              this.arScene.updatePointerTransform(positionArray, quaternionArray);
-                          }
-                          break;
-                      case 'leftController':
-                          this._updateInputPose(positionArray, quaternionArray, 1);
-                          if (this.arScene) {
-                              this.arScene.updateTabletTransform(positionArray, quaternionArray);
-                          }
-                          break;
-                  }
-              }
-              else {
-                  switch (objectName) {
-                      case 'rightController':
-                      case 'leftController':
-                          this._updateInputPose(positionArray, quaternionArray, objectName === 'rightController' ? 0 : 1);
-                          break;
-                  }
+                  if (slot === 0)
+                      (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.updatePointerTransform(positionArray, quaternionArray);
+                  else
+                      (_b = this.arScene) === null || _b === void 0 ? void 0 : _b.updateTabletTransform(positionArray, quaternionArray);
               }
           });
           this.global.addEventListener('webxr-input-button', event => {
-              if (this.handheld) {
+              if (this.handheld)
                   return;
-              }
-              const pressed = event.detail.pressed;
-              const objectName = event.detail.objectName;
-              const buttonIndex = event.detail.buttonIndex;
-              switch (objectName) {
-                  case 'rightController':
-                  case 'leftController':
-                      this._updateInputButtonPressed(pressed, objectName === 'rightController' ? 0 : 1,
-                      buttonIndex);
-                      break;
-              }
-          }, false);
+              const { objectName, buttonIndex, pressed } = event.detail;
+              const slot = controllerSlot(objectName);
+              if (slot >= 0)
+                  this._updateInputButtonPressed(pressed, slot, buttonIndex);
+          });
           this.global.addEventListener('webxr-stereo-effect', event => {
               this._updateStereoEffect(event.detail.enabled);
           });
@@ -31619,6 +31699,10 @@ void main() {
   let SESSION_ID = 0;
   class Session {
       constructor(mode, enabledFeatures) {
+          this.input = new SessionInput();
+          this.matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1]);
+          this.controllers = [];
+          this.touching = false;
           this.mode = mode;
           this.immersive = mode == 'immersive-vr' || mode == 'immersive-ar';
           this.vr = mode === 'immersive-vr';
@@ -32107,9 +32191,15 @@ void main() {
           });
   }
 
+  var __classPrivateFieldGet = (undefined && undefined.__classPrivateFieldGet) || function (receiver, state, kind, f) {
+      if (kind === "a" && !f) throw new TypeError("Private accessor was defined without a getter");
+      if (typeof state === "function" ? receiver !== state || !f : !state.has(receiver)) throw new TypeError("Cannot read private member from an object whose class did not declare it");
+      return kind === "m" ? f : kind === "a" ? f.call(receiver) : f ? f.value : state.get(receiver);
+  };
   let nextHapticSource = 0;
   const documentWindow = Object.getOwnPropertyDescriptor(Document.prototype, 'defaultView').get;
   function createRuntime(document, bindings) {
+      var _XRSession_instances, _XRSession_deliverInput;
       const window = documentWindow.call(document);
       if (!window)
           throw new globalThis.TypeError('Expected an active document.');
@@ -32294,7 +32384,6 @@ void main() {
           }
       }
       Object.freeze(XRSystem);
-      const inputEvents = ['select-start', 'select-end', 'squeeze-start', 'squeeze-end'];
       class XRSession extends SessionBase {
           _emit(event) { this.dispatchEvent(event); }
           _startDOMOverlay(root) {
@@ -32306,6 +32395,7 @@ void main() {
           constructor(_device, _mode, _id, enabled, onShutdown, token = undefined) {
               requireRuntimeAllocation(token);
               super();
+              _XRSession_instances.add(this);
               this._device = _device;
               this._mode = _mode;
               this._id = _id;
@@ -32324,8 +32414,6 @@ void main() {
               this.pendingReferenceRequests = new Set();
               this.visibility = document.visibilityState;
               this.sources = Object.freeze([]);
-              this.signals = [];
-              this.listeners = [];
               this.immersiveSuppressed = false;
               this.pagehideListener = () => { if (!this.ended)
                   void this.end(); };
@@ -32335,7 +32423,6 @@ void main() {
               this._depthFormat = 'float32';
               this.roomCaptureCompleted = false;
               this.inputWrappers = new Map();
-              this.rawSources = [];
               this.depthRunning = true;
               this.overlay = null;
               this.overlayState = null;
@@ -32366,56 +32453,14 @@ void main() {
                   }
                   if (!this.presentation || this.presentation.context.isContextLost())
                       return;
+                  const steps = this._device.onFrameStart(this._id, time, { depthNear: this.renderState.depthNear,
+                      depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_e = this.renderState.inlineVerticalFieldOfView) !== null && _e !== void 0 ? _e : Math.PI / 2 });
                   this._viewer._update();
-                  for (const source of this._hitSources)
-                      source._space._update();
-                  this._device.onFrameStart(this._id, time, { depthNear: this.renderState.depthNear, depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_e = this.renderState.inlineVerticalFieldOfView) !== null && _e !== void 0 ? _e : Math.PI / 2 });
-                  this.rawSources = this._mode === 'inline' ? [] : this._device.getInputSources();
-                  const replaced = [];
-                  const next = this.rawSources.map(source => {
-                      const previous = this.inputWrappers.get(source);
-                      if (!previous || !previous._matches(source)) {
-                          if (previous) {
-                              previous._retire();
-                              replaced.push(previous);
-                          }
-                          this.inputWrappers.set(source, new XRInputSource(this, source, runtimeAllocation));
-                      }
-                      return this.inputWrappers.get(source);
-                  });
-                  const added = next.filter(source => !this.sources.includes(source));
-                  const removed = this.sources.filter(source => !next.includes(source) && !replaced.includes(source));
-                  this.sources = Object.freeze([...next, ...removed]);
-                  for (const source of next)
-                      source._updatePose();
-                  if (added.length || replaced.length)
-                      this._emit(new XRInputSourcesChangeEvent('inputsourceschange', { session: this, added, removed: replaced }));
-                  if (this.ended)
-                      return;
-                  for (const signal of this.signals.splice(0)) {
+                  for (const step of steps) {
+                      __classPrivateFieldGet(this, _XRSession_instances, "m", _XRSession_deliverInput).call(this, step, time);
                       if (this.ended)
-                          break;
-                      const source = this.inputWrappers.get(signal.source);
-                      if (!source)
-                          continue;
-                      const prefix = signal.type.startsWith('squeeze') ? 'squeeze' : 'select';
-                      const starting = signal.type.endsWith('start');
-                      if (!starting)
-                          this.emitInput(prefix, source, time);
-                      this.emitInput(`${prefix}${starting ? 'start' : 'end'}`, source, time);
+                          return;
                   }
-                  if (this.ended)
-                      return;
-                  this.sources = Object.freeze(next.slice());
-                  for (const source of removed)
-                      source._retire();
-                  if (removed.length)
-                      this._emit(new XRInputSourcesChangeEvent('inputsourceschange', { session: this, added: [], removed: [...removed] }));
-                  if (this.ended)
-                      return;
-                  for (const [raw, wrapper] of this.inputWrappers)
-                      if (removed.includes(wrapper))
-                          this.inputWrappers.delete(raw);
                   this._device.computeHitTests(this._id);
                   if (this.enabledFeatures.some(feature => feature === 'plane-detection' || feature === 'mesh-detection'))
                       this._environment.update(time);
@@ -32470,7 +32515,7 @@ void main() {
               handBackends.set(this, initializeHandBackend(this, XRHand.prototype, XRJointSpace.prototype, XRJointPose.prototype));
               this._hands = new interfaceBrands.handAllocations.HandTracker(this, XRHand.prototype, XRJointSpace.prototype, XRJointPose.prototype);
               this.activeRenderState = new XRRenderState({ inlineVerticalFieldOfView: _mode === 'inline' ? Math.PI / 2 : null });
-              const viewerMatrix = () => clone$1(_device.getBasePoseMatrix());
+              const viewerMatrix = () => clone$1(_device.getBasePoseMatrix(_id));
               this._viewer = new XRReferenceSpace(this, 'viewer', viewerMatrix);
               interfaceBrands.roomCaptures.set(this, async () => {
                   this._assertLive();
@@ -32529,12 +32574,6 @@ void main() {
                       queue(() => reject(error));
                   }
               }));
-              for (const type of inputEvents) {
-                  const listener = (detail) => { if (detail.sessionId === _id)
-                      this.signals.push({ type, source: detail.inputSource }); };
-                  this.listeners.push([`@@webxr-polyfill/input-${type}`, listener]);
-                  _device.addEventListener(`@@webxr-polyfill/input-${type}`, listener);
-              }
               this.endListener = id => { if (id === _id)
                   this._finish(); };
               _device.addEventListener('@@webxr-polyfill/vr-present-end', this.endListener);
@@ -32595,9 +32634,11 @@ void main() {
               var _a;
               if (this.ended || value === this.visibility)
                   return;
-              if (value === 'hidden')
+              this._device.setInputHidden(this._id, value === 'hidden');
+              if (value === 'hidden') {
                   for (const source of this.inputWrappers.values())
                       (_a = sourceHaptics.get(source)) === null || _a === void 0 ? void 0 : _a.cancel();
+              }
               this.visibility = value;
               this._emit(new XRSessionEvent('visibilitychange', { session: this }));
           }
@@ -32692,8 +32733,6 @@ void main() {
               for (const layer of this._webglLayers)
                   layer._dispose();
               this._device.cancelAnimationFrame(this.frameHandle);
-              for (const [type, listener] of this.listeners)
-                  this._device.removeEventListener(type, listener);
               this._device.removeEventListener('@@webxr-polyfill/vr-present-end', this.endListener);
               document.removeEventListener('visibilitychange', this.visibilityListener);
               window.removeEventListener('pagehide', this.pagehideListener);
@@ -32705,7 +32744,6 @@ void main() {
               this.inputWrappers.clear();
               this.callbacks.clear();
               (_b = this.currentCallbacks) === null || _b === void 0 ? void 0 : _b.clear();
-              this.signals = [];
               this.sources = Object.freeze([]);
               for (const source of [...this._hitSources, ...this._transientSources])
                   source._deactivate();
@@ -32748,6 +32786,46 @@ void main() {
               }
           }
       }
+      _XRSession_instances = new WeakSet(), _XRSession_deliverInput = function _XRSession_deliverInput(step, time) {
+          const removed = [], added = [];
+          for (const id of step.retired) {
+              const source = this.inputWrappers.get(id);
+              this.inputWrappers.delete(id);
+              source._retire();
+              if (this.ended)
+                  return;
+              removed.push(source);
+          }
+          const next = step.sources.map(({ id, raw }) => {
+              let source = this.inputWrappers.get(id);
+              if (!source) {
+                  source = new XRInputSource(this, raw, runtimeAllocation);
+                  this.inputWrappers.set(id, source);
+                  added.push(source);
+              }
+              return source;
+          });
+          this.sources = Object.freeze(next);
+          for (const source of next)
+              source._updatePose();
+          if (added.length || removed.length)
+              this._emit(new XRInputSourcesChangeEvent('inputsourceschange', { session: this, added, removed }));
+          for (const { id, action, phase } of step.actions) {
+              if (this.ended)
+                  return;
+              const source = this.inputWrappers.get(id);
+              if (phase === 'complete')
+                  this.emitInput(action, source, time);
+              this.emitInput(action + (phase === 'start' ? 'start' : 'end'), source, time);
+          }
+          if (this.ended || step.retireAfterActions === undefined)
+              return;
+          const source = this.inputWrappers.get(step.retireAfterActions);
+          this.inputWrappers.delete(step.retireAfterActions);
+          this.sources = Object.freeze(next.filter(item => item !== source));
+          source._retire();
+          this._emit(new XRInputSourcesChangeEvent('inputsourceschange', { session: this, added: [], removed: [source] }));
+      };
       Object.freeze(XRSession);
       class XRFrame extends FrameBase {
           constructor(session, predictedDisplayTime, _animation, token) {
@@ -32926,10 +33004,10 @@ void main() {
           const eyes = session._mode === 'inline' || device.handheld ? ['none'] : ['left', 'right'];
           const views = [];
           for (const eye of eyes) {
-              const view = viewTransforms(relative.matrix, inverseViewer, device.getBaseViewMatrix(eye));
+              const view = viewTransforms(relative.matrix, inverseViewer, device.getBaseViewMatrix(eye, session._id));
               if (!view)
                   return null;
-              views.push(new XRView(frame, eye, XRRigidTransform._fromMatrix(view.relative), device.getProjectionMatrix(eye), view.world, views.length, geometryAllocation));
+              views.push(new XRView(frame, eye, XRRigidTransform._fromMatrix(view.relative), device.getProjectionMatrix(eye, session._id), view.world, views.length, geometryAllocation));
           }
           return new XRViewerPose(transform, views, relative.emulated, geometryAllocation);
       }
@@ -32948,16 +33026,14 @@ void main() {
               const active = () => Array.from(session.inputSources).includes(this);
               this.handednessValue = raw.handedness;
               this.targetRayModeValue = raw.targetRayMode;
-              this.rawProfiles = Object.freeze([...raw.profiles]);
-              this.profilesValue = session.enabledFeatures.includes('hand-tracking') ? Object.freeze(['generic-hand-select']) : this.rawProfiles;
-              this.hasGamepad = raw.gamepad !== null;
-              const hasGamepad = !session.enabledFeatures.includes('hand-tracking') && this.targetRayModeValue !== 'screen' && this.hasGamepad;
+              this.profilesValue = Object.freeze(session.enabledFeatures.includes('hand-tracking') ? ['generic-hand-select'] : [...raw.profiles]);
+              const hasGamepad = !session.enabledFeatures.includes('hand-tracking') && this.targetRayModeValue !== 'screen' && raw.gamepad !== null;
               let retired = false;
               const sourceId = ++nextHapticSource;
               const haptics = hasGamepad && this.targetRayModeValue === 'tracked-pointer' && ['left', 'right'].includes(this.handednessValue)
                   ? allocateHaptics(() => !retired && !session.ended && active() && session.visibilityState !== 'hidden', (state, teardown) => {
                       const detail = { ...state, sessionId: session._id, sourceId,
-                          objectName: this.handednessValue === 'left' ? 'leftController' : 'rightController' };
+                          objectName: controllerName(this.handednessValue === 'left' ? 1 : 0) };
                       const publish = () => {
                           if (retired && detail.state !== 'idle')
                               return;
@@ -32974,12 +33050,6 @@ void main() {
               const provider = (type) => () => active() ? (type === 'grip' ? this.gripWorld : this.targetWorld) : null;
               this.targetSpace = new XRSpace(session, provider('target-ray'));
               this.grip = ['gaze', 'screen'].includes(this.targetRayModeValue) ? null : new XRSpace(session, provider('grip'));
-          }
-          _matches(raw) {
-              const profiles = raw.profiles;
-              return this.handednessValue === raw.handedness && this.targetRayModeValue === raw.targetRayMode &&
-                  this.hasGamepad === (raw.gamepad !== null) && this.rawProfiles.length === profiles.length &&
-                  this.rawProfiles.every((profile, index) => profile === profiles[index]);
           }
           _retire() { var _a, _b; (_a = retireHaptics.get(this)) === null || _a === void 0 ? void 0 : _a(); (_b = this.gamepadState) === null || _b === void 0 ? void 0 : _b.retire(); }
           _updatePose() {

@@ -1,3 +1,5 @@
+import type {mat4} from 'gl-matrix';
+import type {InputAction} from './simulation/input';
 import type {EmulatedGamepad} from '../types/contracts';
 import type {PolyfillGlobal} from '../types/polyfill';
 import type {VirtualHapticActuator} from './api/haptics';
@@ -10,8 +12,21 @@ export interface DeviceInput {
   readonly profiles: readonly string[];
   readonly gamepad: XRGamepad | null;
 }
-export type InputSignal = {sessionId: number; inputSource: DeviceInput};
-type Listener = ((detail: InputSignal) => void) | ((id: number) => void);
+export interface InputStep {
+  sources: {id: number; raw: DeviceInput}[];
+  retired: number[];
+  actions: InputAction[];
+  retireAfterActions?: number;
+}
+export interface ScreenInput extends DeviceInput {
+  ray: mat4;
+}
+
+const controllerNames = ['rightController', 'leftController'] as const;
+export function controllerName(slot: number) { return controllerNames[slot]; }
+export function controllerSlot(name: string) { return controllerNames.findIndex(value => value === name); }
+
+type Listener = (id: number) => void;
 
 /** Internal events carry device data, never DOM events from the page. */
 export class DeviceAdapter {
@@ -21,8 +36,8 @@ export class DeviceAdapter {
     const list = this.listeners.get(type) ?? new Set<Listener>(); list.add(listener); this.listeners.set(type, list);
   }
   removeEventListener(type: string, listener: Listener) { this.listeners.get(type)?.delete(listener); }
-  dispatchEvent(type: string, detail: number | InputSignal) {
-    for (const listener of [...(this.listeners.get(type) ?? [])]) (listener as (value: number | InputSignal) => void)(detail);
+  dispatchEvent(type: string, detail: number) {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) listener(detail);
   }
 }
 
@@ -31,8 +46,6 @@ export class ControllerInput {
   active = false;
   handedness = 'none';
   targetRayMode = 'tracked-pointer';
-  primaryActionPressed = false;
-  primarySqueezeActionPressed = false;
   private readonly gamepadValue: XRGamepad;
   private axes: readonly number[] = Object.freeze([]);
   private buttons: readonly GamepadButton[] = Object.freeze([]);
@@ -51,13 +64,13 @@ export class ControllerInput {
     this.inputSource = {
       get handedness() { return controller.handedness; },
       get targetRayMode() { return controller.targetRayMode; },
-      get profiles() { return controller.targetRayMode === 'screen' ? ['generic-touchscreen'] : ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']; },
+      get profiles() { return ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']; },
       get gamepad() { return controller.gamepadValue!; },
     };
   }
-  updateFromGamepad(gamepad: EmulatedGamepad) {
+  updateFromGamepad(gamepad: EmulatedGamepad, time: number) {
     this.handedness = gamepad.hand;
-    this.timestamp = performance.now();
+    this.timestamp = time;
     this.axes = Object.freeze([...gamepad.axes]);
     // The panel supplies digital presses, without independent touch sensing.
     this.buttons = Object.freeze(gamepad.buttons.map((button, index) => Object.freeze(index === 2 ? {pressed: false, touched: false, value: 0} : {...button, touched: button.pressed})));

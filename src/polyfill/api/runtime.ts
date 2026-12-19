@@ -13,7 +13,7 @@ import * as realmEvents from './events';
 import * as realmSessionInit from './session-init';
 import type {SessionMode} from '../../types/contracts';
 import {convertHitTestOptions, convertTransientHitTestOptions, hitTestAllocation} from './hit-test-options';
-import {SourceGamepad, type DeviceInput, type InputSignal} from '../device-adapter';
+import {SourceGamepad, controllerName, type DeviceInput, type InputStep} from '../device-adapter';
 import type {XRSpace, XRReferenceSpace, XRBoundedReferenceSpace, XRRigidTransform, XRPose, XRViewerPose, XRView} from './geometry';
 import {HALL_PLAY_AREA} from '../virtual-play-area';
 import type {XRCompositionLayer, XRProjectionLayer, XRWebGLLayer} from './layers';
@@ -211,7 +211,6 @@ class XRSystem extends XREventTarget {
 Object.freeze(XRSystem);
 
 type Callback = (time: number, frame: XRFrame) => void;
-const inputEvents = ['select-start', 'select-end', 'squeeze-start', 'squeeze-end'] as const;
 class XRSession extends SessionBase {
   _emit(event: Event) { this.dispatchEvent(event); }
   private callbacks = new Map<number, Callback>();
@@ -229,8 +228,6 @@ class XRSession extends SessionBase {
   private pendingReferenceRequests = new Set<() => void>();
   private visibility: 'visible' | 'visible-blurred' | 'hidden' = document.visibilityState;
   private sources: readonly XRInputSource[] = Object.freeze([]);
-  private signals: {type: typeof inputEvents[number]; source: DeviceInput}[] = [];
-  private listeners: [string, (detail: InputSignal) => void][] = [];
   private endListener: (id: number) => void;
   private immersiveSuppressed = false;
   private pagehideListener = () => { if (!this.ended) void this.end(); };
@@ -240,8 +237,7 @@ class XRSession extends SessionBase {
   readonly _environment = new EnvironmentTracker(this);
   _depthFormat = 'float32';
   private roomCaptureCompleted = false;
-  private inputWrappers = new Map<DeviceInput, XRInputSource>();
-  private rawSources: DeviceInput[] = [];
+  private inputWrappers = new Map<number, XRInputSource>();
   private depthRunning = true;
   private overlay: DOMOverlay | null = null;
   private overlayState: Readonly<{type: 'screen'}> | null = null;
@@ -272,7 +268,7 @@ class XRSession extends SessionBase {
     handBackends.set(this, initializeHandBackend!(this, XRHand.prototype, XRJointSpace.prototype, XRJointPose.prototype));
     this._hands = new interfaceBrands.handAllocations.HandTracker(this, XRHand.prototype, XRJointSpace.prototype, XRJointPose.prototype);
     this.activeRenderState = new XRRenderState({inlineVerticalFieldOfView: _mode === 'inline' ? Math.PI / 2 : null});
-    const viewerMatrix = () => mat4.clone(_device.getBasePoseMatrix());
+    const viewerMatrix = () => mat4.clone(_device.getBasePoseMatrix(_id));
     this._viewer = new XRReferenceSpace(this, 'viewer', viewerMatrix);
     interfaceBrands.roomCaptures.set(this, async () => {
       this._assertLive();
@@ -322,11 +318,6 @@ class XRSession extends SessionBase {
         }, error => { queue(() => reject(error)); });
       } catch (error) { queue(() => reject(error)); }
     }));
-    for (const type of inputEvents) {
-      const listener = (detail: InputSignal) => { if (detail.sessionId === _id) this.signals.push({type, source: detail.inputSource}); };
-      this.listeners.push([`@@webxr-polyfill/input-${type}`, listener]);
-      _device.addEventListener(`@@webxr-polyfill/input-${type}`, listener);
-    }
     this.endListener = id => { if (id === _id) this._finish(); };
     _device.addEventListener('@@webxr-polyfill/vr-present-end', this.endListener);
     document.addEventListener('visibilitychange', this.visibilityListener);
@@ -375,7 +366,10 @@ class XRSession extends SessionBase {
   }
   _setVisibility(value: typeof this.visibility) {
     if (this.ended || value === this.visibility) return;
-    if (value === 'hidden') for (const source of this.inputWrappers.values()) sourceHaptics.get(source)?.cancel();
+    this._device.setInputHidden(this._id, value === 'hidden');
+    if (value === 'hidden') {
+      for (const source of this.inputWrappers.values()) sourceHaptics.get(source)?.cancel();
+    }
     this.visibility = value; this._emit(new XRSessionEvent('visibilitychange', {session: this}));
   }
   _setImmersiveSuppressed(value: boolean) {
@@ -440,7 +434,6 @@ class XRSession extends SessionBase {
     for (const cancel of this.pendingReferenceRequests) cancel();
     for (const layer of this._webglLayers) layer._dispose();
     this._device.cancelAnimationFrame(this.frameHandle);
-    for (const [type, listener] of this.listeners) this._device.removeEventListener(type, listener);
     this._device.removeEventListener('@@webxr-polyfill/vr-present-end', this.endListener);
     document.removeEventListener('visibilitychange', this.visibilityListener);
     window.removeEventListener('pagehide', this.pagehideListener);
@@ -448,7 +441,7 @@ class XRSession extends SessionBase {
     this._environment.clear();
     for (const source of this.inputWrappers.values()) source._retire();
     this.inputWrappers.clear();
-    this.callbacks.clear(); this.currentCallbacks?.clear(); this.signals = []; this.sources = Object.freeze([]);
+    this.callbacks.clear(); this.currentCallbacks?.clear(); this.sources = Object.freeze([]);
     for (const source of [...this._hitSources, ...this._transientSources]) source._deactivate();
     this._hitSources.clear(); this._transientSources.clear();
     // Release system state now, but deliver the public event in a later task.
@@ -473,6 +466,42 @@ class XRSession extends SessionBase {
     const frame = new XRFrame(this, time, false, runtimeAllocation); frame._active = true;
     try { this._emit(new XRInputSourceEvent(type, {frame, inputSource})); } finally { frame._active = false; }
   }
+  #deliverInput(step: InputStep, time: number) {
+    const removed: XRInputSource[] = [], added: XRInputSource[] = [];
+    for (const id of step.retired) {
+      const source = this.inputWrappers.get(id)!;
+      this.inputWrappers.delete(id);
+      source._retire();
+      if (this.ended) return;
+      removed.push(source);
+    }
+    const next = step.sources.map(({id, raw}) => {
+      let source = this.inputWrappers.get(id);
+      if (!source) {
+        source = new XRInputSource(this, raw, runtimeAllocation);
+        this.inputWrappers.set(id, source);
+        added.push(source);
+      }
+      return source;
+    });
+    this.sources = Object.freeze(next);
+    for (const source of next) source._updatePose();
+    if (added.length || removed.length) this._emit(new XRInputSourcesChangeEvent('inputsourceschange', {session: this, added, removed}));
+    for (const {id, action, phase} of step.actions) {
+      if (this.ended) return;
+      const source = this.inputWrappers.get(id)!;
+      // A completed action keeps its paired end and identity even if the
+      // select/squeeze listener synchronously shuts down this session.
+      if (phase === 'complete') this.emitInput(action, source, time);
+      this.emitInput(action + (phase === 'start' ? 'start' : 'end'), source, time);
+    }
+    if (this.ended || step.retireAfterActions === undefined) return;
+    const source = this.inputWrappers.get(step.retireAfterActions)!;
+    this.inputWrappers.delete(step.retireAfterActions);
+    this.sources = Object.freeze(next.filter(item => item !== source));
+    source._retire();
+    this._emit(new XRInputSourcesChangeEvent('inputsourceschange', {session: this, added: [], removed: [source]}));
+  }
   private tick = (time: number) => {
     if (this.ended) return;
     this.frameHandle = this._device.requestAnimationFrame(this.tick);
@@ -490,44 +519,13 @@ class XRSession extends SessionBase {
       if (this.presentation && this.presentation !== previous) { this.presentationChanged = true; this._device.onBaseLayerSet(this._id, this.presentation); }
     }
     if (!this.presentation || this.presentation.context.isContextLost()) return;
+    const steps = this._device.onFrameStart(this._id, time, {depthNear: this.renderState.depthNear,
+      depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
     this._viewer._update();
-    for (const source of this._hitSources) source._space._update();
-    this._device.onFrameStart(this._id, time, {depthNear: this.renderState.depthNear, depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
-    this.rawSources = this._mode === 'inline' ? [] : this._device.getInputSources();
-    const replaced: XRInputSource[] = [];
-    const next: XRInputSource[] = this.rawSources.map(source => {
-      const previous = this.inputWrappers.get(source);
-      if (!previous || !previous._matches(source)) {
-        if (previous) { previous._retire(); replaced.push(previous); }
-        this.inputWrappers.set(source, new XRInputSource(this, source, runtimeAllocation));
-      }
-      return this.inputWrappers.get(source)!;
-    });
-    const added = next.filter(source => !this.sources.includes(source));
-    const removed = this.sources.filter(source => !next.includes(source) && !replaced.includes(source));
-    // New sources precede their first action; disappearing transient sources remain
-    // observable until select/selectend have been dispatched.
-    this.sources = Object.freeze([...next, ...removed]);
-    for (const source of next) source._updatePose();
-    if (added.length || replaced.length) this._emit(new XRInputSourcesChangeEvent('inputsourceschange', {session: this, added, removed: replaced}));
-    if (this.ended) return;
-    for (const signal of this.signals.splice(0)) {
-      if (this.ended) break;
-      // A completed action delivers both events with the same identity, even if
-      // its first handler shuts down the session and clears the wrapper map.
-      const source = this.inputWrappers.get(signal.source);
-      if (!source) continue;
-      const prefix = signal.type.startsWith('squeeze') ? 'squeeze' : 'select';
-      const starting = signal.type.endsWith('start');
-      if (!starting) this.emitInput(prefix, source, time);
-      this.emitInput(`${prefix}${starting ? 'start' : 'end'}`, source, time);
+    for (const step of steps) {
+      this.#deliverInput(step, time);
+      if (this.ended) return;
     }
-    if (this.ended) return;
-    this.sources = Object.freeze(next.slice());
-    for (const source of removed) source._retire();
-    if (removed.length) this._emit(new XRInputSourcesChangeEvent('inputsourceschange', {session: this, added: [], removed: [...removed]}));
-    if (this.ended) return;
-    for (const [raw, wrapper] of this.inputWrappers) if (removed.includes(wrapper)) this.inputWrappers.delete(raw);
     this._device.computeHitTests(this._id);
     if (this.enabledFeatures.some(feature => feature === 'plane-detection' || feature === 'mesh-detection')) this._environment.update(time);
     const frame = new XRFrame(this, time, true, runtimeAllocation);
@@ -704,10 +702,10 @@ function allocateViewerPose(frame: XRFrame, reference: XRReferenceSpace) {
   const eyes: Eye[] = session._mode === 'inline' || device.handheld ? ['none'] : ['left', 'right'];
   const views: XRView[] = [];
   for (const eye of eyes) {
-    const view = viewTransforms(relative.matrix, inverseViewer, device.getBaseViewMatrix(eye));
+    const view = viewTransforms(relative.matrix, inverseViewer, device.getBaseViewMatrix(eye, session._id));
     if (!view) return null;
     views.push(new XRView(frame, eye, XRRigidTransform._fromMatrix(view.relative),
-      device.getProjectionMatrix(eye), view.world, views.length, geometryAllocation));
+      device.getProjectionMatrix(eye, session._id), view.world, views.length, geometryAllocation));
   }
   return new XRViewerPose(transform, views, relative.emulated, geometryAllocation);
 }
@@ -722,8 +720,6 @@ class XRInputSource extends InputSourceBase {
   private readonly handednessValue: string;
   private readonly targetRayModeValue: string;
   private readonly profilesValue: readonly string[];
-  private readonly rawProfiles: readonly string[];
-  private readonly hasGamepad: boolean;
   private readonly gamepadState: SourceGamepad | null;
   private targetWorld: mat4 | null = null;
   private gripWorld: mat4 | null = null;
@@ -734,16 +730,14 @@ class XRInputSource extends InputSourceBase {
     const active = () => Array.from(session.inputSources).includes(this);
     this.handednessValue = raw.handedness;
     this.targetRayModeValue = raw.targetRayMode;
-    this.rawProfiles = Object.freeze([...raw.profiles]);
-    this.profilesValue = session.enabledFeatures.includes('hand-tracking') ? Object.freeze(['generic-hand-select']) : this.rawProfiles;
-    this.hasGamepad = raw.gamepad !== null;
-    const hasGamepad = !session.enabledFeatures.includes('hand-tracking') && this.targetRayModeValue !== 'screen' && this.hasGamepad;
+    this.profilesValue = Object.freeze(session.enabledFeatures.includes('hand-tracking') ? ['generic-hand-select'] : [...raw.profiles]);
+    const hasGamepad = !session.enabledFeatures.includes('hand-tracking') && this.targetRayModeValue !== 'screen' && raw.gamepad !== null;
     let retired = false;
     const sourceId = ++nextHapticSource;
     const haptics = hasGamepad && this.targetRayModeValue === 'tracked-pointer' && ['left', 'right'].includes(this.handednessValue)
       ? allocateHaptics(() => !retired && !session.ended && active() && session.visibilityState !== 'hidden', (state, teardown) => {
         const detail = {...state, sessionId: session._id, sourceId,
-          objectName: this.handednessValue === 'left' ? 'leftController' as const : 'rightController' as const};
+          objectName: controllerName(this.handednessValue === 'left' ? 1 : 0)};
         // Diagnostics must not invoke page listeners inside actuator mutation:
         // reentrant play/reset calls could otherwise strand a replaced Promise.
         const publish = () => {
@@ -761,12 +755,6 @@ class XRInputSource extends InputSourceBase {
     const provider = (type: string) => () => active() ? (type === 'grip' ? this.gripWorld : this.targetWorld) : null;
     this.targetSpace = new XRSpace(session, provider('target-ray'));
     this.grip = ['gaze', 'screen'].includes(this.targetRayModeValue) ? null : new XRSpace(session, provider('grip'));
-  }
-  _matches(raw: DeviceInput) {
-    const profiles = raw.profiles;
-    return this.handednessValue === raw.handedness && this.targetRayModeValue === raw.targetRayMode &&
-      this.hasGamepad === (raw.gamepad !== null) && this.rawProfiles.length === profiles.length &&
-      this.rawProfiles.every((profile, index) => profile === profiles[index]);
   }
   _retire() { retireHaptics.get(this)?.(); this.gamepadState?.retire(); }
   _updatePose() {
