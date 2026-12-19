@@ -28551,13 +28551,15 @@ void main() {
 	            updateHaptics(message, (_a = message.frameId) !== null && _a !== void 0 ? _a : 0);
 	            break;
 	        case 'device-enter-immersive':
+	            if (!isIndex(message.frameId))
+	                return;
 	            restoringPanel = false;
-	            notifyPoses();
+	            notifyPoses(message.frameId);
 	            break;
 	        case 'webxr-startup':
 	            clearHaptics((_b = message.frameId) !== null && _b !== void 0 ? _b : 0);
-	            if (!sessions.current)
-	                notifyPoses();
+	            if (!sessions.current && isIndex(message.frameId))
+	                notifyPoses(message.frameId);
 	            sessions.refresh();
 	            break;
 	        case 'device-pose':
@@ -28592,16 +28594,18 @@ void main() {
 	const postMessage = (message) => {
 	    sendRuntimeMessage({ source: 'panel', message: { ...message, tabId } });
 	};
-	const notifyPoseChange = (node) => {
+	const notifyPoseChange = (node, frameId) => {
 	    postMessage({
 	        action: 'webxr-pose',
+	        frameId,
 	        position: node.position.toArray([]),
 	        quaternion: node.quaternion.toArray([])
 	    });
 	};
-	const notifyInputPoseChange = (key, node) => {
+	const notifyInputPoseChange = (key, node, frameId) => {
 	    postMessage({
 	        action: 'webxr-input-pose',
+	        frameId,
 	        objectName: OBJECT_NAME[key],
 	        position: node.position.toArray([]),
 	        quaternion: node.quaternion.toArray([])
@@ -28628,14 +28632,14 @@ void main() {
 	        enabled: enabled
 	    });
 	};
-	const notifyPoses = () => {
+	const notifyPoses = (frameId) => {
 	    for (const key in assetNodes) {
 	        if (assetNodes[key]) {
 	            if (key === DEVICE.HEADSET) {
-	                notifyPoseChange(assetNodes[key]);
+	                notifyPoseChange(assetNodes[key], frameId);
 	            }
 	            else {
-	                notifyInputPoseChange(key, assetNodes[key]);
+	                notifyInputPoseChange(key, assetNodes[key], frameId);
 	            }
 	        }
 	    }

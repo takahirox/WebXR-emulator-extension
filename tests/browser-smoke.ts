@@ -321,18 +321,34 @@ try {
     }
   }, frameURLs);
   await eventually(async () => page.frames().filter(frame => frameURLs.includes(frame.url())).length, count => count === 2, 'both frames loaded');
-  for (const frame of page.frames().filter(frame => frame !== page.mainFrame())) {
+  const [firstFrame, secondFrame] = page.frames().filter(frame => frame !== page.mainFrame());
+  const startFrame = async (frame: typeof firstFrame) => {
     await frame.waitForFunction(() => !!(window as unknown as SmokeWindow).smoke);
     assert.equal(await frame.evaluate(() => { const state = (window as unknown as SmokeWindow).smoke.state; return state.synchronousXR && state.synchronousGlobals && state.overridesNativeXR; }), true);
-    await frame.evaluate(() => (window as unknown as SmokeWindow).smoke.start('immersive-vr'));
-    await frame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.frames > 2);
-  }
+    await frame.evaluate(() => {
+      window.addEventListener('device-enter-immersive', () => {
+        window.addEventListener('webxr-pose', () => { document.body.dataset.poseReceived = 'yes'; }, {once: true});
+      }, {once: true});
+      return (window as unknown as SmokeWindow).smoke.start('immersive-vr');
+    });
+    await frame.waitForFunction(() => document.body.dataset.poseReceived && (window as unknown as SmokeWindow).smoke.state.frames > 2);
+  };
+  await startFrame(firstFrame);
+  const firstReplies = await eventually(readStatuses, replies => replies.some(r => r.state.mode && r.frameId), 'first live frame');
+  const firstRoute = firstReplies.reverse().find(r => r.state.mode && r.frameId)!;
+  const move: SessionCommand = {kind: 'pose', target: 'device', pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}};
+  assert.equal(await sendCommand(firstRoute, move), true);
+  await firstFrame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === 0.125);
+  await startFrame(secondFrame);
   const liveFrames = await eventually(readStatuses, replies =>
     new Set(replies.filter(r => r.state.mode && r.frameId !== 0).map(r => r.frameId)).size === 2, 'two live session routes');
-  const route = liveFrames.reverse().find(r => r.state.mode && r.frameId !== 0)!;
-  const move: SessionCommand = {kind: 'pose', target: 'device', pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}};
+  assert.equal(await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]),
+    0.125, 'starting a sibling session preserves the first viewer pose');
+  const route = liveFrames.reverse().find(r => r.state.mode && r.frameId === firstRoute.frameId)!;
   const sibling = liveFrames.find(r => r.state.mode && r.frameId && r.frameId !== route.frameId)!;
   assert.equal(await sendCommand({...route, frameId: sibling.frameId}, move), false, 'wrong document rejected');
+  assert.equal(await sendCommand(route, {kind: 'reset', target: 'device'}), true);
+  await firstFrame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === 0);
   await stopWorker();
   assert.equal(await sendCommand(route, move), true, 'targeted pose wakes worker');
   await eventually(readStatuses, replies => replies.some(r => r.frameId === route.frameId &&

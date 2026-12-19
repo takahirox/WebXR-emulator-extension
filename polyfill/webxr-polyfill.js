@@ -30960,10 +30960,10 @@ void main() {
           return raycaster.intersectObjects(roomMeshes(hall), false).map(hit => ({ ...hit,
               normal: hit.face.normal.clone().applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize() }));
       }
-      load(buffer) {
-          if (this.disposed)
-              return;
-          const generation = ++this.generation;
+      async load(buffer, mode = 'replace') {
+          if (this.disposed || (mode === 'initial' && this.asset))
+              return false;
+          const generation = mode === 'initial' ? this.generation : ++this.generation;
           const loader = new GLTFLoader();
           loader.register(parser => {
               parser.textureLoader = new TextureLoader(parser.options.manager)
@@ -30971,16 +30971,23 @@ void main() {
                   .setRequestHeader(parser.options.requestHeader);
               return { name: 'WEBXR_emulator_image_textures' };
           });
-          loader.parse(new Uint8Array(buffer).slice().buffer, '', gltf => {
-              if (generation !== this.generation)
-                  return releaseHall(gltf.scene);
-              if (this.asset)
-                  releaseHall(this.asset);
-              this.hall = gltf.scene;
-          }, error => {
-              if (generation === this.generation)
-                  console.error(error);
-          });
+          let gltf;
+          try {
+              gltf = await loader.parseAsync(new Uint8Array(buffer).slice().buffer, '');
+          }
+          catch (_a) {
+              return false;
+          }
+          if (!gltf.scene)
+              return false;
+          if (generation !== this.generation || (mode === 'initial' && !roomMeshes(gltf.scene).length)) {
+              releaseHall(gltf.scene);
+              return false;
+          }
+          if (this.asset)
+              releaseHall(this.asset);
+          this.hall = gltf.scene;
+          return true;
       }
       dispose() {
           this.disposed = true;
@@ -31139,6 +31146,20 @@ void main() {
   const DIV_Z_INDEX = '9999';
   const DEFAULT_RESOLUTION = { width: 1024, height: 2048 };
   const DEFAULT_DEVICE_SIZE = { width: 0.05, height: 0.1, depth: 0.005 };
+  const bufferLength$1 = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+  function isRoomBuffer(value) {
+      try {
+          const length = bufferLength$1.call(value);
+          if (length < 20)
+              return false;
+          const header = new DataView(value, 0, 20);
+          return header.getUint32(0, true) === 0x46546c67 && header.getUint32(4, true) === 2 &&
+              header.getUint32(8, true) === length && header.getUint32(16, true) === 0x4e4f534a;
+      }
+      catch (_a) {
+          return false;
+      }
+  }
   class EmulatedXRDevice extends DeviceAdapter {
       constructor(global, config = {}) {
           super(global);
@@ -31807,14 +31828,14 @@ void main() {
           this.global.addEventListener('webxr-stereo-effect', event => {
               this._updateStereoEffect(event.detail.enabled);
           });
-          this.global.addEventListener('webxr-virtual-room-response', event => {
+          this.global.addEventListener('webxr-virtual-room-response', async (event) => {
               var _a, _b, _c;
               const { sessionId, buffer } = (_a = event.detail) !== null && _a !== void 0 ? _a : {};
               if (!this.pendingRoom || sessionId !== this.pendingRoom || ((_b = this.immersiveSession) === null || _b === void 0 ? void 0 : _b.ended) ||
-                  ((_c = this.immersiveSession) === null || _c === void 0 ? void 0 : _c.id) !== sessionId || !(buffer === null || buffer === void 0 ? void 0 : buffer.byteLength))
+                  ((_c = this.immersiveSession) === null || _c === void 0 ? void 0 : _c.id) !== sessionId || !isRoomBuffer(buffer))
                   return;
-              this.pendingRoom = undefined;
-              this.room.load(buffer);
+              if (await this.room.load(buffer, 'initial') && this.pendingRoom === sessionId)
+                  this.pendingRoom = undefined;
           });
       }
   }

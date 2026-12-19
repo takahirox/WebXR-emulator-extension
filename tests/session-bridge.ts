@@ -113,6 +113,16 @@ test('stateless router stamps browser identity and restricts panel actions to th
   assert.deepEqual(deliveries[0], [11, {source: 'background', message}, {frameId: 4}]);
   send({action: 'webxr-stereo-effect', tabId: 11, enabled: true}, panel);
   assert.equal(deliveries[1].length, 2, 'configuration remains tab-wide');
+  for (const action of ['webxr-pose', 'webxr-input-pose']) {
+    const update = {action, tabId: 11, ...pose, objectName: 'rightController'};
+    const before: number = deliveries.length;
+    send({...update, frameId: -1}, panel);
+    assert.equal(deliveries.length, before, 'invalid target must not fall back to a broadcast');
+    send({...update, frameId: 0}, panel);
+    assert.deepEqual(deliveries[before][2], {frameId: 0}, 'startup targets even the top frame explicitly');
+    send(update, panel);
+    assert.equal(deliveries[before + 1].length, 2, 'manual pose changes remain tab-wide');
+  }
   const before = messages.length;
   for (const sender of [panel, {...content, frameId: undefined}, {...content, id: 'other'}]) {
     route({source: 'content', message: status}, sender, () => {});

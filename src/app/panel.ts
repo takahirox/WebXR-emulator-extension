@@ -8,6 +8,7 @@ import ConfigurationManager from '../ConfigurationManager';
 import type { ExtensionMessage, RuntimeMessage } from '../types/contracts';
 import {isDeviceMessage, type HapticState} from '../types/contracts';
 import {SessionBridge} from './session-bridge';
+import {isIndex} from '../types/session-bridge';
 import { fromBackground, sendRuntimeMessage } from '../extension/messaging';
 const tabId = chrome.devtools.inspectedWindow.tabId;
 
@@ -76,13 +77,14 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
       updateHaptics(message, message.frameId ?? 0);
       break;
     case 'device-enter-immersive':
+      if (!isIndex(message.frameId)) return;
       restoringPanel = false;
-      // Preserve the legacy three-pose handshake for newly started sessions.
-      notifyPoses();
+      // Only the entering frame needs the legacy three-pose handshake.
+      notifyPoses(message.frameId);
       break;
     case 'webxr-startup':
       clearHaptics(message.frameId ?? 0);
-      if (!sessions.current) notifyPoses();
+      if (!sessions.current && isIndex(message.frameId)) notifyPoses(message.frameId);
       sessions.refresh();
       break;
     case 'device-pose':
@@ -123,17 +125,19 @@ const postMessage = (message: ExtensionMessage) => {
   sendRuntimeMessage({source: 'panel', message: {...message, tabId}});
 };
 
-const notifyPoseChange = (node: THREE.Object3D) => {
+const notifyPoseChange = (node: THREE.Object3D, frameId?: number) => {
   postMessage({
     action: 'webxr-pose',
+    frameId,
     position: node.position.toArray([]), // @TODO: reuse array
     quaternion: node.quaternion.toArray([]) // @TODO: reuse array
   });
 };
 
-const notifyInputPoseChange = (key: string, node: THREE.Object3D) => {
+const notifyInputPoseChange = (key: string, node: THREE.Object3D, frameId?: number) => {
   postMessage({
     action: 'webxr-input-pose',
+    frameId,
     objectName: OBJECT_NAME[key],
     position: node.position.toArray([]), // @TODO: reuse array
     quaternion: node.quaternion.toArray([]) // @TODO: reuse array
@@ -164,13 +168,13 @@ const notifyStereoEffectChange = (enabled: boolean) => {
   });
 };
 
-const notifyPoses = () => {
+const notifyPoses = (frameId?: number) => {
   for (const key in assetNodes) {
     if (assetNodes[key]) {
       if (key === DEVICE.HEADSET) {
-        notifyPoseChange(assetNodes[key]!);
+        notifyPoseChange(assetNodes[key]!, frameId);
       } else {
-        notifyInputPoseChange(key, assetNodes[key]!);
+        notifyInputPoseChange(key, assetNodes[key]!, frameId);
       }
     }
   }

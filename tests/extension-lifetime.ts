@@ -23,6 +23,8 @@ try {
         const w=window as any, original=w.navigator.xr.requestSession;
         w.navigator.xr.requestSession=function(...args:unknown[]) {return (Reflect.apply(original,this,args) as Promise<any>).then((s:any)=>{w.lifetimeSession=s;return s;});};
       });
+      const pageErrors: string[] = [];
+      page.on('pageerror', error => pageErrors.push(error.message));
       if (deviceKey !== 'Meta Quest 3') {
         // tsx helper for named functions in serialized Playwright callbacks.
         await page.evaluate('globalThis.__name = value => value');
@@ -39,15 +41,29 @@ try {
           await first.end();
           // Replay synchronously during the next request, before the genuine
           // response can resolve. Observe the buffer passed to the loader.
-          window.addEventListener('webxr-virtual-room-request', () => {
+          window.addEventListener('webxr-virtual-room-request', event => {
             window.dispatchEvent(new CustomEvent('webxr-virtual-room-response', {detail: w.lateRoom}));
+            // A matching session ID does not make an object or a corrupt GLB
+            // valid. Neither may consume the request for the packaged room.
+            const corrupt = w.lateRoom.buffer.slice(0);
+            new Uint8Array(corrupt)[20] = 0; // First byte of the JSON chunk.
+            const respond = (buffer: unknown) => {
+              window.dispatchEvent(new CustomEvent('webxr-virtual-room-response', {
+                detail: {sessionId: event.detail.sessionId, buffer}
+              }));
+            };
+            respond({byteLength: 1});
+            respond(new ArrayBuffer(1));
+            respond(corrupt);
+            // Race another bad reply against the genuine asynchronous parse.
+            window.addEventListener('webxr-virtual-room-response', () => respond(corrupt), {once: true});
           }, {once: true});
           const room = first._device.room;
           const load = room.load;
           w.lateLoads = 0;
-          room.load = function(buffer: ArrayBuffer) {
+          room.load = function(buffer: ArrayBuffer, ...args: unknown[]) {
             if (buffer === w.lateRoom?.buffer) w.lateLoads++;
-            return load.call(this, buffer);
+            return load.call(this, buffer, ...args);
           };
         });
         await page.waitForFunction(() => (window as any).lateRoom);
@@ -85,6 +101,7 @@ try {
         assert.equal(result.accepted.observer.position[0], 0);
         assert.deepEqual(result.reset, [0, 1.6, -0.2]);
         await page.waitForFunction(() => (window as any).smoke.state.hits > 0);
+        assert.deepEqual(pageErrors, [], 'malformed room responses do not throw');
       }
       await page.waitForFunction(()=>(window as any).smoke.state.frames>=30);
       const cdp=await context.newCDPSession(page);await cdp.send('ServiceWorker.enable');await cdp.send('ServiceWorker.stopAllWorkers');
