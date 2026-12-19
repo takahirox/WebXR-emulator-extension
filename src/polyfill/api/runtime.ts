@@ -366,8 +366,8 @@ class XRSession extends SessionBase {
   }
   _setVisibility(value: typeof this.visibility) {
     if (this.ended || value === this.visibility) return;
+    this._device.setInputHidden(this._id, value === 'hidden');
     if (value === 'hidden') {
-      this._device.cancelTouch(this._id);
       for (const source of this.inputWrappers.values()) sourceHaptics.get(source)?.cancel();
     }
     this.visibility = value; this._emit(new XRSessionEvent('visibilitychange', {session: this}));
