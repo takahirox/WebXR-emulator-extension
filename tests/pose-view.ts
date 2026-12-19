@@ -132,7 +132,7 @@ export async function poseViewCases(mode: SessionMode) {
     layer=new w.XRWebGLLayer(session,gl,{antialias:false});session.updateRenderState({baseLayer:layer});
     if(session.enabledFeatures.includes('depth-sensing')){
       const roomDeadline=Date.now()+15000;
-      while(!session._device.arScene?.room){if(Date.now()>roomDeadline)throw new Error('virtual room readiness timeout');await next(session,()=>{});}
+      while(!session._device.room.hall){if(Date.now()>roomDeadline)throw new Error('virtual room readiness timeout');await next(session,()=>{});}
     }
     let held: any, oldView: any;
     const getPose=w.XRFrame.prototype.getPose,getViewer=w.XRFrame.prototype.getViewerPose,getViewport=w.XRWebGLLayer.prototype.getViewport;

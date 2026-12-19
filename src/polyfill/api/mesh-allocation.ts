@@ -1,7 +1,7 @@
 import {XRSpace} from './geometry';
 import type {XRSession} from './runtime';
 import type {XRMesh, XRMeshSet} from './environment';
-import {roomSurfaces, type Surface} from './room-surfaces';
+import type {Surface} from './room-surfaces';
 import type {mat4} from 'gl-matrix';
 
 /** Share mesh brands and tracking, keeping allocation functions in this
@@ -47,7 +47,7 @@ export function createMeshAllocations(sessions: WeakSet<object>) {
       state.indices = new Uint32Array([0, 1, 2]);
       state.changed = time;
     }
-    state.matrix = surface.matrix;
+    state.matrix = new Float32Array(surface.matrix);
   }
 
   // Only this tracker invokes the private allocation functions. Its API reads
@@ -60,12 +60,12 @@ export function createMeshAllocations(sessions: WeakSet<object>) {
     }
     update(time: number) {
       const {session, meshes, meshPrototype} = trackers.get(this)!;
-      const surfaces = roomSurfaces(session._device.arScene?.room ?? null);
+      const surfaces = !session.ended && session.enabledFeatures.includes('mesh-detection') ? session._device.roomFrame?.meshes ?? [] : [];
       const keys = new Set(surfaces.map(surface => surface.key));
       for (const [key, mesh] of meshes) if (!keys.has(key)) {
         meshTracking.get(mesh)!.matrix = null; meshes.delete(key);
       }
-      if (session.enabledFeatures.includes('mesh-detection')) for (const surface of surfaces) {
+      for (const surface of surfaces) {
         let mesh = meshes.get(surface.key);
         if (!mesh) meshes.set(surface.key, mesh = allocateMesh(session, meshPrototype));
         updateMesh(mesh, surface, time);

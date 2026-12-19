@@ -1074,6 +1074,2165 @@ function WebXRPolyfillInjection() {
       });
   }
 
+  function createMeshAllocations(sessions) {
+      const meshes = new WeakMap();
+      const sets = new WeakMap();
+      const meshBindings = Object.freeze({
+          meshes: Object.freeze({ get: (value) => meshes.get(value) }),
+          sets: Object.freeze({ get: (value) => sets.get(value) })
+      });
+      const meshTracking = new WeakMap();
+      function allocateMesh(session, prototype) {
+          const state = { matrix: null, vertices: new Float32Array(), indices: new Uint32Array(), changed: 0 };
+          const space = new XRSpace(session, () => session.ended ? null : state.matrix);
+          const mesh = Object.create(prototype);
+          meshes.set(mesh, Object.freeze({ space,
+              vertices: () => new Float32Array(state.vertices),
+              indices: () => new Uint32Array(state.indices), changed: () => state.changed }));
+          meshTracking.set(mesh, state);
+          return mesh;
+      }
+      function allocateSet(values, prototype) {
+          const set = new Set(values);
+          const collection = Object.create(prototype);
+          sets.set(collection, Object.freeze({ size: set.size, has: (value) => set.has(value),
+              values: () => set.values(), entries: () => set.entries() }));
+          return collection;
+      }
+      function updateMesh(mesh, surface, time) {
+          const state = meshTracking.get(mesh);
+          const vertices = new Float32Array(surface.vertices);
+          if (state.vertices.length !== vertices.length || vertices.some((v, i) => Math.abs(v - state.vertices[i]) > 1e-5)) {
+              state.vertices = vertices;
+              state.indices = new Uint32Array([0, 1, 2]);
+              state.changed = time;
+          }
+          state.matrix = new Float32Array(surface.matrix);
+      }
+      const trackers = new WeakMap();
+      class MeshTracker {
+          constructor(session, meshPrototype, setPrototype) {
+              if (!sessions.has(session))
+                  throw new TypeError('Expected XRSession.');
+              trackers.set(this, { session, meshes: new Map(), meshPrototype, setPrototype });
+          }
+          update(time) {
+              var _a, _b;
+              const { session, meshes, meshPrototype } = trackers.get(this);
+              const surfaces = !session.ended && session.enabledFeatures.includes('mesh-detection') ? (_b = (_a = session._device.roomFrame) === null || _a === void 0 ? void 0 : _a.meshes) !== null && _b !== void 0 ? _b : [] : [];
+              const keys = new Set(surfaces.map(surface => surface.key));
+              for (const [key, mesh] of meshes)
+                  if (!keys.has(key)) {
+                      meshTracking.get(mesh).matrix = null;
+                      meshes.delete(key);
+                  }
+              for (const surface of surfaces) {
+                  let mesh = meshes.get(surface.key);
+                  if (!mesh)
+                      meshes.set(surface.key, mesh = allocateMesh(session, meshPrototype));
+                  updateMesh(mesh, surface, time);
+              }
+          }
+          snapshot() {
+              const { meshes, setPrototype } = trackers.get(this);
+              return allocateSet(meshes.values(), setPrototype);
+          }
+          clear() {
+              const { meshes } = trackers.get(this);
+              for (const mesh of meshes.values())
+                  meshTracking.get(mesh).matrix = null;
+              meshes.clear();
+          }
+      }
+      Object.freeze(MeshTracker.prototype);
+      Object.freeze(MeshTracker);
+      return Object.freeze({ MeshTracker, ...meshBindings });
+  }
+
+  function createPlaneAllocations(sessions) {
+      const tracking = new WeakMap();
+      const planes = new WeakMap();
+      const sets = new WeakMap();
+      function allocatePlane(session, prototype) {
+          const state = { space: null, polygon: Object.freeze([]),
+              orientation: null, changed: 0, matrix: null, signature: [] };
+          state.space = new XRSpace(session, () => session.ended || !state.matrix ? null : clone$1(state.matrix));
+          const plane = Object.create(prototype);
+          tracking.set(plane, state);
+          planes.set(plane, Object.freeze({ space: state.space,
+              get polygon() { return state.polygon; }, get orientation() { return state.orientation; },
+              get changed() { return state.changed; } }));
+          return plane;
+      }
+      function allocateSet(values, prototype) {
+          const set = new Set(values), collection = Object.create(prototype);
+          sets.set(collection, Object.freeze({ size: set.size, has: (value) => set.has(value),
+              values: () => set.values(), entries: () => set.entries() }));
+          return collection;
+      }
+      function updatePlane(plane, surface, time) {
+          const state = tracking.get(plane);
+          if (state.signature.length !== surface.vertices.length || surface.vertices.some((v, i) => Math.abs(v - state.signature[i]) > 1e-5) || state.orientation !== surface.orientation) {
+              state.changed = time;
+              state.signature = surface.vertices.slice();
+              state.polygon = Object.freeze(Array.from({ length: surface.vertices.length / 3 }, (_, i) => Object.freeze(new DOMPointReadOnly(surface.vertices[i * 3], 0, surface.vertices[i * 3 + 2], 1))));
+          }
+          state.orientation = surface.orientation;
+          state.matrix = new Float32Array(surface.matrix);
+      }
+      const trackers = new WeakMap();
+      class PlaneTracker {
+          constructor(session, planePrototype, setPrototype) {
+              if (!sessions.has(session))
+                  throw new TypeError('Expected XRSession.');
+              trackers.set(this, { session, planes: new Map(), planePrototype, setPrototype });
+          }
+          update(time) {
+              var _a, _b;
+              if (!Number.isFinite(time))
+                  throw new TypeError('Expected finite frame time.');
+              const { session, planes, planePrototype } = trackers.get(this);
+              const surfaces = !session.ended && session.enabledFeatures.includes('plane-detection') ? (_b = (_a = session._device.roomFrame) === null || _a === void 0 ? void 0 : _a.planes) !== null && _b !== void 0 ? _b : [] : [];
+              const keys = new Set(surfaces.map(surface => surface.key));
+              for (const [key, plane] of planes)
+                  if (!keys.has(key)) {
+                      tracking.get(plane).matrix = null;
+                      planes.delete(key);
+                  }
+              for (const surface of surfaces) {
+                  let plane = planes.get(surface.key);
+                  if (!plane)
+                      planes.set(surface.key, plane = allocatePlane(session, planePrototype));
+                  updatePlane(plane, surface, time);
+              }
+          }
+          snapshot() {
+              const { planes, setPrototype } = trackers.get(this);
+              return allocateSet(planes.values(), setPrototype);
+          }
+          clear() {
+              const { planes } = trackers.get(this);
+              for (const plane of planes.values())
+                  tracking.get(plane).matrix = null;
+              planes.clear();
+          }
+      }
+      Object.freeze(PlaneTracker.prototype);
+      Object.freeze(PlaneTracker);
+      return Object.freeze({ PlaneTracker,
+          planes: Object.freeze({ get: (value) => planes.get(value) }),
+          sets: Object.freeze({ get: (value) => sets.get(value) }) });
+  }
+
+  function createHitTestAllocations(brands) {
+      const rays = new WeakMap();
+      const hitSources = new WeakMap();
+      const transientHitSources = new WeakMap();
+      const hitResults = new WeakMap();
+      const transientHitResults = new WeakMap();
+      function sourceRecord(session, options, extra, membership, source) {
+          const offsetRay = options.offsetRay;
+          if (!brands.sessions.has(session) || !rays.has(offsetRay))
+              throw new TypeError('Expected session and ray.');
+          const entityTypes = Object.freeze([...options.entityTypes]);
+          if (entityTypes.some(type => !['plane', 'mesh', 'point'].includes(type)))
+              throw new TypeError('Invalid entity type.');
+          return Object.freeze({ ...extra, session, offsetRay, entityTypes,
+              get active() { return membership.has(source); } });
+      }
+      class RayAllocation {
+          constructor(p, d) {
+              p = { x: +p.x, y: +p.y, z: +p.z, w: +p.w };
+              d = { x: +d.x, y: +d.y, z: +d.z, w: +d.w };
+              if (p.w !== 1 || d.w !== 0 || ![d.x, d.y, d.z].every(Number.isFinite) || (d.x === 0 && d.y === 0 && d.z === 0))
+                  throw new TypeError('Invalid ray.');
+              const scale = Math.max(Math.abs(d.x), Math.abs(d.y), Math.abs(d.z));
+              const length = Math.hypot(d.x / scale, d.y / scale, d.z / scale);
+              d.x = d.x / scale / length;
+              d.y = d.y / scale / length;
+              d.z = d.z / scale / length;
+              const origin = Object.freeze(new DOMPointReadOnly(p.x, p.y, p.z, p.w));
+              const direction = Object.freeze(new DOMPointReadOnly(d.x, d.y, d.z, d.w));
+              let matrix;
+              rays.set(this, Object.freeze({ origin, direction, matrix: () => {
+                      if (!matrix || matrix.buffer.byteLength === 0) {
+                          const rotation = create$3();
+                          const sine = Math.hypot(d.x, d.y);
+                          if (sine > 0) {
+                              fromRotation(rotation, Math.atan2(sine, -d.z), [d.y / sine, -d.x / sine, 0]);
+                          }
+                          else if (d.z > 0)
+                              fromRotation(rotation, Math.PI, [1, 0, 0]);
+                          rotation[12] = p.x;
+                          rotation[13] = p.y;
+                          rotation[14] = p.z;
+                          matrix = new Float32Array(rotation);
+                      }
+                      return matrix;
+                  } }));
+          }
+      }
+      class HitSourceAllocation {
+          constructor(session, options) {
+              const space = options.space;
+              if (!brands.spaces.has(space))
+                  throw new TypeError('Expected XRSpace.');
+              hitSources.set(this, sourceRecord(session, options, { space }, session._hitSources, this));
+          }
+      }
+      class TransientHitSourceAllocation {
+          constructor(session, options) {
+              const profile = `${options.profile}`;
+              transientHitSources.set(this, sourceRecord(session, options, { profile }, session._transientSources, this));
+          }
+      }
+      class HitResultAllocation {
+          constructor(frame, transform) {
+              if (!brands.frames.has(frame) || !brands.transforms.has(transform))
+                  throw new TypeError('Expected frame and transform.');
+              hitResults.set(this, Object.freeze({ frame, transform }));
+          }
+      }
+      class TransientHitResultAllocation {
+          constructor(frame, results, inputSource) {
+              if (!brands.frames.has(frame) || !brands.inputSources.has(inputSource))
+                  throw new TypeError('Expected frame and input source.');
+              const snapshot = [...results];
+              if (snapshot.some(result => { var _a; return ((_a = hitResults.get(result)) === null || _a === void 0 ? void 0 : _a.frame) !== frame; }))
+                  throw new TypeError('Expected frame hit results.');
+              transientHitResults.set(this, Object.freeze({ inputSource, results: Object.freeze(snapshot) }));
+          }
+      }
+      function reader(map) {
+          return Object.freeze({ get: (value) => map.get(value), has: (value) => map.has(value) });
+      }
+      for (const C of [RayAllocation, HitSourceAllocation, TransientHitSourceAllocation, HitResultAllocation, TransientHitResultAllocation]) {
+          Object.freeze(C.prototype);
+          Object.freeze(C);
+      }
+      return Object.freeze({ RayAllocation, HitSourceAllocation, TransientHitSourceAllocation, HitResultAllocation, TransientHitResultAllocation,
+          rays: reader(rays), hitSources: reader(hitSources), transientHitSources: reader(transientHitSources),
+          hitResults: reader(hitResults), transientHitResults: reader(transientHitResults) });
+  }
+
+  const jointNames = Object.freeze(['wrist', 'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip',
+      ...['index-finger', 'middle-finger', 'ring-finger', 'pinky-finger'].flatMap(finger => ['metacarpal', 'phalanx-proximal', 'phalanx-intermediate', 'phalanx-distal', 'tip'].map(bone => `${finger}-${bone}`))]);
+  function createHandAllocations(inputs, poseValues) {
+      const frames = new WeakMap();
+      const hands = new WeakMap();
+      const joints = new WeakMap();
+      const poses = new WeakMap();
+      const iterators = new WeakMap();
+      const sourceHands = new WeakMap();
+      const backends = new WeakMap(), trackers = new WeakMap();
+      function allocateHand(backend, source, controller) {
+          const { session } = backend;
+          const collection = new Map();
+          const hand = Object.create(backend.hand);
+          for (const [index, name] of jointNames.entries()) {
+              const radius = Math.fround(index === 0 ? 0.018 : name.endsWith('tip') ? 0.007 : 0.009);
+              const update = () => {
+                  if (session.ended || !Array.from(session.inputSources).includes(source))
+                      return null;
+                  const gamepad = session._device.gamepads[controller];
+                  if (!gamepad)
+                      return null;
+                  const matrix = fromRotationTranslation(create$3(), gamepad.pose.orientation, gamepad.pose.position);
+                  if (index === 0)
+                      return matrix;
+                  const finger = index <= 4 ? 0 : 1 + Math.floor((index - 5) / 5);
+                  const joint = index <= 4 ? index : 1 + (index - 5) % 5;
+                  const side = gamepad.hand === 'left' ? -1 : 1, curled = gamepad.buttons[0].pressed;
+                  const position = (bone) => fromValues((finger - 2) * 0.019 * side, curled ? -bone * 0.009 : 0, -0.025 - bone * (curled ? 0.008 : 0.025));
+                  const origin = position(joint);
+                  const target = name.endsWith('tip') ? add$1(create$2(), origin, subtract(create$2(), origin, position(joint - 1))) : position(joint + 1);
+                  return multiply(matrix, matrix, targetTo(create$3(), origin, target, [0, 1, 0]));
+              };
+              const space = new XRSpace(session, update);
+              Reflect.deleteProperty(space, 'matrixProvider');
+              Object.defineProperty(space, '_session', { value: session, configurable: false, writable: false });
+              Object.setPrototypeOf(space, backend.joint);
+              joints.set(space, Object.freeze({ name, radius, session, update }));
+              collection.set(name, space);
+          }
+          hands.set(hand, Object.freeze({ size: collection.size, get: (name) => collection.get(name),
+              keys: () => collection.keys(), values: () => collection.values(), entries: () => collection.entries() }));
+          sourceHands.set(source, hand);
+          return hand;
+      }
+      class HandTracker {
+          constructor(session, hand, joint, pose) {
+              const backend = backends.get(session);
+              if (!backend)
+                  throw new TypeError('Expected allocated hand backend.');
+              trackers.set(this, backend);
+          }
+          hand(source, raw) {
+              const backend = trackers.get(this);
+              if (!backend || !inputs.has(source))
+                  throw new TypeError('Expected XRInputSource.');
+              const existing = sourceHands.get(source);
+              if (existing) {
+                  if (joints.get(hands.get(existing).get('wrist')).session !== backend.session)
+                      invalidState('Foreign hand source.');
+                  return existing;
+              }
+              return invalidState('Source has no allocated hand.');
+          }
+      }
+      function pose(frame, joint, base) {
+          const state = frames.get(frame), metadata = joints.get(joint);
+          if (!state || !metadata)
+              throw new TypeError('Expected frame and joint.');
+          frame._assertActive();
+          state.session._owns(joint);
+          state.session._owns(base);
+          if (!metadata.update())
+              return null;
+          const relative = relativePose(joint, base);
+          if (!relative)
+              return null;
+          const geometry = state.pose(relative.matrix, relative.emulated);
+          const result = Object.create(backends.get(state.session).pose);
+          poseValues.set(result, { transform: geometry.transform, emulatedPosition: geometry.emulatedPosition });
+          poses.set(result, metadata.radius);
+          return result;
+      }
+      Object.freeze(HandTracker.prototype);
+      Object.freeze(HandTracker);
+      const bindings = Object.freeze({ HandTracker, pose,
+          iterator: (hand, kind, prototype) => {
+              const state = hands.get(hand);
+              if (!state)
+                  throw new TypeError('Expected XRHand.');
+              const iterator = Object.create(prototype);
+              iterators.set(iterator, state[kind]());
+              return iterator;
+          },
+          next: (value) => {
+              const iterator = iterators.get(value);
+              if (!iterator)
+                  throw new TypeError('Expected XRHand Iterator.');
+              return iterator.next();
+          },
+          sources: Object.freeze({ get: (value) => sourceHands.get(value) }),
+          hands: Object.freeze({ get: (value) => hands.get(value) }),
+          joints: Object.freeze({ get: (value) => joints.get(value), has: (value) => joints.has(value) }),
+          poses: Object.freeze({ get: (value) => poses.get(value) }) });
+      const initialize = (session, hand, joint, pose) => {
+          if (backends.has(session))
+              throw new TypeError('Hand backend already allocated.');
+          const backend = { session, hand, joint, pose };
+          backends.set(session, backend);
+          return { hand: (source, controller) => { var _a; return (_a = sourceHands.get(source)) !== null && _a !== void 0 ? _a : allocateHand(backend, source, controller); },
+              frame: (frame, pose) => { frames.set(frame, { session, pose }); } };
+      };
+      return { bindings, initialize };
+  }
+
+  let initializeHandBackend;
+  function createBrands() {
+      const frames = new WeakSet(), spaces = new WeakSet();
+      const sessions = new WeakSet(), inputSources = new WeakSet();
+      class SessionObject extends EventTarget {
+          constructor() { super(); sessions.add(this); }
+      }
+      class InputSourceObject {
+          constructor() { inputSources.add(this); }
+      }
+      class FrameObject {
+          constructor() { frames.add(this); }
+      }
+      class SpaceObject extends EventTarget {
+          constructor() { super(); spaces.add(this); }
+      }
+      Object.freeze(FrameObject.prototype);
+      Object.freeze(FrameObject);
+      Object.freeze(SpaceObject.prototype);
+      Object.freeze(SpaceObject);
+      Object.freeze(SessionObject.prototype);
+      Object.freeze(SessionObject);
+      Object.freeze(InputSourceObject.prototype);
+      Object.freeze(InputSourceObject);
+      const transforms = new WeakMap();
+      const hitTestAllocations = createHitTestAllocations({ sessions, spaces, frames, inputSources, transforms });
+      const planeAllocations = createPlaneAllocations(sessions);
+      const frameValues = new WeakMap();
+      const poseValues = new WeakMap();
+      const { bindings: handAllocations, initialize } = createHandAllocations(inputSources, poseValues);
+      initializeHandBackend = initialize;
+      return Object.freeze({ FrameObject, SpaceObject, SessionObject, InputSourceObject,
+          handAllocations,
+          layerAllocations: createLayerAllocations(sessions),
+          meshAllocations: createMeshAllocations(sessions),
+          planeAllocations,
+          planeValues: planeAllocations.planes,
+          planeSets: planeAllocations.sets,
+          roomCaptures: new WeakMap(),
+          hitTestAllocations,
+          rays: hitTestAllocations.rays,
+          hitSources: hitTestAllocations.hitSources,
+          transientHitSources: hitTestAllocations.transientHitSources,
+          hitResults: hitTestAllocations.hitResults,
+          transientHitResults: hitTestAllocations.transientHitResults,
+          transforms,
+          referenceOffsets: new WeakMap(),
+          referenceSpaceRequests: new WeakMap(),
+          frameValues,
+          viewerPoses: new WeakMap(),
+          poses: poseValues,
+          viewerViews: new WeakMap(),
+          views: new WeakMap(),
+          viewGeometry: new WeakMap(),
+          depthGeometry: new WeakSet(),
+          spaceRelations: new WeakMap(),
+          trackingOrigins: new WeakMap(),
+          bindingSubImages: new WeakMap(),
+          viewports: new WeakMap(),
+          layerViewports: new WeakMap(),
+          eventSessions: new WeakMap(),
+          eventInputs: new WeakMap(),
+          eventChanges: new WeakMap(),
+          eventHandlers: new WeakMap(),
+          sessions: Object.freeze({ has: (value) => sessions.has(value) }),
+          inputSources: Object.freeze({ has: (value) => inputSources.has(value) }),
+          frames: Object.freeze({ has: (value) => frames.has(value) }),
+          spaces: Object.freeze({ has: (value) => spaces.has(value) }),
+          joints: handAllocations.joints, });
+  }
+  const key = Symbol.for('WebXR-emulator.interface-brands');
+  let host = globalThis;
+  if (typeof window !== 'undefined') {
+      const pending = [window], visited = new Set();
+      while (pending.length) {
+          const candidate = pending.pop();
+          if (visited.has(candidate))
+              continue;
+          visited.add(candidate);
+          try {
+              void candidate.document;
+              host = candidate;
+              if (Object.prototype.hasOwnProperty.call(candidate, key))
+                  break;
+          }
+          catch ( _a) {  }
+          try {
+              if (candidate.opener)
+                  pending.push(candidate.opener);
+          }
+          catch ( _b) {  }
+          try {
+              pending.push(candidate.parent);
+          }
+          catch ( _c) {  }
+      }
+  }
+  const shared = host;
+  if (!Object.prototype.hasOwnProperty.call(shared, key)) {
+      Object.defineProperty(shared, key, { value: createBrands() });
+  }
+  const interfaceBrands = shared[key];
+  const brandHost = host;
+  const layerBrands = interfaceBrands.layerAllocations;
+
+  const sessionObjects = interfaceBrands.sessions;
+  const frameObjects = interfaceBrands.frames;
+  const spaceObjects = interfaceBrands.spaces;
+  const compatibleContexts = new WeakSet();
+  const invalidState = (message) => { throw new DOMException(message, 'InvalidStateError'); };
+  const unsupported = (message) => { throw new DOMException(message, 'NotSupportedError'); };
+  function convertPoint(value) {
+      const empty = value === null || value === undefined;
+      if (!empty && Object(value) !== value)
+          throw new TypeError('Expected DOMPointInit.');
+      const result = { w: 1, x: 0, y: 0, z: 0 };
+      for (const key of ['w', 'x', 'y', 'z']) {
+          const component = empty ? undefined : value[key];
+          if (component !== undefined)
+              result[key] = +component;
+      }
+      return [result.x, result.y, result.z, result.w];
+  }
+  function transformState(value) {
+      const state = interfaceBrands.transforms.get(value);
+      if (!state)
+          throw new TypeError('Expected XRRigidTransform.');
+      return state;
+  }
+  const transformObjects = Object.freeze({ has: (value) => interfaceBrands.transforms.has(value) });
+  const transformMatrix = (value) => transformState(value).geometry;
+  class XRRigidTransform {
+      constructor(position = {}, orientation = {}) {
+          const p = convertPoint(position), q = convertPoint(orientation);
+          if (p[3] !== 1)
+              throw new TypeError('Position w must equal 1.');
+          if (![...p, ...q].every(Number.isFinite))
+              throw new TypeError('Transform components must be finite.');
+          const transform = rigidTransform(p, q);
+          if (!transform)
+              throw new DOMException('Orientation cannot be normalized.', 'InvalidStateError');
+          const { matrix: geometry, rotation } = transform;
+          let matrix, inverse;
+          interfaceBrands.transforms.set(this, {
+              position: new DOMPointReadOnly(...p), orientation: new DOMPointReadOnly(...rotation), geometry,
+              matrix: () => {
+                  if (!matrix || matrix.buffer.byteLength === 0)
+                      matrix = new Float32Array(geometry);
+                  return matrix;
+              },
+              inverse: () => {
+                  if (!inverse) {
+                      inverse = XRRigidTransform._fromMatrix(inverseRigidTransform(geometry));
+                      interfaceBrands.transforms.get(inverse).inverse = () => this;
+                  }
+                  return inverse;
+              },
+          });
+      }
+      static _fromMatrix(matrix) {
+          const { position: p, rotation: q } = transformComponents(matrix);
+          return new XRRigidTransform({ x: p[0], y: p[1], z: p[2] }, { x: q[0], y: q[1], z: q[2], w: q[3] });
+      }
+      get position() { return transformState(this).position; }
+      get orientation() { return transformState(this).orientation; }
+      get matrix() { return transformState(this).matrix(); }
+      get inverse() { return transformState(this).inverse(); }
+  }
+  for (const name of ['position', 'orientation', 'matrix', 'inverse']) {
+      Object.defineProperty(XRRigidTransform.prototype, name, { ...Object.getOwnPropertyDescriptor(XRRigidTransform.prototype, name), enumerable: true });
+  }
+  function initializeSpaceRelation(space, origin, offset) {
+      let tracking = interfaceBrands.trackingOrigins.get(origin);
+      if (!tracking) {
+          tracking = { emulatedPosition: false };
+          interfaceBrands.trackingOrigins.set(origin, tracking);
+      }
+      interfaceBrands.spaceRelations.set(space, { origin, offset, tracking });
+  }
+  class XRSpace extends interfaceBrands.SpaceObject {
+      get _emulatedPosition() { return interfaceBrands.spaceRelations.get(this).tracking.emulatedPosition; }
+      set _emulatedPosition(value) { interfaceBrands.spaceRelations.get(this).tracking.emulatedPosition = value; }
+      constructor(_session, matrixProvider) {
+          super();
+          this._session = _session;
+          this.matrixProvider = matrixProvider;
+          this._baseMatrix = null;
+          initializeSpaceRelation(this, matrixProvider, create$3());
+      }
+      get _inverseBaseMatrix() { return this._baseMatrix && inverseMatrix(this._baseMatrix); }
+      _update() { this._baseMatrix = this.matrixProvider(); return this._baseMatrix; }
+      _adjustForOriginOffset(_matrix) { }
+  }
+  Object.setPrototypeOf(XRSpace.prototype, EventTarget.prototype);
+  class XRReferenceSpace extends XRSpace {
+      constructor(session, _type, nativeMatrix, offset = create$3()) {
+          super(session, () => {
+              const matrix = nativeMatrix();
+              return matrix && applyOffset(matrix, offset);
+          });
+          this._type = _type;
+          this.nativeMatrix = nativeMatrix;
+          this.offset = offset;
+          this.onreset = null;
+          initializeSpaceRelation(this, nativeMatrix, offset);
+          const allocate = this.createOffsetSpace.bind(this);
+          interfaceBrands.referenceOffsets.set(this, transform => allocate(applyOffset(offset, transform)));
+      }
+      getOffsetReferenceSpace(transform) {
+          const allocate = interfaceBrands.referenceOffsets.get(this);
+          if (!allocate)
+              throw new TypeError('Expected XRReferenceSpace.');
+          return allocate(transformMatrix(transform));
+      }
+      createOffsetSpace(offset) {
+          return new XRReferenceSpace(this._session, this._type, this.nativeMatrix, offset);
+      }
+  }
+  Object.defineProperty(XRReferenceSpace.prototype, 'getOffsetReferenceSpace', { enumerable: true });
+  class XRBoundedReferenceSpace extends XRReferenceSpace {
+      constructor(session, nativeMatrix, nativeBounds, offset = create$3()) {
+          super(session, 'bounded-floor', nativeMatrix, offset);
+          this.nativeBounds = nativeBounds;
+          const bounds = offsetBounds(nativeBounds, offset);
+          this.boundsValue = Object.freeze(bounds.map(p => Object.freeze(new DOMPointReadOnly(p[0], p[1], p[2], 1))));
+      }
+      get boundsGeometry() { return this.boundsValue; }
+      getOffsetReferenceSpace(transform) {
+          return super.getOffsetReferenceSpace(transform);
+      }
+      createOffsetSpace(offset) {
+          return new XRBoundedReferenceSpace(this._session, this.nativeMatrix, this.nativeBounds, offset);
+      }
+  }
+  const geometryAllocation = Symbol('geometry allocation');
+  function requireGeometryAllocation(token) {
+      if (token !== geometryAllocation)
+          throw new TypeError('Illegal constructor.');
+  }
+  function poseState(value) {
+      const state = interfaceBrands.poses.get(value);
+      if (!state)
+          throw new TypeError('Expected XRPose.');
+      return state;
+  }
+  function relativePose(space, base) {
+      const source = interfaceBrands.spaceRelations.get(space), target = interfaceBrands.spaceRelations.get(base);
+      if (source.origin === target.origin) {
+          const matrix = relativeTransform(source.offset, target.offset);
+          return matrix && { matrix, emulated: false };
+      }
+      const world = space._update(), baseWorld = base._update();
+      const matrix = world && baseWorld && relativeTransform(world, baseWorld);
+      return matrix && { matrix, emulated: source.tracking.emulatedPosition || target.tracking.emulatedPosition };
+  }
+  class XRPose {
+      constructor(transform, emulatedPosition, token) {
+          requireGeometryAllocation(token);
+          interfaceBrands.poses.set(this, { transform, emulatedPosition });
+      }
+      get transform() { return poseState(this).transform; }
+      get emulatedPosition() { return poseState(this).emulatedPosition; }
+      get linearVelocity() { poseState(this); return null; }
+      get angularVelocity() { poseState(this); return null; }
+  }
+  class XRViewerPose extends XRPose {
+      constructor(transform, views, emulatedPosition, token) {
+          super(transform, emulatedPosition, token);
+          interfaceBrands.viewerViews.set(this, Object.freeze([...views]));
+      }
+      get views() {
+          const views = interfaceBrands.viewerViews.get(this);
+          if (!views)
+              throw new TypeError('Expected XRViewerPose.');
+          return views;
+      }
+  }
+  function viewportState(value) {
+      const state = interfaceBrands.viewports.get(value);
+      if (!state)
+          throw new TypeError('Expected XRViewport.');
+      return state;
+  }
+  class XRViewport {
+      constructor(x, y, width, height, token) {
+          requireGeometryAllocation(token);
+          interfaceBrands.viewports.set(this, { x, y, width, height });
+      }
+      get x() { return viewportState(this).x; }
+      get y() { return viewportState(this).y; }
+      get width() { return viewportState(this).width; }
+      get height() { return viewportState(this).height; }
+  }
+  function initializeViewGeometry(value, transform, projection) {
+      const geometry = Array.from(projection);
+      let array;
+      interfaceBrands.viewGeometry.set(value, { transform, projection: geometry, array: () => {
+              if (!array || array.buffer.byteLength === 0)
+                  array = new Float32Array(geometry);
+              return array;
+          } });
+  }
+  function installViewGeometry(prototype, has) {
+      for (const name of ['transform', 'projectionMatrix']) {
+          Object.defineProperty(prototype, name, { enumerable: true, configurable: true, get() {
+                  if (!has(this))
+                      throw new TypeError('Expected a view geometry receiver.');
+                  const state = interfaceBrands.viewGeometry.get(this);
+                  return name === 'transform' ? state.transform : state.array();
+              } });
+      }
+  }
+  const projectionData = (value) => {
+      const state = interfaceBrands.viewGeometry.get(value);
+      if (!state)
+          throw new TypeError('Expected view geometry.');
+      return state.projection;
+  };
+  function viewState(value) {
+      const state = interfaceBrands.views.get(value);
+      if (!state)
+          throw new TypeError('Expected XRView.');
+      return state;
+  }
+  class XRView {
+      constructor(frame, eye, transform, projection, world, index, token) {
+          requireGeometryAllocation(token);
+          interfaceBrands.views.set(this, { frame, eye, index, world });
+          initializeViewGeometry(this, transform, projection);
+      }
+      get eye() { return viewState(this).eye; }
+      get index() { return viewState(this).index; }
+      get recommendedViewportScale() { viewState(this); return null; }
+      get isFirstPersonObserver() { viewState(this); return false; }
+      get _frame() { return viewState(this).frame; }
+      get _worldMatrix() { return viewState(this).world; }
+      requestViewportScale(scale) {
+          viewState(this);
+          if (arguments.length < 1)
+              throw new TypeError('Expected scale.');
+          if (scale !== null && scale !== undefined && !Number.isFinite(+scale))
+              throw new TypeError('Expected a finite double.');
+      }
+  }
+  installViewGeometry(XRView.prototype, value => interfaceBrands.views.has(value));
+  function enumerableMembers(prototype, names) {
+      for (const name of names)
+          Object.defineProperty(prototype, name, { ...Object.getOwnPropertyDescriptor(prototype, name), enumerable: true });
+  }
+  enumerableMembers(XRPose.prototype, ['transform', 'emulatedPosition', 'linearVelocity', 'angularVelocity']);
+  enumerableMembers(XRViewerPose.prototype, ['views']);
+  enumerableMembers(XRViewport.prototype, ['x', 'y', 'width', 'height']);
+  enumerableMembers(XRView.prototype, ['eye', 'index', 'recommendedViewportScale', 'isFirstPersonObserver', 'requestViewportScale']);
+
+  var geometry = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    XRBoundedReferenceSpace: XRBoundedReferenceSpace,
+    XRPose: XRPose,
+    XRReferenceSpace: XRReferenceSpace,
+    XRRigidTransform: XRRigidTransform,
+    XRSpace: XRSpace,
+    XRView: XRView,
+    XRViewerPose: XRViewerPose,
+    XRViewport: XRViewport,
+    compatibleContexts: compatibleContexts,
+    enumerableMembers: enumerableMembers,
+    frameObjects: frameObjects,
+    geometryAllocation: geometryAllocation,
+    initializeViewGeometry: initializeViewGeometry,
+    installViewGeometry: installViewGeometry,
+    invalidState: invalidState,
+    projectionData: projectionData,
+    relativePose: relativePose,
+    requireGeometryAllocation: requireGeometryAllocation,
+    sessionObjects: sessionObjects,
+    spaceObjects: spaceObjects,
+    transformMatrix: transformMatrix,
+    transformObjects: transformObjects,
+    unsupported: unsupported,
+    viewState: viewState
+  });
+
+  function installWebGLCompatibility() {
+      for (const Context of [globalThis.WebGLRenderingContext, globalThis.WebGL2RenderingContext]) {
+          if (!Context)
+              continue;
+          installOpaqueFramebufferGuards(Context);
+          Context.prototype.makeXRCompatible = function () {
+              if (this.isContextLost())
+                  return Promise.reject(new DOMException('WebGL context is lost.', 'InvalidStateError'));
+              compatibleContexts.add(this);
+              return Promise.resolve();
+          };
+      }
+      const patchCanvas = (prototype) => {
+          const original = prototype.getContext;
+          Object.defineProperty(prototype, 'getContext', { configurable: true, writable: true,
+              value(type, options) {
+                  const webgl = type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl';
+                  const requested = webgl && !!(options === null || options === void 0 ? void 0 : options.xrCompatible);
+                  const context = original.call(this, type, requested ? { ...options, xrCompatible: false } : options);
+                  if (requested && (context instanceof WebGLRenderingContext || (typeof WebGL2RenderingContext !== 'undefined' && context instanceof WebGL2RenderingContext)))
+                      compatibleContexts.add(context);
+                  return context;
+              },
+          });
+      };
+      patchCanvas(HTMLCanvasElement.prototype);
+      if (typeof OffscreenCanvas !== 'undefined')
+          patchCanvas(OffscreenCanvas.prototype);
+  }
+
+  function convertWebGLLayerOptions(value) {
+      if (value != null && typeof value !== 'object' && typeof value !== 'function')
+          throw new TypeError('Expected XRWebGLLayerInit dictionary.');
+      const dictionary = (value !== null && value !== void 0 ? value : {});
+      const result = {};
+      for (const key of ['alpha', 'antialias', 'depth', 'framebufferScaleFactor', 'ignoreDepthValues', 'stencil']) {
+          const member = dictionary[key];
+          if (key === 'framebufferScaleFactor') {
+              const number = member === undefined ? 1 : +member;
+              if (!Number.isFinite(number))
+                  throw new TypeError('framebufferScaleFactor must be a finite double.');
+              result[key] = number;
+          }
+          else
+              result[key] = member === undefined ? ['alpha', 'antialias', 'depth'].includes(key) : Boolean(member);
+      }
+      return result;
+  }
+  function preserve(gl, action) {
+      return compositorOperation(() => {
+          const gl2 = gl instanceof WebGL2RenderingContext ? gl : null;
+          const draw = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+          const read = gl2 === null || gl2 === void 0 ? void 0 : gl2.getParameter(gl2.READ_FRAMEBUFFER_BINDING);
+          const renderbuffer = gl.getParameter(gl.RENDERBUFFER_BINDING);
+          const texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
+          const unpack = gl2 === null || gl2 === void 0 ? void 0 : gl2.getParameter(gl2.PIXEL_UNPACK_BUFFER_BINDING);
+          const pack = gl2 === null || gl2 === void 0 ? void 0 : gl2.getParameter(gl2.PIXEL_PACK_BUFFER_BINDING);
+          const pixelStore = [gl.PACK_ALIGNMENT, gl.UNPACK_ALIGNMENT, ...(gl2 ? [gl2.PACK_ROW_LENGTH, gl2.PACK_SKIP_PIXELS, gl2.PACK_SKIP_ROWS, gl2.UNPACK_ROW_LENGTH, gl2.UNPACK_SKIP_PIXELS, gl2.UNPACK_SKIP_ROWS] : [])].map(key => [key, gl.getParameter(key)]);
+          const mask = gl.getParameter(gl.COLOR_WRITEMASK);
+          const depthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
+          const front = gl.getParameter(gl.STENCIL_WRITEMASK), back = gl.getParameter(gl.STENCIL_BACK_WRITEMASK);
+          const color = gl.getParameter(gl.COLOR_CLEAR_VALUE);
+          const depth = gl.getParameter(gl.DEPTH_CLEAR_VALUE), stencil = gl.getParameter(gl.STENCIL_CLEAR_VALUE);
+          const enabled = [gl.SCISSOR_TEST, ...(gl2 ? [gl2.RASTERIZER_DISCARD] : [])].map(cap => [cap, gl.isEnabled(cap)]);
+          try {
+              if (gl2) {
+                  gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, null);
+                  gl2.bindBuffer(gl2.PIXEL_UNPACK_BUFFER, null);
+              }
+              for (const [key] of pixelStore)
+                  gl.pixelStorei(key, key === gl.PACK_ALIGNMENT || key === gl.UNPACK_ALIGNMENT ? 1 : 0);
+              return action();
+          }
+          finally {
+              for (const [key, value] of pixelStore)
+                  gl.pixelStorei(key, value);
+              if (gl2) {
+                  gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, pack);
+                  gl2.bindBuffer(gl2.PIXEL_UNPACK_BUFFER, unpack);
+                  gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, read);
+              }
+              gl.bindFramebuffer(gl2 ? gl2.DRAW_FRAMEBUFFER : gl.FRAMEBUFFER, draw);
+              gl.bindRenderbuffer(gl.RENDERBUFFER, renderbuffer);
+              gl.bindTexture(gl.TEXTURE_2D, texture);
+              gl.colorMask(mask[0], mask[1], mask[2], mask[3]);
+              gl.depthMask(depthMask);
+              gl.stencilMaskSeparate(gl.FRONT, front);
+              gl.stencilMaskSeparate(gl.BACK, back);
+              gl.clearColor(color[0], color[1], color[2], color[3]);
+              gl.clearDepth(depth);
+              gl.clearStencil(stencil);
+              for (const [cap, value] of enabled)
+                  value ? gl.enable(cap) : gl.disable(cap);
+          }
+      });
+  }
+  class XRFramebuffer {
+      constructor(gl, size, options, stereo) {
+          var _a;
+          this.gl = gl;
+          this.options = options;
+          this.active = false;
+          this.alive = true;
+          this.dirty = false;
+          this.canvas = document.createElement('canvas');
+          this.resolve = null;
+          this.texture = null;
+          this.buffers = [];
+          this.lastStereo = null;
+          const scale = Math.max(1 / 16, Math.min(2, options.framebufferScaleFactor));
+          const maximum = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+          let width = Math.max(stereo ? 2 : 1, Math.min(maximum, Math.floor(size.width * scale)));
+          let height = Math.max(1, Math.min(maximum, Math.floor(size.height * scale)));
+          const reduction = Math.min(1, Math.sqrt(4194304 / (width * height)));
+          this.width = width = Math.max(stereo ? 2 : 1, Math.floor(width * reduction));
+          this.height = height = Math.max(1, Math.floor(height * reduction));
+          this.canvas.width = width;
+          this.canvas.height = height;
+          this.canvas.style.width = '100%';
+          this.canvas.style.height = '100%';
+          try {
+              const output = this.canvas.getContext('2d', { colorSpace: 'srgb' });
+              if (!output)
+                  throw new Error('Unable to create presentation context.');
+              this.output = output;
+              this.image = output.createImageData(width, height);
+              this.pixels = new Uint8Array(width * height * 4);
+          }
+          catch (_b) {
+              throw new DOMException('Unable to allocate XR presentation storage.', 'OperationError');
+          }
+          const gl2 = gl instanceof WebGL2RenderingContext ? gl : null;
+          const colorFormat = options.alpha ? (gl2 ? gl2.RGBA8 : gl.RGBA) : (gl2 ? gl2.RGB8 : gl.RGB);
+          const depthFormat = options.stencil ? (gl2 ? gl2.DEPTH24_STENCIL8 : gl.DEPTH_STENCIL) : gl.DEPTH_COMPONENT16;
+          let samples = 0;
+          if (gl2 && options.antialias) {
+              const counts = gl2.getInternalformatParameter(gl2.RENDERBUFFER, colorFormat, gl2.SAMPLES);
+              const depthCounts = options.depth || options.stencil ? gl2.getInternalformatParameter(gl2.RENDERBUFFER, depthFormat, gl2.SAMPLES) : counts;
+              samples = (_a = Array.from(counts).find(count => count > 1 && count <= 4 && Array.from(depthCounts).includes(count))) !== null && _a !== void 0 ? _a : 0;
+          }
+          this.antialias = samples > 1;
+          const created = gl.createFramebuffer();
+          if (!created)
+              throw new DOMException('Unable to create XR framebuffer.', 'OperationError');
+          this.framebuffer = created;
+          try {
+              preserve(gl, () => {
+                  gl.bindFramebuffer(gl.FRAMEBUFFER, created);
+                  this.texture = gl.createTexture();
+                  if (!this.texture)
+                      throw new Error('Unable to create color texture.');
+                  gl.bindTexture(gl.TEXTURE_2D, this.texture);
+                  gl.texImage2D(gl.TEXTURE_2D, 0, colorFormat, width, height, 0, options.alpha ? gl.RGBA : gl.RGB, gl.UNSIGNED_BYTE, null);
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                  if (gl2 && samples) {
+                      this.resolve = gl.createFramebuffer();
+                      if (!this.resolve)
+                          throw new Error('Unable to create resolve framebuffer.');
+                      gl.bindFramebuffer(gl.FRAMEBUFFER, this.resolve);
+                      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texture, 0);
+                      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+                          throw new Error('Incomplete XR resolve framebuffer.');
+                      gl.bindFramebuffer(gl.FRAMEBUFFER, created);
+                      this.attach(gl.COLOR_ATTACHMENT0, colorFormat, samples);
+                  }
+                  else
+                      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texture, 0);
+                  if (options.depth || options.stencil)
+                      this.attach(options.stencil ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT, depthFormat, samples);
+                  if (gl.isContextLost() || gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+                      throw new Error('Incomplete XR framebuffer.');
+              });
+              ownFramebuffer(created, this);
+              this.clear();
+          }
+          catch (error) {
+              this.dispose();
+              throw new DOMException(`Unable to allocate XR framebuffer: ${String(error)}`, 'OperationError');
+          }
+      }
+      attach(attachment, format, samples) {
+          const gl = this.gl;
+          const buffer = gl.createRenderbuffer();
+          if (!buffer)
+              throw new Error('Unable to create XR renderbuffer.');
+          this.buffers.push(buffer);
+          gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+          if (samples && gl instanceof WebGL2RenderingContext)
+              gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, this.width, this.height);
+          else
+              gl.renderbufferStorage(gl.RENDERBUFFER, format, this.width, this.height);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, buffer);
+      }
+      get colorTexture() { return this.texture; }
+      clear() {
+          if (!this.alive || this.gl.isContextLost())
+              return;
+          const gl = this.gl;
+          preserve(gl, () => {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+              const drawBuffer = gl instanceof WebGL2RenderingContext ? gl.getParameter(gl.DRAW_BUFFER0) : 0;
+              gl.disable(gl.SCISSOR_TEST);
+              if (gl instanceof WebGL2RenderingContext) {
+                  gl.disable(gl.RASTERIZER_DISCARD);
+                  gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+              }
+              gl.colorMask(true, true, true, true);
+              gl.depthMask(true);
+              gl.stencilMaskSeparate(gl.FRONT, 0xffffffff);
+              gl.stencilMaskSeparate(gl.BACK, 0xffffffff);
+              gl.clearColor(0, 0, 0, 0);
+              gl.clearDepth(1);
+              gl.clearStencil(0);
+              gl.clear(gl.COLOR_BUFFER_BIT | (this.options.depth || this.options.stencil ? gl.DEPTH_BUFFER_BIT : 0) | (this.options.stencil ? gl.STENCIL_BUFFER_BIT : 0));
+              if (gl instanceof WebGL2RenderingContext)
+                  gl.drawBuffers([drawBuffer]);
+          });
+      }
+      present(stereo, force = false) {
+          const gl = this.gl;
+          if (!this.alive || gl.isContextLost())
+              return;
+          const update = force || this.dirty;
+          if (!update && stereo === this.lastStereo)
+              return;
+          this.lastStereo = stereo;
+          this.dirty = false;
+          if (update) {
+              preserve(gl, () => {
+                  var _a;
+                  gl.disable(gl.SCISSOR_TEST);
+                  if (gl instanceof WebGL2RenderingContext && this.resolve) {
+                      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.framebuffer);
+                      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.resolve);
+                      const sourceReadBuffer = gl.getParameter(gl.READ_BUFFER);
+                      gl.readBuffer(gl.COLOR_ATTACHMENT0);
+                      gl.blitFramebuffer(0, 0, this.width, this.height, 0, 0, this.width, this.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+                      gl.readBuffer(sourceReadBuffer);
+                  }
+                  gl.bindFramebuffer(gl.FRAMEBUFFER, (_a = this.resolve) !== null && _a !== void 0 ? _a : this.framebuffer);
+                  const readBuffer = gl instanceof WebGL2RenderingContext ? gl.getParameter(gl.READ_BUFFER) : 0;
+                  if (gl instanceof WebGL2RenderingContext)
+                      gl.readBuffer(gl.COLOR_ATTACHMENT0);
+                  gl.flush();
+                  gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.UNSIGNED_BYTE, this.pixels);
+                  if (gl instanceof WebGL2RenderingContext)
+                      gl.readBuffer(readBuffer);
+              });
+              const data = this.image.data, width = this.width, height = this.height;
+              for (let y = 0; y < height; y++)
+                  for (let x = 0; x < width; x++) {
+                      const source = ((height - 1 - y) * width + x) * 4, target = (y * width + x) * 4;
+                      const alpha = this.options.alpha ? this.pixels[source + 3] : 255;
+                      for (let c = 0; c < 3; c++)
+                          data[target + c] = alpha ? Math.min(255, Math.round(this.pixels[source + c] * 255 / alpha)) : 0;
+                      data[target + 3] = alpha;
+                  }
+          }
+          const width = this.width, height = this.height;
+          this.output.putImageData(this.image, 0, 0);
+          if (!stereo) {
+              this.output.globalCompositeOperation = 'copy';
+              this.output.drawImage(this.canvas, 0, 0, Math.floor(width / 2), height, 0, 0, width, height);
+              this.output.globalCompositeOperation = 'source-over';
+          }
+      }
+      dispose() {
+          if (!this.alive)
+              return;
+          this.active = false;
+          this.alive = false;
+          compositorOperation(() => {
+              this.gl.deleteFramebuffer(this.framebuffer);
+              this.gl.deleteFramebuffer(this.resolve);
+              this.gl.deleteTexture(this.texture);
+              for (const buffer of this.buffers)
+                  this.gl.deleteRenderbuffer(buffer);
+          });
+          this.buffers = [];
+          this.canvas.width = this.canvas.height = 1;
+          this.pixels = new Uint8Array(0);
+          this.image = new ImageData(1, 1);
+          this.texture = null;
+          this.resolve = null;
+      }
+  }
+
+  function eyeViewport(eye, width, height) {
+      const half = Math.floor(width / 2);
+      return { x: eye === 'right' ? half : 0, y: 0,
+          width: eye === 'none' ? width : eye === 'right' ? width - half : half, height };
+  }
+  function eyeProjection(eye, width, height, verticalFov, near, far) {
+      const aspect = eyeViewport(eye, width, height).width / height;
+      return { aspect, matrix: perspective(create$3(), verticalFov, aspect, near, far) };
+  }
+  function viewerMatrices(position, orientation, scale) {
+      const world = fromRotationTranslationScale(create$3(), orientation, position, scale);
+      const view = inverseMatrix(world);
+      if (!view)
+          return null;
+      const eyeView = (distance) => {
+          const eye = translate(create$3(), world, [Math.fround(distance), 0, 0]);
+          return invert(eye, eye);
+      };
+      return { world, view, left: eyeView(-0.02), right: eyeView(0.02) };
+  }
+  function viewTransforms(viewerRelative, inverseViewer, view) {
+      const world = inverseMatrix(view);
+      return world && { world, relative: applyOffset(viewerRelative, applyOffset(inverseViewer, world)) };
+  }
+  function quadProjection(projection, viewWorld, spaceWorld, transform, width, height) {
+      const matrix = applyOffset(spaceWorld, transform);
+      scale(matrix, matrix, [width / 2, height / 2, 1]);
+      multiply(matrix, inverseMatrix(viewWorld), matrix);
+      return multiply(matrix, projection, matrix);
+  }
+  function rayProjection(projection, world) {
+      const inverse = inverseMatrix(projection);
+      if (!inverse || !Array.from(inverse).every(Number.isFinite))
+          return null;
+      return { inverse, world, origin: getTranslation(create$2(), world) };
+  }
+  function unprojectRay(view, u, v) {
+      if (!(u >= 0 && u < 1 && v >= 0 && v < 1))
+          return null;
+      const { inverse, world, origin } = view;
+      const direction = transformMat4(create$2(), [2 * u - 1, 1 - 2 * v, 0], inverse);
+      const depthScale = -direction[2] / length(direction);
+      if (!Number.isFinite(depthScale))
+          return null;
+      transformMat4(direction, direction, world);
+      subtract(direction, direction, origin);
+      normalize$3(direction, direction);
+      return { direction, depthScale };
+  }
+  function tabletCoordinates(view, position, orientation, width, height) {
+      const pointer = fromRotationTranslation(create$3(), orientation, position);
+      multiply(pointer, view, pointer);
+      const x = pointer[12] / (width * 0.5), y = pointer[13] / (height * 0.5);
+      return { x, y, touching: Math.abs(x) <= 1 && Math.abs(y) <= 1 && pointer[14] >= 0 && pointer[14] <= 0.01 };
+  }
+  function tabletRay(world, axisX, axisY, width, height) {
+      const x = axisX * width / height, y = -axisY;
+      const direction = normalize$3(create$2(), [x, y, -1]);
+      const rotation = rotationTo(create(), [0, 0, -1], direction);
+      const ray = fromRotationTranslation(create$3(), rotation, [x * 0.1, y * 0.1, -0.1]);
+      return applyOffset(world, ray);
+  }
+
+  function convertNullableFloat(value) {
+      if (value === null || value === undefined)
+          return;
+      if (!Number.isFinite(Math.fround(+value)))
+          throw new TypeError('Expected a finite float.');
+  }
+  class XRLayer extends EventTarget {
+  }
+  const webglStorage = new WeakMap();
+  let XRWebGLLayer$1 = class XRWebGLLayer extends XRLayer {
+      constructor(_session, context, init) {
+          var _a;
+          super();
+          if (!sessionObjects.has(_session))
+              throw new TypeError('Expected XRSession.');
+          if (!(context instanceof WebGLRenderingContext) && !(typeof WebGL2RenderingContext !== 'undefined' && context instanceof WebGL2RenderingContext))
+              throw new TypeError('Expected WebGL context.');
+          const options = convertWebGLLayerOptions(init);
+          _session._assertLive();
+          if (context.isContextLost() || (_session._mode !== 'inline' && !compatibleContexts.has(context) && !((_a = context.getContextAttributes()) === null || _a === void 0 ? void 0 : _a.xrCompatible)))
+              invalidState('WebGL context is lost or not XR compatible.');
+          const storage = _session._mode === 'inline' ? null : new XRFramebuffer(context, _session._device.getRecommendedFramebufferSize(_session._id), options, !_session._device.handheld);
+          const layer = Reflect.construct(layerBrands.WebGLLayerAllocation, [_session, context, storage], new.target);
+          if (storage)
+              webglStorage.set(layer, storage);
+          const viewports = new Map();
+          interfaceBrands.layerViewports.set(layer, view => {
+              const { eye, frame } = viewState(view);
+              const cached = viewports.get(eye);
+              if ((cached === null || cached === void 0 ? void 0 : cached.frame) === frame)
+                  return cached.viewport;
+              const target = { x: 0, y: 0, width: 0, height: 0 };
+              _session._device.getViewport(_session._id, eye, layer, target);
+              let viewport = cached === null || cached === void 0 ? void 0 : cached.viewport;
+              if (!viewport || ['x', 'y', 'width', 'height'].some(key => viewport[key] !== target[key])) {
+                  viewport = new XRViewport(target.x, target.y, target.width, target.height, geometryAllocation);
+              }
+              viewports.set(eye, { viewport, frame });
+              return viewport;
+          });
+          return layer;
+      }
+      get antialias() { var _a, _b, _c, _d; return (_d = (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.antialias) !== null && _b !== void 0 ? _b : (_c = this.context.getContextAttributes()) === null || _c === void 0 ? void 0 : _c.antialias) !== null && _d !== void 0 ? _d : false; }
+      get ignoreDepthValues() { return true; }
+      get framebuffer() { var _a, _b; return (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.framebuffer) !== null && _b !== void 0 ? _b : null; }
+      get fixedFoveation() {
+          if (!layerBrands.webgl.has(this))
+              throw new TypeError('Expected XRWebGLLayer.');
+          return null;
+      }
+      set fixedFoveation(value) {
+          if (!layerBrands.webgl.has(this))
+              throw new TypeError('Expected XRWebGLLayer.');
+          convertNullableFloat(value);
+      }
+      get framebufferWidth() { var _a, _b; return (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.width) !== null && _b !== void 0 ? _b : this.context.drawingBufferWidth; }
+      get framebufferHeight() { var _a, _b; return (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.height) !== null && _b !== void 0 ? _b : this.context.drawingBufferHeight; }
+      get _presentationCanvas() { var _a, _b; return (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.canvas) !== null && _b !== void 0 ? _b : this.context.canvas; }
+      _clear() { var _a; (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.clear(); }
+      _activate(active) { const storage = webglStorage.get(this); if (storage)
+          storage.active = active && storage.alive; }
+      _present(force = false) { var _a; (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
+      _dispose() {
+          var _a;
+          (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.dispose();
+          this._session._webglLayers.delete(this);
+          this.context.canvas.removeEventListener('webglcontextlost', this.lost);
+      }
+      getViewport(view) {
+          const allocate = interfaceBrands.layerViewports.get(this);
+          if (!allocate)
+              throw new TypeError('Expected XRWebGLLayer.');
+          if (arguments.length < 1)
+              throw new TypeError('Expected XRView.');
+          const { frame } = viewState(view);
+          frame._assertActive(true);
+          if (frame.session !== this._session || this._session._currentAnimationFrame !== frame)
+              invalidState('View does not belong to the current animation frame of this session.');
+          return allocate(view);
+      }
+      static getNativeFramebufferScaleFactor(session) { if (!sessionObjects.has(session))
+          throw new TypeError('Expected XRSession.'); return session.ended ? 0 : 1; }
+  };
+  enumerableMembers(XRWebGLLayer$1.prototype, ['getViewport']);
+  function validateLayerSpace(session, space) {
+      if (!(space instanceof XRSpace) || space._session !== session)
+          throw new TypeError('Layer space must belong to the same session.');
+      return space;
+  }
+  const projectionAllocation = Symbol();
+  class XRCompositionLayer extends XRLayer {
+      constructor(binding, init, allocation) {
+          super();
+          const C = allocation === projectionAllocation ? layerBrands.ProjectionLayerAllocation : layerBrands.CompositionLayerAllocation;
+          return Reflect.construct(C, [binding, init], new.target);
+      }
+      get needsRedraw() { return this._needsRedraw; }
+      get textureWidth() { return this._width; }
+      get textureHeight() { return this._height; }
+      get textureArrayLength() { return 1; }
+      get textureType() { return 'texture'; }
+      destroy() {
+          if (this._destroyed)
+              return;
+          this._destroyed = true;
+          const gl = this._binding._gl2();
+          gl.deleteTexture(this._color);
+          gl.deleteTexture(this._depth);
+          this._binding._session._removeLayer(this);
+      }
+      _allocate(width, height) {
+          const gl = this._binding._gl2();
+          if (width === this._width && height === this._height)
+              return;
+          this._width = width;
+          this._height = height;
+          this._needsRedraw = true;
+          this._needsClear = true;
+          const texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
+          const unpackBuffer = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
+          gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+          try {
+              gl.bindTexture(gl.TEXTURE_2D, this._color);
+              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+              for (const parameter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER])
+                  gl.texParameteri(gl.TEXTURE_2D, parameter, gl.LINEAR);
+              for (const parameter of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T])
+                  gl.texParameteri(gl.TEXTURE_2D, parameter, gl.CLAMP_TO_EDGE);
+              if (this._depth) {
+                  gl.bindTexture(gl.TEXTURE_2D, this._depth);
+                  gl.texImage2D(gl.TEXTURE_2D, 0, this._hasStencil ? gl.DEPTH24_STENCIL8 : gl.DEPTH_COMPONENT24, width, height, 0, this._hasStencil ? gl.DEPTH_STENCIL : gl.DEPTH_COMPONENT, this._hasStencil ? gl.UNSIGNED_INT_24_8 : gl.UNSIGNED_INT, null);
+                  for (const parameter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER])
+                      gl.texParameteri(gl.TEXTURE_2D, parameter, gl.NEAREST);
+              }
+          }
+          finally {
+              gl.bindTexture(gl.TEXTURE_2D, texture);
+              gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, unpackBuffer);
+          }
+      }
+  }
+  class XRProjectionLayer extends XRCompositionLayer {
+      constructor(binding, init) { super(binding, init, projectionAllocation); }
+      get fixedFoveation() {
+          if (!layerBrands.projection.has(this))
+              throw new TypeError('Expected XRProjectionLayer.');
+          return null;
+      }
+      set fixedFoveation(value) {
+          if (!layerBrands.projection.has(this))
+              throw new TypeError('Expected XRProjectionLayer.');
+          convertNullableFloat(value);
+      }
+  }
+  for (const prototype of [XRWebGLLayer$1.prototype, XRProjectionLayer.prototype]) {
+      Object.defineProperty(prototype, 'fixedFoveation', { ...Object.getOwnPropertyDescriptor(prototype, 'fixedFoveation'), enumerable: true });
+  }
+  class XRQuadLayer extends XRCompositionLayer {
+      get space() { return this.spaceValue; }
+      set space(value) { this.spaceValue = validateLayerSpace(this._binding._session, value); }
+      constructor(binding, init) {
+          var _a, _b, _c;
+          super(binding, init);
+          this.spaceValue = validateLayerSpace(binding._session, init.space);
+          this.transform = (_a = init.transform) !== null && _a !== void 0 ? _a : new XRRigidTransform();
+          this.width = (_b = init.width) !== null && _b !== void 0 ? _b : 1;
+          this.height = (_c = init.height) !== null && _c !== void 0 ? _c : 1;
+      }
+  }
+  class XRSubImage {
+      constructor(viewport) {
+          this.viewport = viewport;
+      }
+  }
+  class XRWebGLSubImage extends XRSubImage {
+      constructor(viewport, colorTexture, depthStencilTexture, colorTextureWidth, colorTextureHeight) {
+          super(viewport);
+          this.colorTexture = colorTexture;
+          this.depthStencilTexture = depthStencilTexture;
+          this.colorTextureWidth = colorTextureWidth;
+          this.colorTextureHeight = colorTextureHeight;
+          this.imageIndex = 0;
+          this.motionVectorTexture = null;
+          this.depthStencilTextureWidth = depthStencilTexture ? colorTextureWidth : null;
+          this.depthStencilTextureHeight = depthStencilTexture ? colorTextureHeight : null;
+      }
+  }
+  let XRWebGLBinding$1 = class XRWebGLBinding {
+      constructor(_session, _context) {
+          this._session = _session;
+          this._context = _context;
+          this.nativeProjectionScaleFactor = 1;
+          this.layers = new Set();
+          this.framebuffer = null;
+          this.program = null;
+          this.vao = null;
+          if (!sessionObjects.has(_session))
+              throw new TypeError('Expected XRSession.');
+          _session._assertLive();
+          if (_session._mode === 'inline')
+              invalidState('XRWebGLBinding requires an immersive session.');
+          interfaceBrands.bindingSubImages.set(this, this.allocateViewSubImage.bind(this));
+          this._presentation = new XRWebGLLayer$1(_session, _context, { antialias: false });
+          _session.addEventListener('end', () => {
+              for (const layer of this.layers)
+                  layer.destroy();
+              if (_context instanceof WebGL2RenderingContext) {
+                  _context.deleteFramebuffer(this.framebuffer);
+                  _context.deleteProgram(this.program);
+                  _context.deleteVertexArray(this.vao);
+              }
+              this.layers.clear();
+          }, { once: true });
+      }
+      _gl2() { if (!(this._context instanceof WebGL2RenderingContext))
+          unsupported('Simulated composition layers require WebGL2.'); return this._context; }
+      assert() { this._session._assertLive(); if (this._context.isContextLost())
+          invalidState('WebGL context is lost.'); }
+      validate(init) {
+          this.assert();
+          const gl = this._gl2();
+          if (init.textureType && !['texture', 'texture-array'].includes(init.textureType))
+              throw new TypeError('Invalid XRTextureType.');
+          if (init.textureType === 'texture-array')
+              unsupported('Only 2D textures are implemented.');
+          if (init.colorFormat !== undefined && ![gl.RGBA, gl.RGBA8].includes(init.colorFormat))
+              unsupported('Only RGBA8 color textures are implemented.');
+          if (init.depthFormat != null && ![0, gl.DEPTH_COMPONENT, gl.DEPTH_COMPONENT24, gl.DEPTH_STENCIL, gl.DEPTH24_STENCIL8].includes(init.depthFormat))
+              unsupported('Only DEPTH_COMPONENT24 and DEPTH24_STENCIL8 depth textures are implemented.');
+          if (init.mipLevels !== undefined && init.mipLevels !== 1)
+              unsupported('Mipmapped layers are not implemented.');
+          if (init.isStatic)
+              unsupported('Static layers are not implemented.');
+      }
+      createProjectionLayer(init = {}) {
+          init = { ...init, depthFormat: init.depthFormat === undefined ? 0x1902 : Number(init.depthFormat) };
+          this.validate(init);
+          if (init.scaleFactor !== undefined && (!Number.isFinite(init.scaleFactor) || init.scaleFactor <= 0))
+              throw new TypeError('scaleFactor must be positive.');
+          const layer = new XRProjectionLayer(this, { ...init, layout: this._session._device.handheld ? 'mono' : 'stereo-left-right' });
+          this.initialize(layer);
+          return layer;
+      }
+      createQuadLayer(init) {
+          var _a, _b, _c;
+          init = { ...init, depthFormat: Number((_a = init.depthFormat) !== null && _a !== void 0 ? _a : 0) };
+          this._session._require('layers');
+          this.validate(init);
+          validateLayerSpace(this._session, init.space);
+          if (init.layout && init.layout !== 'mono')
+              unsupported('Only mono quad layers are implemented.');
+          for (const value of [init.viewPixelWidth, init.viewPixelHeight])
+              if (value === undefined || !Number.isInteger(value) || value <= 0)
+                  throw new TypeError('Quad pixel dimensions must be positive integers.');
+          if (init.transform && !transformObjects.has(init.transform))
+              throw new TypeError('Expected XRRigidTransform.');
+          if (((_b = init.width) !== null && _b !== void 0 ? _b : 1) <= 0 || ((_c = init.height) !== null && _c !== void 0 ? _c : 1) <= 0)
+              throw new TypeError('Quad physical dimensions must be positive.');
+          const layer = new XRQuadLayer(this, init);
+          this.initialize(layer);
+          return layer;
+      }
+      initialize(layer) {
+          try {
+              this.allocate(layer);
+              this.layers.add(layer);
+          }
+          catch (error) {
+              layer.destroy();
+              throw error;
+          }
+      }
+      createCylinderLayer() { return unsupported('Cylinder layers are not implemented.'); }
+      createEquirectLayer() { return unsupported('Equirectangular layers are not implemented.'); }
+      createCubeLayer() { return unsupported('Cube layers are not implemented.'); }
+      check(layer, frame) {
+          var _a;
+          this.assert();
+          frame._assertActive(true);
+          if (this._session._currentAnimationFrame !== frame)
+              invalidState('Frame is not current for this session.');
+          if (layer._binding._session !== this._session || layer._binding._context !== this._context || frame.session !== this._session || layer._destroyed)
+              invalidState('Layer/frame is not usable with this binding.');
+          if (!((_a = this._session.renderState.layers) === null || _a === void 0 ? void 0 : _a.includes(layer)))
+              invalidState('Layer is not in the active render state.');
+          this.allocate(layer);
+          if (layer._needsClear || (layer._clearOnAccess && layer._lastClearFrame !== frame)) {
+              this.clear(layer);
+              layer._needsClear = false;
+              layer._lastClearFrame = frame;
+          }
+      }
+      allocate(layer) {
+          var _a;
+          const gl = this._gl2();
+          const scale = Math.min(1, (_a = layer._init.scaleFactor) !== null && _a !== void 0 ? _a : 1);
+          const maximum = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+          const size = { width: this._presentation.framebufferWidth, height: this._presentation.framebufferHeight };
+          const width = layer instanceof XRProjectionLayer ? Math.max(2, Math.floor(size.width * scale)) : layer._init.viewPixelWidth;
+          const height = layer instanceof XRProjectionLayer ? Math.max(1, Math.floor(size.height * scale)) : layer._init.viewPixelHeight;
+          if (width > maximum || height > maximum)
+              unsupported('Layer exceeds MAX_TEXTURE_SIZE.');
+          layer._allocate(width, height);
+      }
+      getViewSubImage(layer, view) {
+          const allocate = interfaceBrands.bindingSubImages.get(this);
+          if (!allocate)
+              throw new TypeError('Expected XRWebGLBinding.');
+          if (arguments.length < 2)
+              throw new TypeError('Expected projection layer and view.');
+          if (!layerBrands.projection.has(layer))
+              throw new TypeError('Expected projection layer.');
+          viewState(view);
+          return allocate(layer, view);
+      }
+      allocateViewSubImage(layer, view) {
+          this.check(layer, view._frame);
+          const { x, y, width, height } = eyeViewport(view.eye, layer._width, layer._height);
+          const viewport = new XRViewport(x, y, width, height, geometryAllocation);
+          layer._needsRedraw = false;
+          return new XRWebGLSubImage(viewport, layer._color, layer._depth, layer._width, layer._height);
+      }
+      getSubImage(layer, frame, eye = 'none') {
+          if (!(layer instanceof XRQuadLayer) || !frameObjects.has(frame))
+              throw new TypeError('Expected quad layer and XRFrame.');
+          if (!['none', 'left', 'right'].includes(eye))
+              throw new TypeError('Invalid XREye.');
+          this.check(layer, frame);
+          setTimeout(() => { layer._needsRedraw = false; }, 0);
+          return new XRWebGLSubImage(new XRViewport(0, 0, layer._width, layer._height, geometryAllocation), layer._color, layer._depth, layer._width, layer._height);
+      }
+      getDepthInformation(view) { this.assert(); view._frame._assertActive(true); return unsupported('GPU depth is not supported; request cpu-optimized depth.'); }
+      getReflectionCubeMap(probe) { this.assert(); if (probe._session !== this._session)
+          invalidState('Probe belongs to a different session.'); return null; }
+      _prepare(layers) {
+          for (const layer of layers)
+              if (!layer._destroyed)
+                  this.allocate(layer);
+      }
+      clear(layer) {
+          const gl = this._gl2();
+          this.preserve(() => {
+              var _a;
+              (_a = this.framebuffer) !== null && _a !== void 0 ? _a : (this.framebuffer = gl.createFramebuffer());
+              gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+              gl.disable(gl.RASTERIZER_DISCARD);
+              gl.disable(gl.SCISSOR_TEST);
+              gl.colorMask(true, true, true, true);
+              gl.depthMask(true);
+              gl.clearColor(0, 0, 0, 0);
+              gl.clearDepth(1);
+              gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, layer._color, 0);
+              gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, null, 0);
+              gl.framebufferTexture2D(gl.FRAMEBUFFER, layer._hasStencil ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, layer._depth, 0);
+              gl.stencilMaskSeparate(gl.FRONT, 0xffffffff);
+              gl.stencilMaskSeparate(gl.BACK, 0xffffffff);
+              gl.clearStencil(0);
+              gl.clear(gl.COLOR_BUFFER_BIT | (layer._depth ? gl.DEPTH_BUFFER_BIT : 0) | (layer._hasStencil ? gl.STENCIL_BUFFER_BIT : 0));
+          });
+      }
+      _compose(frame, layers) {
+          const gl = this._gl2();
+          webglStorage.get(this._presentation).dirty = true;
+          this.preserve(() => {
+              this.setupProgram();
+              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._presentation.framebuffer);
+              const drawBuffer = gl.getParameter(gl.DRAW_BUFFER0);
+              gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+              try {
+                  gl.useProgram(this.program);
+                  gl.bindVertexArray(this.vao);
+                  gl.disable(gl.DEPTH_TEST);
+                  gl.disable(gl.SCISSOR_TEST);
+                  gl.disable(gl.CULL_FACE);
+                  gl.colorMask(true, true, true, true);
+                  for (const cap of [gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE])
+                      gl.disable(cap);
+                  gl.enable(gl.BLEND);
+                  gl.blendEquation(gl.FUNC_ADD);
+                  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+                  gl.activeTexture(gl.TEXTURE0);
+                  gl.bindSampler(0, null);
+                  gl.uniform1i(gl.getUniformLocation(this.program, 'image'), 0);
+                  const pose = frame.getViewerPose(this._session._viewer);
+                  for (const layer of layers) {
+                      if (layer._destroyed)
+                          continue;
+                      gl.bindTexture(gl.TEXTURE_2D, layer._color);
+                      for (const view of pose.views) {
+                          const viewport = this._presentation.getViewport(view);
+                          gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
+                          let matrix = create$3();
+                          let uv = [0, 1];
+                          if (layer instanceof XRProjectionLayer) {
+                              gl.disable(gl.CULL_FACE);
+                              if (view.eye !== 'none') {
+                                  const left = eyeViewport('left', layer._width, layer._height).width / layer._width;
+                                  const right = view.eye === 'right' && !layer.forceMonoPresentation;
+                                  uv = [right ? left : 0, right ? 1 - left : left];
+                              }
+                          }
+                          else if (layer instanceof XRQuadLayer) {
+                              gl.enable(gl.CULL_FACE);
+                              gl.cullFace(gl.BACK);
+                              gl.frontFace(gl.CCW);
+                              const world = frame._world(layer.space);
+                              if (!world)
+                                  continue;
+                              matrix = quadProjection(projectionData(view), view._worldMatrix, world, transformMatrix(layer.transform), layer.width, layer.height);
+                          }
+                          gl.uniform2f(gl.getUniformLocation(this.program, 'alphaOptions'), layer.opacity, layer.blendTextureSourceAlpha ? 1 : 0);
+                          gl.uniformMatrix4fv(gl.getUniformLocation(this.program, 'matrix'), false, matrix);
+                          gl.uniform2fv(gl.getUniformLocation(this.program, 'uvRange'), uv);
+                          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+                      }
+                  }
+              }
+              finally {
+                  gl.drawBuffers([drawBuffer]);
+              }
+              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+              const output = gl.getParameter(gl.DRAW_BUFFER0);
+              gl.drawBuffers([gl.BACK]);
+              gl.disable(gl.BLEND);
+              gl.disable(gl.CULL_FACE);
+              gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+              gl.bindTexture(gl.TEXTURE_2D, webglStorage.get(this._presentation).colorTexture);
+              gl.uniformMatrix4fv(gl.getUniformLocation(this.program, 'matrix'), false, create$3());
+              gl.uniform2f(gl.getUniformLocation(this.program, 'uvRange'), 0, 1);
+              gl.uniform2f(gl.getUniformLocation(this.program, 'alphaOptions'), 1, 1);
+              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+              gl.drawBuffers([output]);
+          });
+      }
+      setupProgram() {
+          if (this.program)
+              return;
+          const gl = this._gl2();
+          const compile = (type, source) => { const shader = gl.createShader(type); gl.shaderSource(shader, source); gl.compileShader(shader); if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
+              throw new Error(gl.getShaderInfoLog(shader)); return shader; };
+          const vertex = compile(gl.VERTEX_SHADER, `#version 300 es
+      uniform mat4 matrix; uniform vec2 uvRange; out vec2 uv;
+      void main() { vec2 p = vec2((gl_VertexID & 1) == 1 ? 1.0 : -1.0, gl_VertexID >= 2 ? 1.0 : -1.0);
+        uv = (p + 1.0) * 0.5; uv.x = uvRange.x + uv.x * uvRange.y; gl_Position = matrix * vec4(p,0,1); }`);
+          const fragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
+      precision mediump float; uniform sampler2D image; uniform vec2 alphaOptions; in vec2 uv; out vec4 color; void main() { color = texture(image,uv); if (alphaOptions.y < 0.5) color.a = 1.0; color *= clamp(alphaOptions.x,0.0,1.0); }`);
+          this.program = gl.createProgram();
+          gl.attachShader(this.program, vertex);
+          gl.attachShader(this.program, fragment);
+          gl.linkProgram(this.program);
+          gl.deleteShader(vertex);
+          gl.deleteShader(fragment);
+          if (!gl.getProgramParameter(this.program, gl.LINK_STATUS))
+              throw new Error(gl.getProgramInfoLog(this.program));
+          this.vao = gl.createVertexArray();
+      }
+      preserve(action) {
+          const gl = this._gl2();
+          const saved = new Map();
+          for (const parameter of [gl.DRAW_FRAMEBUFFER_BINDING, gl.READ_FRAMEBUFFER_BINDING, gl.CURRENT_PROGRAM, gl.VERTEX_ARRAY_BINDING, gl.ACTIVE_TEXTURE,
+              gl.VIEWPORT, gl.SCISSOR_BOX, gl.COLOR_WRITEMASK, gl.DEPTH_WRITEMASK, gl.COLOR_CLEAR_VALUE, gl.DEPTH_CLEAR_VALUE,
+              gl.BLEND_SRC_RGB, gl.BLEND_DST_RGB, gl.BLEND_SRC_ALPHA, gl.BLEND_DST_ALPHA, gl.BLEND_EQUATION_RGB, gl.BLEND_EQUATION_ALPHA,
+              gl.CULL_FACE_MODE, gl.FRONT_FACE, gl.STENCIL_WRITEMASK, gl.STENCIL_BACK_WRITEMASK, gl.STENCIL_CLEAR_VALUE])
+              saved.set(parameter, gl.getParameter(parameter));
+          const enabled = [gl.BLEND, gl.DEPTH_TEST, gl.SCISSOR_TEST, gl.CULL_FACE, gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE].map(cap => [cap, gl.isEnabled(cap)]);
+          gl.activeTexture(gl.TEXTURE0);
+          const texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
+          const sampler = gl.getParameter(gl.SAMPLER_BINDING);
+          try {
+              compositorOperation(action);
+          }
+          finally {
+              gl.bindSampler(0, sampler);
+              gl.bindTexture(gl.TEXTURE_2D, texture);
+              gl.activeTexture(saved.get(gl.ACTIVE_TEXTURE));
+              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, saved.get(gl.DRAW_FRAMEBUFFER_BINDING));
+              gl.bindFramebuffer(gl.READ_FRAMEBUFFER, saved.get(gl.READ_FRAMEBUFFER_BINDING));
+              gl.useProgram(saved.get(gl.CURRENT_PROGRAM));
+              gl.bindVertexArray(saved.get(gl.VERTEX_ARRAY_BINDING));
+              const viewport = saved.get(gl.VIEWPORT);
+              gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+              const scissor = saved.get(gl.SCISSOR_BOX);
+              gl.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+              const mask = saved.get(gl.COLOR_WRITEMASK);
+              gl.colorMask(mask[0], mask[1], mask[2], mask[3]);
+              gl.depthMask(saved.get(gl.DEPTH_WRITEMASK));
+              const color = saved.get(gl.COLOR_CLEAR_VALUE);
+              gl.clearColor(color[0], color[1], color[2], color[3]);
+              gl.clearDepth(saved.get(gl.DEPTH_CLEAR_VALUE));
+              gl.blendFuncSeparate(saved.get(gl.BLEND_SRC_RGB), saved.get(gl.BLEND_DST_RGB), saved.get(gl.BLEND_SRC_ALPHA), saved.get(gl.BLEND_DST_ALPHA));
+              gl.blendEquationSeparate(saved.get(gl.BLEND_EQUATION_RGB), saved.get(gl.BLEND_EQUATION_ALPHA));
+              gl.stencilMaskSeparate(gl.FRONT, saved.get(gl.STENCIL_WRITEMASK));
+              gl.stencilMaskSeparate(gl.BACK, saved.get(gl.STENCIL_BACK_WRITEMASK));
+              gl.clearStencil(saved.get(gl.STENCIL_CLEAR_VALUE));
+              gl.cullFace(saved.get(gl.CULL_FACE_MODE));
+              gl.frontFace(saved.get(gl.FRONT_FACE));
+              for (const [cap, value] of enabled)
+                  value ? gl.enable(cap) : gl.disable(cap);
+          }
+      }
+  };
+
+  var layers = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    XRCompositionLayer: XRCompositionLayer,
+    XRLayer: XRLayer,
+    XRProjectionLayer: XRProjectionLayer,
+    XRQuadLayer: XRQuadLayer,
+    XRSubImage: XRSubImage,
+    XRWebGLBinding: XRWebGLBinding$1,
+    XRWebGLLayer: XRWebGLLayer$1,
+    XRWebGLSubImage: XRWebGLSubImage
+  });
+
+  class XRAnchorSet {
+      constructor(anchors) { this.valuesSet = new Set(anchors); }
+      get size() { return this.valuesSet.size; }
+      has(anchor) { return this.valuesSet.has(anchor); }
+      values() { return this.valuesSet.values(); }
+      keys() { return this.valuesSet.keys(); }
+      entries() { return this.valuesSet.entries(); }
+      forEach(callback, thisArg) { for (const anchor of this)
+          callback.call(thisArg, anchor, anchor, this); }
+      [Symbol.iterator]() { return this.values(); }
+  }
+  class XRAnchor {
+      constructor(_session, _matrix) {
+          this._session = _session;
+          this._matrix = _matrix;
+          this.deleted = false;
+          this.space = new XRSpace(_session, () => this.deleted ? null : _matrix);
+      }
+      get anchorSpace() { if (this.deleted)
+          invalidState('Anchor was deleted.'); this._session._assertLive(); return this.space; }
+      delete() { this.deleted = true; this._session._anchors.delete(this); }
+      async requestPersistentHandle() { this._session._assertLive(); if (this.deleted)
+          invalidState('Anchor was deleted.'); return unsupported('Persistent anchors are not simulated.'); }
+  }
+  const jointObjects = interfaceBrands.joints;
+  const handBindings = interfaceBrands.handAllocations;
+  function handState(value) {
+      const state = handBindings.hands.get(value);
+      if (!state)
+          throw new TypeError('Expected XRHand.');
+      return state;
+  }
+  function jointState(value) {
+      const state = handBindings.joints.get(value);
+      if (!state)
+          throw new TypeError('Expected XRJointSpace.');
+      return state;
+  }
+  function illegalHandConstruction() { throw new TypeError('Illegal constructor.'); }
+  class XRJointSpace extends XRSpace {
+      constructor() { super(illegalHandConstruction(), () => null); }
+      get jointName() { return jointState(this).name; }
+      get _radius() { return jointState(this).radius; }
+      _update() { this._baseMatrix = jointState(this).update(); return this._baseMatrix; }
+  }
+  class XRJointPose extends XRPose {
+      constructor() { super(illegalHandConstruction(), false); }
+      get radius() {
+          const radius = handBindings.poses.get(this);
+          if (radius === undefined)
+              throw new TypeError('Expected XRJointPose.');
+          return radius;
+      }
+  }
+  const handIteratorPrototype = Object.create(Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())));
+  Object.defineProperties(handIteratorPrototype, {
+      next: { value: { next() {
+                  const step = handBindings.next(this);
+                  const value = Array.isArray(step.value) ? [step.value[0], step.value[1]] : step.value;
+                  return { value, done: step.done };
+              } }.next, enumerable: true, configurable: true, writable: true },
+      [Symbol.toStringTag]: { value: 'XRHand Iterator', configurable: true },
+  });
+  class XRHand {
+      constructor() { throw new TypeError('Illegal constructor.'); }
+      get size() { return handState(this).size; }
+      get(key) {
+          const state = handState(this);
+          if (arguments.length < 1)
+              throw new TypeError('Expected XRHandJoint.');
+          const name = `${key}`;
+          if (!jointNames.includes(name))
+              throw new TypeError('Invalid XRHandJoint.');
+          return state.get(name);
+      }
+      keys() { handState(this); return handBindings.iterator(this, 'keys', handIteratorPrototype); }
+      values() { handState(this); return handBindings.iterator(this, 'values', handIteratorPrototype); }
+      entries() { handState(this); return handBindings.iterator(this, 'entries', handIteratorPrototype); }
+      forEach(callback, thisArg) {
+          const state = handState(this);
+          if (typeof callback !== 'function')
+              throw new TypeError('Expected callback.');
+          for (const [name, joint] of state.entries())
+              Reflect.apply(callback, thisArg, [joint, name, this]);
+      }
+      [Symbol.iterator]() { return this.entries(); }
+  }
+  Object.defineProperty(XRHand.prototype, Symbol.iterator, { value: XRHand.prototype.entries, writable: true, configurable: true });
+  Object.defineProperty(XRHand.prototype.forEach, 'length', { value: 1, configurable: true });
+  for (const [C, members] of [[XRHand, ['size', 'get', 'keys', 'values', 'entries', 'forEach']], [XRJointSpace, ['jointName']], [XRJointPose, ['radius']]]) {
+      enumerableMembers(C.prototype, members);
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+  }
+  class XRLightProbe extends EventTarget {
+      constructor(_session) {
+          super();
+          this._session = _session;
+          this.onreflectionchange = null;
+          this.probeSpace = new XRSpace(_session, () => create$3());
+      }
+  }
+  class XRLightEstimate {
+      constructor() {
+          this.primaryLightDirection = new DOMPointReadOnly(-1 / Math.sqrt(3), 1 / Math.sqrt(3), -1 / Math.sqrt(3), 0);
+          this.primaryLightIntensity = new DOMPointReadOnly(4 * Math.PI, 4 * Math.PI, 4 * Math.PI, 1);
+          const light = 4 * Math.PI;
+          const { x, y, z } = this.primaryLightDirection;
+          const basis = [0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x,
+              1.092548 * x * y, 1.092548 * y * z, 0.315392 * (3 * z * z - 1), 1.092548 * x * z, 0.546274 * (x * x - y * y)];
+          this.sphericalHarmonicsCoefficients = new Float32Array(basis.flatMap(value => [value * light, value * light, value * light]));
+      }
+  }
+  class XRDepthInformation {
+      constructor(_frame, view) {
+          this._frame = _frame;
+          this.view = view;
+          this.width = 32;
+          this.height = 32;
+          this.normDepthBufferFromNormView = new XRRigidTransform();
+          interfaceBrands.depthGeometry.add(this);
+          initializeViewGeometry(this, view.transform, projectionData(view));
+          this.rawValueToMeters = _frame.session.depthDataFormat === 'float32' ? 1 : 0.001;
+      }
+  }
+  installViewGeometry(XRDepthInformation.prototype, value => interfaceBrands.depthGeometry.has(value));
+  class XRCPUDepthInformation extends XRDepthInformation {
+      constructor(frame, view) {
+          super(frame, view);
+          this.samples = this.rawValueToMeters === 1 ? new Float32Array(this.width * this.height) : new Uint16Array(this.width * this.height);
+          const room = frame.session._device.roomFrame;
+          const projection = rayProjection(projectionData(view), view._worldMatrix);
+          if (!room || !projection)
+              return;
+          for (let y = 0; y < this.height; y++)
+              for (let x = 0; x < this.width; x++) {
+                  const ray = unprojectRay(projection, (x + 0.5) / this.width, (y + 0.5) / this.height);
+                  if (!ray)
+                      continue;
+                  const distance = room.depthDistance(projection.origin, ray.direction);
+                  if (distance !== null) {
+                      const depth = distance * ray.depthScale;
+                      const raw = Math.round(depth / this.rawValueToMeters);
+                      this.samples[y * this.width + x] = this.rawValueToMeters === 1 ? depth : raw > 0 && raw <= 65535 ? raw : 0;
+                  }
+              }
+      }
+      get data() { this._frame._assertActive(true); return this.samples.buffer; }
+      getDepthInMeters(x, y) {
+          this._frame._assertActive(true);
+          if (![x, y].every(Number.isFinite))
+              throw new TypeError('Coordinates must be finite.');
+          if (x < 0 || x > 1 || y < 0 || y > 1)
+              throw new RangeError('Depth coordinates must be in [0,1].');
+          return this.samples[Math.min(this.height - 1, Math.floor(y * this.height)) * this.width + Math.min(this.width - 1, Math.floor(x * this.width))] * this.rawValueToMeters;
+      }
+  }
+
+  var sensing = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    XRAnchor: XRAnchor,
+    XRAnchorSet: XRAnchorSet,
+    XRCPUDepthInformation: XRCPUDepthInformation,
+    XRDepthInformation: XRDepthInformation,
+    XRHand: XRHand,
+    XRJointPose: XRJointPose,
+    XRJointSpace: XRJointSpace,
+    XRLightEstimate: XRLightEstimate,
+    XRLightProbe: XRLightProbe,
+    jointObjects: jointObjects
+  });
+
+  function planeState(value) {
+      const state = interfaceBrands.planeValues.get(value);
+      if (!state)
+          throw new TypeError('Expected XRPlane.');
+      return state;
+  }
+  function planeSetState(value) {
+      const state = interfaceBrands.planeSets.get(value);
+      if (!state)
+          throw new TypeError('Expected XRPlaneSet.');
+      return state;
+  }
+  class XRPlaneSet {
+      constructor(_values) { throw new TypeError('Illegal constructor.'); }
+      get size() { return planeSetState(this).size; }
+      has(value) {
+          const set = planeSetState(this);
+          if (!arguments.length)
+              throw new TypeError('XRPlane is required.');
+          planeState(value);
+          return set.has(value);
+      }
+      values() { return planeSetState(this).values(); }
+      keys() { return this.values(); }
+      entries() { return planeSetState(this).entries(); }
+      forEach(callback, thisArg = undefined) {
+          const set = planeSetState(this);
+          if (typeof callback !== 'function')
+              throw new TypeError('Expected callable callback.');
+          for (const value of set.values())
+              Reflect.apply(callback, thisArg, [value, value, this]);
+      }
+      [Symbol.iterator]() { return this.values(); }
+  }
+  Object.defineProperties(XRPlaneSet.prototype, {
+      keys: { value: XRPlaneSet.prototype.values, writable: true, configurable: true, enumerable: true },
+      [Symbol.iterator]: { value: XRPlaneSet.prototype.values, writable: true, configurable: true },
+      [Symbol.toStringTag]: { value: 'XRPlaneSet', configurable: true },
+  });
+  const meshBindings = interfaceBrands.meshAllocations;
+  function meshState(value) {
+      const state = meshBindings.meshes.get(value);
+      if (!state)
+          throw new TypeError('Expected XRMesh.');
+      return state;
+  }
+  function meshSetState(value) {
+      const state = meshBindings.sets.get(value);
+      if (!state)
+          throw new TypeError('Expected XRMeshSet.');
+      return state;
+  }
+  class XRMeshSet {
+      constructor(_values) { throw new TypeError('Illegal constructor.'); }
+      get size() { return meshSetState(this).size; }
+      has(value) {
+          const set = meshSetState(this);
+          if (!arguments.length)
+              throw new TypeError('XRMesh is required.');
+          meshState(value);
+          return set.has(value);
+      }
+      values() { return meshSetState(this).values(); }
+      keys() { return this.values(); }
+      entries() { return meshSetState(this).entries(); }
+      forEach(callback, thisArg = undefined) {
+          const set = meshSetState(this);
+          if (typeof callback !== 'function')
+              throw new TypeError('Expected callable callback.');
+          for (const value of set.values())
+              Reflect.apply(callback, thisArg, [value, value, this]);
+      }
+      [Symbol.iterator]() { return this.values(); }
+  }
+  Object.defineProperties(XRMeshSet.prototype, {
+      keys: { value: XRMeshSet.prototype.values, writable: true, configurable: true, enumerable: true },
+      [Symbol.iterator]: { value: XRMeshSet.prototype.values, writable: true, configurable: true },
+      [Symbol.toStringTag]: { value: 'XRMeshSet', configurable: true },
+  });
+  class XRPlane {
+      constructor(_session) { throw new TypeError('Illegal constructor.'); }
+      get planeSpace() { return planeState(this).space; }
+      get polygon() { return planeState(this).polygon; }
+      get orientation() { return planeState(this).orientation; }
+      get lastChangedTime() { return planeState(this).changed; }
+      get semanticLabel() { planeState(this); return null; }
+  }
+  Object.defineProperty(XRPlane, 'length', { value: 0 });
+  Object.defineProperty(XRPlaneSet, 'length', { value: 0 });
+  Object.defineProperty(XRPlane.prototype, Symbol.toStringTag, { value: 'XRPlane', configurable: true });
+  for (const prototype of [XRPlane.prototype, XRPlaneSet.prototype]) {
+      for (const name of Object.getOwnPropertyNames(prototype)) {
+          if (name !== 'constructor')
+              Object.defineProperty(prototype, name, { enumerable: true });
+      }
+  }
+  class XRMesh {
+      constructor(_session) { throw new TypeError('Illegal constructor.'); }
+      get meshSpace() { return meshState(this).space; }
+      get vertices() { return meshState(this).vertices(); }
+      get indices() { return meshState(this).indices(); }
+      get lastChangedTime() { return meshState(this).changed(); }
+      get semanticLabel() { meshState(this); return null; }
+  }
+  Object.defineProperty(XRMesh.prototype, Symbol.toStringTag, { value: 'XRMesh', configurable: true });
+  for (const C of [XRMesh, XRMeshSet]) {
+      Object.defineProperty(C, 'length', { value: 0 });
+      for (const name of Object.getOwnPropertyNames(C.prototype)) {
+          if (name !== 'constructor')
+              Object.defineProperty(C.prototype, name, { enumerable: true });
+      }
+  }
+  class EnvironmentTracker {
+      constructor(session) {
+          this.planes = new interfaceBrands.planeAllocations.PlaneTracker(session, XRPlane.prototype, XRPlaneSet.prototype);
+          this.meshes = new interfaceBrands.meshAllocations.MeshTracker(session, XRMesh.prototype, XRMeshSet.prototype);
+      }
+      update(time) { this.meshes.update(time); this.planes.update(time); }
+      snapshot() { return { planes: this.planes.snapshot(), meshes: this.meshes.snapshot() }; }
+      clear() { this.planes.clear(); this.meshes.clear(); }
+  }
+
+  var environment = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    EnvironmentTracker: EnvironmentTracker,
+    XRMesh: XRMesh,
+    XRMeshSet: XRMeshSet,
+    XRPlane: XRPlane,
+    XRPlaneSet: XRPlaneSet
+  });
+
+  const backends = new WeakMap();
+  function createHaptics(window) {
+      const { Promise, TypeError, DOMException, String: toString } = window;
+      const toNumber = window.Math.min.bind(window.Math);
+      const document = window.document;
+      const schedule = window.setTimeout.bind(window), unschedule = window.clearTimeout.bind(window);
+      const requireBackend = (value) => {
+          const backend = backends.get(value);
+          if (!backend)
+              throw new TypeError('Expected virtual GamepadHapticActuator receiver.');
+          return backend;
+      };
+      const assertLive = (backend) => {
+          const detached = window.frameElement !== null && !window.frameElement.isConnected;
+          if (document.visibilityState === 'hidden' || !document.defaultView || window.closed || detached || !backend.live()) {
+              throw new DOMException('The document or XR input source is inactive.', 'InvalidStateError');
+          }
+      };
+      function convert(value) {
+          if (value != null && typeof value !== 'object' && typeof value !== 'function')
+              throw new TypeError('Expected GamepadEffectParameters dictionary.');
+          const dictionary = (value !== null && value !== void 0 ? value : {});
+          const result = {};
+          for (const key of ['duration', 'leftTrigger', 'rightTrigger', 'startDelay', 'strongMagnitude', 'weakMagnitude']) {
+              const member = dictionary[key];
+              let number = member === undefined ? 0 : toNumber(member);
+              if (key === 'duration' || key === 'startDelay') {
+                  number = !Number.isFinite(number) || number === 0 ? 0 : Number(BigInt.asUintN(64, BigInt(Math.trunc(number))));
+              }
+              else if (!Number.isFinite(number))
+                  throw new TypeError(`${key} must be finite.`);
+              result[key] = number;
+          }
+          return result;
+      }
+      const prototype = window.Object.defineProperties(window.Object.create(window.Object.prototype), Object.getOwnPropertyDescriptors({
+          get effects() { return requireBackend(this).effects; },
+          playEffect(type, parameters = {}) {
+              return new Promise(resolve => {
+                  const backend = requireBackend(this);
+                  if (arguments.length === 0)
+                      throw new TypeError('Effect type is required.');
+                  if (typeof type === 'symbol')
+                      throw new TypeError('Effect type cannot be a Symbol.');
+                  const effect = toString(type);
+                  if (effect !== 'dual-rumble' && effect !== 'trigger-rumble')
+                      throw new TypeError('Invalid GamepadHapticEffectType.');
+                  const params = convert(parameters);
+                  for (const key of effect === 'dual-rumble' ? ['strongMagnitude', 'weakMagnitude'] : ['strongMagnitude', 'weakMagnitude', 'leftTrigger', 'rightTrigger']) {
+                      if (params[key] < 0 || params[key] > 1)
+                          throw new TypeError(`${key} must be in [0, 1].`);
+                  }
+                  assertLive(backend);
+                  backend.cancel();
+                  if (effect !== 'dual-rumble')
+                      throw new DOMException('Only dual-rumble is simulated.', 'NotSupportedError');
+                  resolve(backend.play(params));
+              });
+          },
+          reset() {
+              return new Promise(resolve => {
+                  const backend = requireBackend(this);
+                  assertLive(backend);
+                  resolve(backend.reset());
+              });
+          },
+          [Symbol.toStringTag]: 'GamepadHapticActuator',
+      }));
+      return (live, emit) => {
+          const effects = Object.freeze(window.Array.of('dual-rumble'));
+          const settlements = new Map();
+          const settle = (resolve, result) => {
+              const timer = schedule(() => { settlements.delete(timer); resolve(result); }, 0);
+              settlements.set(timer, { resolve, result });
+          };
+          let pending;
+          const stop = (result, teardown = false) => {
+              const previous = pending;
+              if (!previous)
+                  return;
+              pending = undefined;
+              for (const timer of previous.timers)
+                  unschedule(timer);
+              emit({ state: 'idle', startDelay: 0, duration: 0, strongMagnitude: 0, weakMagnitude: 0 }, teardown);
+              if (teardown)
+                  previous.resolve(result);
+              else
+                  settle(previous.resolve, result);
+          };
+          const backend = {
+              effects, live, cancel: () => stop('preempted'),
+              reset: () => new Promise(resolve => { stop('preempted'); settle(resolve, 'complete'); }),
+              play: parameters => new Promise(resolve => {
+                  const startDelay = Math.min(5000, parameters.startDelay);
+                  const duration = Math.min(5000 - startDelay, parameters.duration);
+                  const state = { startDelay, duration, strongMagnitude: parameters.strongMagnitude, weakMagnitude: parameters.weakMagnitude };
+                  const request = { resolve, timers: [] };
+                  pending = request;
+                  const start = () => {
+                      if (pending !== request)
+                          return;
+                      if (!live() || document.visibilityState === 'hidden') {
+                          stop('preempted');
+                          return;
+                      }
+                      emit({ ...state, startDelay: 0, state: 'playing' });
+                      request.timers.push(schedule(() => { if (pending === request)
+                          stop('complete'); }, duration));
+                  };
+                  if (startDelay) {
+                      emit({ ...state, state: 'delayed' });
+                      request.timers.push(schedule(start, startDelay));
+                  }
+                  else
+                      start();
+              }),
+          };
+          const value = Object.freeze(window.Object.create(prototype));
+          backends.set(value, backend);
+          return { value, cancel: backend.cancel, retire: () => {
+                  stop('preempted', true);
+                  for (const [timer, settlement] of settlements) {
+                      unschedule(timer);
+                      settlement.resolve(settlement.result);
+                  }
+                  settlements.clear();
+              } };
+      };
+  }
+
+  class DeviceAdapter {
+      constructor(global) {
+          this.global = global;
+          this.listeners = new Map();
+      }
+      addEventListener(type, listener) {
+          var _a;
+          const list = (_a = this.listeners.get(type)) !== null && _a !== void 0 ? _a : new Set();
+          list.add(listener);
+          this.listeners.set(type, list);
+      }
+      removeEventListener(type, listener) { var _a; (_a = this.listeners.get(type)) === null || _a === void 0 ? void 0 : _a.delete(listener); }
+      dispatchEvent(type, detail) {
+          var _a;
+          for (const listener of [...((_a = this.listeners.get(type)) !== null && _a !== void 0 ? _a : [])])
+              listener(detail);
+      }
+  }
+  class ControllerInput {
+      constructor(primaryButtonIndex, primarySqueezeButtonIndex) {
+          this.primaryButtonIndex = primaryButtonIndex;
+          this.primarySqueezeButtonIndex = primarySqueezeButtonIndex;
+          this.active = false;
+          this.handedness = 'none';
+          this.targetRayMode = 'tracked-pointer';
+          this.primaryActionPressed = false;
+          this.primarySqueezeActionPressed = false;
+          this.axes = Object.freeze([]);
+          this.buttons = Object.freeze([]);
+          this.timestamp = 0;
+          const controller = this;
+          this.gamepadValue = Object.freeze({
+              id: '', index: -1, mapping: 'xr-standard',
+              get connected() { return controller.active; },
+              get timestamp() { return controller.timestamp; },
+              get axes() { return controller.axes; },
+              get buttons() { return controller.buttons; },
+              vibrationActuator: null, hapticActuators: Object.freeze([]),
+          });
+          this.inputSource = {
+              get handedness() { return controller.handedness; },
+              get targetRayMode() { return controller.targetRayMode; },
+              get profiles() { return controller.targetRayMode === 'screen' ? ['generic-touchscreen'] : ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']; },
+              get gamepad() { return controller.gamepadValue; },
+          };
+      }
+      updateFromGamepad(gamepad) {
+          this.handedness = gamepad.hand;
+          this.timestamp = performance.now();
+          this.axes = Object.freeze([...gamepad.axes]);
+          this.buttons = Object.freeze(gamepad.buttons.map((button, index) => Object.freeze(index === 2 ? { pressed: false, touched: false, value: 0 } : { ...button, touched: button.pressed })));
+      }
+  }
+  class SourceGamepad {
+      constructor(mapping, actuator = null) {
+          this.connected = true;
+          this.timestamp = 0;
+          this.axes = Object.freeze([]);
+          this.buttons = Object.freeze([]);
+          const state = this;
+          this.value = Object.freeze({
+              id: '', index: -1, mapping,
+              get connected() { return state.connected; },
+              get timestamp() { return state.timestamp; },
+              get axes() { return state.axes; },
+              get buttons() { return state.buttons; },
+              vibrationActuator: actuator, hapticActuators: Object.freeze([]),
+          });
+      }
+      sample(gamepad) {
+          if (!this.connected)
+              return;
+          this.timestamp = gamepad.timestamp;
+          this.axes = Object.freeze([...gamepad.axes]);
+          this.buttons = Object.freeze(gamepad.buttons.map(button => Object.freeze({ pressed: button.pressed, touched: button.touched, value: button.value })));
+      }
+      retire() { this.connected = false; }
+  }
+
+  function point(value, direction = false) {
+      if (value !== null && value !== undefined && Object(value) !== value)
+          throw new TypeError('Expected point dictionary.');
+      const input = value;
+      const out = { w: direction ? 0 : 1, x: 0, y: 0, z: direction ? -1 : 0 };
+      for (const key of ['w', 'x', 'y', 'z']) {
+          const member = input === null || input === void 0 ? void 0 : input[key];
+          if (member !== undefined)
+              out[key] = +member;
+          if (direction && !Number.isFinite(out[key]))
+              throw new TypeError('Direction members must be finite doubles.');
+      }
+      return out;
+  }
+  function rayState(value) {
+      const state = interfaceBrands.rays.get(value);
+      if (!state)
+          throw new TypeError('Expected XRRay.');
+      return state;
+  }
+  class XRRay extends interfaceBrands.hitTestAllocations.RayAllocation {
+      constructor(origin = {}, direction = {}) {
+          let p, d;
+          if (arguments.length === 1 && transformObjects.has(origin)) {
+              const m = transformMatrix(origin);
+              p = { x: m[12], y: m[13], z: m[14], w: 1 };
+              d = { x: -m[8], y: -m[9], z: -m[10], w: 0 };
+          }
+          else {
+              p = point(origin);
+              d = point(direction, true);
+          }
+          if (p.w !== 1 || d.w !== 0 || (d.x === 0 && d.y === 0 && d.z === 0))
+              throw new TypeError('Invalid ray origin or direction.');
+          super(p, d);
+      }
+      get origin() { return rayState(this).origin; }
+      get direction() { return rayState(this).direction; }
+      get matrix() { return rayState(this).matrix(); }
+  }
+  enumerableMembers(XRRay.prototype, ['origin', 'direction', 'matrix']);
+  Object.defineProperty(XRRay.prototype, Symbol.toStringTag, { value: 'XRRay', configurable: true });
+
   const REVISION = '186';
   const CullFaceNone = 0;
   const CullFaceBack = 1;
@@ -24262,2300 +26421,6 @@ void main() {
   	}
   }
 
-  function roomMeshes(room) {
-      const meshes = [];
-      room === null || room === void 0 ? void 0 : room.traverse(object => { if (object.isMesh === true && object.name !== 'sky')
-          meshes.push(object); });
-      return meshes;
-  }
-  function roomSurfaces(room) {
-      var _a;
-      room === null || room === void 0 ? void 0 : room.updateWorldMatrix(true, true);
-      const surfaces = [];
-      for (const mesh of roomMeshes(room)) {
-          const positions = mesh.geometry.getAttribute('position');
-          if (!positions)
-              continue;
-          const indices = mesh.geometry.index;
-          const count = (_a = indices === null || indices === void 0 ? void 0 : indices.count) !== null && _a !== void 0 ? _a : positions.count;
-          for (let i = 0; i + 2 < count; i += 3) {
-              const points = [0, 1, 2].map(j => new Vector3().fromBufferAttribute(positions, indices ? indices.getX(i + j) : i + j).applyMatrix4(mesh.matrixWorld));
-              const x = points[1].clone().sub(points[0]);
-              const edge = points[2].clone().sub(points[0]);
-              const y = x.clone().cross(edge);
-              if (y.lengthSq() < 1e-12)
-                  continue;
-              x.normalize();
-              y.normalize();
-              const z = x.clone().cross(y);
-              const center = points[0].clone().add(points[1]).add(points[2]).multiplyScalar(1 / 3);
-              const matrix = new Matrix4().makeBasis(x, y, z).setPosition(center);
-              const vertices = points.flatMap(point => { const delta = point.clone().sub(center); return [delta.dot(x), 0, delta.dot(z)]; });
-              surfaces.push({ key: `${mesh.uuid}:${i}`, matrix: new Float32Array(matrix.elements), vertices,
-                  orientation: Math.abs(y.y) > 0.999 ? 'horizontal' : Math.abs(y.y) < 0.001 ? 'vertical' : null });
-          }
-      }
-      return surfaces;
-  }
-
-  function createMeshAllocations(sessions) {
-      const meshes = new WeakMap();
-      const sets = new WeakMap();
-      const meshBindings = Object.freeze({
-          meshes: Object.freeze({ get: (value) => meshes.get(value) }),
-          sets: Object.freeze({ get: (value) => sets.get(value) })
-      });
-      const meshTracking = new WeakMap();
-      function allocateMesh(session, prototype) {
-          const state = { matrix: null, vertices: new Float32Array(), indices: new Uint32Array(), changed: 0 };
-          const space = new XRSpace(session, () => session.ended ? null : state.matrix);
-          const mesh = Object.create(prototype);
-          meshes.set(mesh, Object.freeze({ space,
-              vertices: () => new Float32Array(state.vertices),
-              indices: () => new Uint32Array(state.indices), changed: () => state.changed }));
-          meshTracking.set(mesh, state);
-          return mesh;
-      }
-      function allocateSet(values, prototype) {
-          const set = new Set(values);
-          const collection = Object.create(prototype);
-          sets.set(collection, Object.freeze({ size: set.size, has: (value) => set.has(value),
-              values: () => set.values(), entries: () => set.entries() }));
-          return collection;
-      }
-      function updateMesh(mesh, surface, time) {
-          const state = meshTracking.get(mesh);
-          const vertices = new Float32Array(surface.vertices);
-          if (state.vertices.length !== vertices.length || vertices.some((v, i) => Math.abs(v - state.vertices[i]) > 1e-5)) {
-              state.vertices = vertices;
-              state.indices = new Uint32Array([0, 1, 2]);
-              state.changed = time;
-          }
-          state.matrix = surface.matrix;
-      }
-      const trackers = new WeakMap();
-      class MeshTracker {
-          constructor(session, meshPrototype, setPrototype) {
-              if (!sessions.has(session))
-                  throw new TypeError('Expected XRSession.');
-              trackers.set(this, { session, meshes: new Map(), meshPrototype, setPrototype });
-          }
-          update(time) {
-              var _a, _b;
-              const { session, meshes, meshPrototype } = trackers.get(this);
-              const surfaces = roomSurfaces((_b = (_a = session._device.arScene) === null || _a === void 0 ? void 0 : _a.room) !== null && _b !== void 0 ? _b : null);
-              const keys = new Set(surfaces.map(surface => surface.key));
-              for (const [key, mesh] of meshes)
-                  if (!keys.has(key)) {
-                      meshTracking.get(mesh).matrix = null;
-                      meshes.delete(key);
-                  }
-              if (session.enabledFeatures.includes('mesh-detection'))
-                  for (const surface of surfaces) {
-                      let mesh = meshes.get(surface.key);
-                      if (!mesh)
-                          meshes.set(surface.key, mesh = allocateMesh(session, meshPrototype));
-                      updateMesh(mesh, surface, time);
-                  }
-          }
-          snapshot() {
-              const { meshes, setPrototype } = trackers.get(this);
-              return allocateSet(meshes.values(), setPrototype);
-          }
-          clear() {
-              const { meshes } = trackers.get(this);
-              for (const mesh of meshes.values())
-                  meshTracking.get(mesh).matrix = null;
-              meshes.clear();
-          }
-      }
-      Object.freeze(MeshTracker.prototype);
-      Object.freeze(MeshTracker);
-      return Object.freeze({ MeshTracker, ...meshBindings });
-  }
-
-  const epsilon = 1e-5;
-  const canonical = (e) => { var _a; const first = (_a = e.toArray().find(v => Math.abs(v) > epsilon)) !== null && _a !== void 0 ? _a : 1; return first < 0 ? e.negate() : e; };
-  const edgeKey = (a, b) => [a, b].map(p => p.toArray().map(v => Math.round(v / epsilon)).join(',')).sort().join(':');
-  function planeRegions(mesh) {
-      var _a;
-      const attribute = mesh.geometry.getAttribute('position');
-      if (!attribute)
-          return [];
-      const indices = mesh.geometry.index, triangles = [];
-      for (let i = 0; i + 2 < ((_a = indices === null || indices === void 0 ? void 0 : indices.count) !== null && _a !== void 0 ? _a : attribute.count); i += 3) {
-          const points = [0, 1, 2].map(j => new Vector3().fromBufferAttribute(attribute, indices ? indices.getX(i + j) : i + j));
-          if (!points.every(p => p.toArray().every(Number.isFinite)))
-              continue;
-          const normal = points[1].clone().sub(points[0]).cross(points[2].clone().sub(points[0]));
-          const area = normal.length() / 2;
-          if (area < 1e-10)
-              continue;
-          triangles.push({ ids: [i], points, normal: normal.normalize(), area });
-      }
-      const groups = [];
-      const pending = new Set(triangles);
-      for (const seed of triangles) {
-          if (!pending.delete(seed))
-              continue;
-          const group = [seed], edges = new Set();
-          const addEdges = (r) => r.points.forEach((p, i) => edges.add(edgeKey(p, r.points[(i + 1) % 3])));
-          addEdges(seed);
-          for (let changed = true; changed;) {
-              changed = false;
-              for (const candidate of pending) {
-                  if (seed.normal.dot(candidate.normal) < 1 - 1e-8 || candidate.points.some(p => Math.abs(p.clone().sub(seed.points[0]).dot(seed.normal)) > epsilon))
-                      continue;
-                  if (!candidate.points.some((p, i) => edges.has(edgeKey(p, candidate.points[(i + 1) % 3]))))
-                      continue;
-                  pending.delete(candidate);
-                  group.push(candidate);
-                  addEdges(candidate);
-                  changed = true;
-              }
-          }
-          groups.push(group);
-      }
-      const regions = [];
-      for (const group of groups) {
-          const edges = new Map();
-          for (const triangle of group)
-              triangle.points.forEach((p, i) => {
-                  const q = triangle.points[(i + 1) % 3], key = edgeKey(p, q), edge = edges.get(key);
-                  if (edge)
-                      edge.count++;
-                  else
-                      edges.set(key, { a: p, b: q, count: 1 });
-              });
-          const boundary = [...edges.values()].filter(e => e.count === 1);
-          const directions = boundary.map(e => canonical(e.b.clone().sub(e.a)));
-          directions.sort((a, b) => Math.abs(b.lengthSq() - a.lengthSq()) > epsilon ? b.lengthSq() - a.lengthSq() : b.x - a.x || b.y - a.y || b.z - a.z);
-          if (!directions.length)
-              continue;
-          const x = directions[0].normalize(), normal = group[0].normal, z = x.clone().cross(normal);
-          const projected = boundary.map(e => ({ a: [e.a.dot(x), e.a.dot(z)], b: [e.b.dot(x), e.b.dot(z)] }));
-          const coordinates = projected.flatMap(e => [e.a[0], e.b[0]]).sort((a, b) => a - b);
-          const cuts = coordinates.filter((v, i) => !i || v - coordinates[i - 1] > epsilon);
-          const distance = group[0].points[0].dot(normal);
-          const point = (u, v) => x.clone().multiplyScalar(u).addScaledVector(z, v).addScaledVector(normal, distance);
-          const at = (e, u) => e.a[1] + (e.b[1] - e.a[1]) * (u - e.a[0]) / (e.b[0] - e.a[0]);
-          let part = 0;
-          for (let i = 0; i + 1 < cuts.length; i++) {
-              const left = cuts[i], right = cuts[i + 1], mid = (left + right) / 2;
-              const hits = projected.filter(e => mid > Math.min(e.a[0], e.b[0]) && mid < Math.max(e.a[0], e.b[0])).sort((a, b) => at(a, mid) - at(b, mid));
-              for (let j = 0; j + 1 < hits.length; j += 2) {
-                  const a = hits[j], b = hits[j + 1];
-                  const points = [point(left, at(a, left)), point(right, at(a, right)), point(right, at(b, right)), point(left, at(b, left))];
-                  const unique = points.filter((p, k) => p.distanceTo(points[(k + 1) % 4]) > epsilon);
-                  if (unique.length < 3)
-                      continue;
-                  regions.push({ ids: [group[0].ids[0], part++], points: unique, normal, area: 0, axis: x });
-              }
-          }
-      }
-      return regions.map(region => {
-          const axis = region.axis;
-          const origin = region.points[0].clone().applyMatrix4(mesh.matrixWorld);
-          const x = region.points[0].clone().add(axis).applyMatrix4(mesh.matrixWorld).sub(origin).normalize();
-          const normalMatrix = new Matrix4().copy(mesh.matrixWorld).invert().transpose();
-          const y = region.normal.clone().transformDirection(normalMatrix);
-          const z = x.clone().cross(y).normalize();
-          const points = region.points.map(p => p.clone().applyMatrix4(mesh.matrixWorld).sub(origin));
-          const xs = points.map(p => p.dot(x)), zs = points.map(p => p.dot(z));
-          const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cz = (Math.min(...zs) + Math.max(...zs)) / 2;
-          const center = origin.addScaledVector(x, cx).addScaledVector(z, cz);
-          return { key: `${mesh.uuid}:${region.ids.join(',')}`, matrix: new Float32Array(new Matrix4().makeBasis(x, y, z).setPosition(center).elements),
-              vertices: points.flatMap((p, i) => [xs[i] - cx, 0, zs[i] - cz]),
-              orientation: Math.abs(y.y) > 0.999 ? 'horizontal' : Math.abs(y.y) < 0.001 ? 'vertical' : null };
-      });
-  }
-
-  function createPlaneAllocations(sessions) {
-      const tracking = new WeakMap();
-      const planes = new WeakMap();
-      const sets = new WeakMap();
-      function allocatePlane(session, prototype) {
-          const state = { space: null, polygon: Object.freeze([]),
-              orientation: null, changed: 0, matrix: null, signature: [] };
-          state.space = new XRSpace(session, () => session.ended || !state.matrix ? null : clone$1(state.matrix));
-          const plane = Object.create(prototype);
-          tracking.set(plane, state);
-          planes.set(plane, Object.freeze({ space: state.space,
-              get polygon() { return state.polygon; }, get orientation() { return state.orientation; },
-              get changed() { return state.changed; } }));
-          return plane;
-      }
-      function allocateSet(values, prototype) {
-          const set = new Set(values), collection = Object.create(prototype);
-          sets.set(collection, Object.freeze({ size: set.size, has: (value) => set.has(value),
-              values: () => set.values(), entries: () => set.entries() }));
-          return collection;
-      }
-      function updatePlane(plane, surface, time) {
-          const state = tracking.get(plane);
-          if (state.signature.length !== surface.vertices.length || surface.vertices.some((v, i) => Math.abs(v - state.signature[i]) > 1e-5) || state.orientation !== surface.orientation) {
-              state.changed = time;
-              state.signature = surface.vertices.slice();
-              state.polygon = Object.freeze(Array.from({ length: surface.vertices.length / 3 }, (_, i) => Object.freeze(new DOMPointReadOnly(surface.vertices[i * 3], 0, surface.vertices[i * 3 + 2], 1))));
-          }
-          state.orientation = surface.orientation;
-          state.matrix = surface.matrix;
-      }
-      const trackers = new WeakMap();
-      class PlaneTracker {
-          constructor(session, planePrototype, setPrototype) {
-              if (!sessions.has(session))
-                  throw new TypeError('Expected XRSession.');
-              trackers.set(this, { session, planes: new Map(), planePrototype, setPrototype });
-          }
-          update(time) {
-              var _a, _b;
-              if (!Number.isFinite(time))
-                  throw new TypeError('Expected finite frame time.');
-              const { session, planes, planePrototype } = trackers.get(this);
-              const surfaces = roomMeshes((_b = (_a = session._device.arScene) === null || _a === void 0 ? void 0 : _a.room) !== null && _b !== void 0 ? _b : null).flatMap(planeRegions);
-              const keys = new Set(surfaces.map(surface => surface.key));
-              for (const [key, plane] of planes)
-                  if (!keys.has(key)) {
-                      tracking.get(plane).matrix = null;
-                      planes.delete(key);
-                  }
-              if (!session.ended && session.enabledFeatures.includes('plane-detection'))
-                  for (const surface of surfaces) {
-                      let plane = planes.get(surface.key);
-                      if (!plane)
-                          planes.set(surface.key, plane = allocatePlane(session, planePrototype));
-                      updatePlane(plane, surface, time);
-                  }
-          }
-          snapshot() {
-              const { planes, setPrototype } = trackers.get(this);
-              return allocateSet(planes.values(), setPrototype);
-          }
-          clear() {
-              const { planes } = trackers.get(this);
-              for (const plane of planes.values())
-                  tracking.get(plane).matrix = null;
-              planes.clear();
-          }
-      }
-      Object.freeze(PlaneTracker.prototype);
-      Object.freeze(PlaneTracker);
-      return Object.freeze({ PlaneTracker,
-          planes: Object.freeze({ get: (value) => planes.get(value) }),
-          sets: Object.freeze({ get: (value) => sets.get(value) }) });
-  }
-
-  function createHitTestAllocations(brands) {
-      const rays = new WeakMap();
-      const hitSources = new WeakMap();
-      const transientHitSources = new WeakMap();
-      const hitResults = new WeakMap();
-      const transientHitResults = new WeakMap();
-      function sourceRecord(session, options, extra, membership, source) {
-          const offsetRay = options.offsetRay;
-          if (!brands.sessions.has(session) || !rays.has(offsetRay))
-              throw new TypeError('Expected session and ray.');
-          const entityTypes = Object.freeze([...options.entityTypes]);
-          if (entityTypes.some(type => !['plane', 'mesh', 'point'].includes(type)))
-              throw new TypeError('Invalid entity type.');
-          return Object.freeze({ ...extra, session, offsetRay, entityTypes,
-              get active() { return membership.has(source); } });
-      }
-      class RayAllocation {
-          constructor(p, d) {
-              p = { x: +p.x, y: +p.y, z: +p.z, w: +p.w };
-              d = { x: +d.x, y: +d.y, z: +d.z, w: +d.w };
-              if (p.w !== 1 || d.w !== 0 || ![d.x, d.y, d.z].every(Number.isFinite) || (d.x === 0 && d.y === 0 && d.z === 0))
-                  throw new TypeError('Invalid ray.');
-              const scale = Math.max(Math.abs(d.x), Math.abs(d.y), Math.abs(d.z));
-              const length = Math.hypot(d.x / scale, d.y / scale, d.z / scale);
-              d.x = d.x / scale / length;
-              d.y = d.y / scale / length;
-              d.z = d.z / scale / length;
-              const origin = Object.freeze(new DOMPointReadOnly(p.x, p.y, p.z, p.w));
-              const direction = Object.freeze(new DOMPointReadOnly(d.x, d.y, d.z, d.w));
-              let matrix;
-              rays.set(this, Object.freeze({ origin, direction, matrix: () => {
-                      if (!matrix || matrix.buffer.byteLength === 0) {
-                          const rotation = create$3();
-                          const sine = Math.hypot(d.x, d.y);
-                          if (sine > 0) {
-                              fromRotation(rotation, Math.atan2(sine, -d.z), [d.y / sine, -d.x / sine, 0]);
-                          }
-                          else if (d.z > 0)
-                              fromRotation(rotation, Math.PI, [1, 0, 0]);
-                          rotation[12] = p.x;
-                          rotation[13] = p.y;
-                          rotation[14] = p.z;
-                          matrix = new Float32Array(rotation);
-                      }
-                      return matrix;
-                  } }));
-          }
-      }
-      class HitSourceAllocation {
-          constructor(session, options) {
-              const space = options.space;
-              if (!brands.spaces.has(space))
-                  throw new TypeError('Expected XRSpace.');
-              hitSources.set(this, sourceRecord(session, options, { space }, session._hitSources, this));
-          }
-      }
-      class TransientHitSourceAllocation {
-          constructor(session, options) {
-              const profile = `${options.profile}`;
-              transientHitSources.set(this, sourceRecord(session, options, { profile }, session._transientSources, this));
-          }
-      }
-      class HitResultAllocation {
-          constructor(frame, transform) {
-              if (!brands.frames.has(frame) || !brands.transforms.has(transform))
-                  throw new TypeError('Expected frame and transform.');
-              hitResults.set(this, Object.freeze({ frame, transform }));
-          }
-      }
-      class TransientHitResultAllocation {
-          constructor(frame, results, inputSource) {
-              if (!brands.frames.has(frame) || !brands.inputSources.has(inputSource))
-                  throw new TypeError('Expected frame and input source.');
-              const snapshot = [...results];
-              if (snapshot.some(result => { var _a; return ((_a = hitResults.get(result)) === null || _a === void 0 ? void 0 : _a.frame) !== frame; }))
-                  throw new TypeError('Expected frame hit results.');
-              transientHitResults.set(this, Object.freeze({ inputSource, results: Object.freeze(snapshot) }));
-          }
-      }
-      function reader(map) {
-          return Object.freeze({ get: (value) => map.get(value), has: (value) => map.has(value) });
-      }
-      for (const C of [RayAllocation, HitSourceAllocation, TransientHitSourceAllocation, HitResultAllocation, TransientHitResultAllocation]) {
-          Object.freeze(C.prototype);
-          Object.freeze(C);
-      }
-      return Object.freeze({ RayAllocation, HitSourceAllocation, TransientHitSourceAllocation, HitResultAllocation, TransientHitResultAllocation,
-          rays: reader(rays), hitSources: reader(hitSources), transientHitSources: reader(transientHitSources),
-          hitResults: reader(hitResults), transientHitResults: reader(transientHitResults) });
-  }
-
-  const jointNames = Object.freeze(['wrist', 'thumb-metacarpal', 'thumb-phalanx-proximal', 'thumb-phalanx-distal', 'thumb-tip',
-      ...['index-finger', 'middle-finger', 'ring-finger', 'pinky-finger'].flatMap(finger => ['metacarpal', 'phalanx-proximal', 'phalanx-intermediate', 'phalanx-distal', 'tip'].map(bone => `${finger}-${bone}`))]);
-  function createHandAllocations(inputs, poseValues) {
-      const frames = new WeakMap();
-      const hands = new WeakMap();
-      const joints = new WeakMap();
-      const poses = new WeakMap();
-      const iterators = new WeakMap();
-      const sourceHands = new WeakMap();
-      const backends = new WeakMap(), trackers = new WeakMap();
-      function allocateHand(backend, source, controller) {
-          const { session } = backend;
-          const collection = new Map();
-          const hand = Object.create(backend.hand);
-          for (const [index, name] of jointNames.entries()) {
-              const radius = Math.fround(index === 0 ? 0.018 : name.endsWith('tip') ? 0.007 : 0.009);
-              const update = () => {
-                  if (session.ended || !Array.from(session.inputSources).includes(source))
-                      return null;
-                  const gamepad = session._device.gamepads[controller];
-                  if (!gamepad)
-                      return null;
-                  const matrix = fromRotationTranslation(create$3(), gamepad.pose.orientation, gamepad.pose.position);
-                  if (index === 0)
-                      return matrix;
-                  const finger = index <= 4 ? 0 : 1 + Math.floor((index - 5) / 5);
-                  const joint = index <= 4 ? index : 1 + (index - 5) % 5;
-                  const side = gamepad.hand === 'left' ? -1 : 1, curled = gamepad.buttons[0].pressed;
-                  const position = (bone) => fromValues((finger - 2) * 0.019 * side, curled ? -bone * 0.009 : 0, -0.025 - bone * (curled ? 0.008 : 0.025));
-                  const origin = position(joint);
-                  const target = name.endsWith('tip') ? add$1(create$2(), origin, subtract(create$2(), origin, position(joint - 1))) : position(joint + 1);
-                  return multiply(matrix, matrix, targetTo(create$3(), origin, target, [0, 1, 0]));
-              };
-              const space = new XRSpace(session, update);
-              Reflect.deleteProperty(space, 'matrixProvider');
-              Object.defineProperty(space, '_session', { value: session, configurable: false, writable: false });
-              Object.setPrototypeOf(space, backend.joint);
-              joints.set(space, Object.freeze({ name, radius, session, update }));
-              collection.set(name, space);
-          }
-          hands.set(hand, Object.freeze({ size: collection.size, get: (name) => collection.get(name),
-              keys: () => collection.keys(), values: () => collection.values(), entries: () => collection.entries() }));
-          sourceHands.set(source, hand);
-          return hand;
-      }
-      class HandTracker {
-          constructor(session, hand, joint, pose) {
-              const backend = backends.get(session);
-              if (!backend)
-                  throw new TypeError('Expected allocated hand backend.');
-              trackers.set(this, backend);
-          }
-          hand(source, raw) {
-              const backend = trackers.get(this);
-              if (!backend || !inputs.has(source))
-                  throw new TypeError('Expected XRInputSource.');
-              const existing = sourceHands.get(source);
-              if (existing) {
-                  if (joints.get(hands.get(existing).get('wrist')).session !== backend.session)
-                      invalidState('Foreign hand source.');
-                  return existing;
-              }
-              return invalidState('Source has no allocated hand.');
-          }
-      }
-      function pose(frame, joint, base) {
-          const state = frames.get(frame), metadata = joints.get(joint);
-          if (!state || !metadata)
-              throw new TypeError('Expected frame and joint.');
-          frame._assertActive();
-          state.session._owns(joint);
-          state.session._owns(base);
-          if (!metadata.update())
-              return null;
-          const relative = relativePose(joint, base);
-          if (!relative)
-              return null;
-          const geometry = state.pose(relative.matrix, relative.emulated);
-          const result = Object.create(backends.get(state.session).pose);
-          poseValues.set(result, { transform: geometry.transform, emulatedPosition: geometry.emulatedPosition });
-          poses.set(result, metadata.radius);
-          return result;
-      }
-      Object.freeze(HandTracker.prototype);
-      Object.freeze(HandTracker);
-      const bindings = Object.freeze({ HandTracker, pose,
-          iterator: (hand, kind, prototype) => {
-              const state = hands.get(hand);
-              if (!state)
-                  throw new TypeError('Expected XRHand.');
-              const iterator = Object.create(prototype);
-              iterators.set(iterator, state[kind]());
-              return iterator;
-          },
-          next: (value) => {
-              const iterator = iterators.get(value);
-              if (!iterator)
-                  throw new TypeError('Expected XRHand Iterator.');
-              return iterator.next();
-          },
-          sources: Object.freeze({ get: (value) => sourceHands.get(value) }),
-          hands: Object.freeze({ get: (value) => hands.get(value) }),
-          joints: Object.freeze({ get: (value) => joints.get(value), has: (value) => joints.has(value) }),
-          poses: Object.freeze({ get: (value) => poses.get(value) }) });
-      const initialize = (session, hand, joint, pose) => {
-          if (backends.has(session))
-              throw new TypeError('Hand backend already allocated.');
-          const backend = { session, hand, joint, pose };
-          backends.set(session, backend);
-          return { hand: (source, controller) => { var _a; return (_a = sourceHands.get(source)) !== null && _a !== void 0 ? _a : allocateHand(backend, source, controller); },
-              frame: (frame, pose) => { frames.set(frame, { session, pose }); } };
-      };
-      return { bindings, initialize };
-  }
-
-  let initializeHandBackend;
-  function createBrands() {
-      const frames = new WeakSet(), spaces = new WeakSet();
-      const sessions = new WeakSet(), inputSources = new WeakSet();
-      class SessionObject extends EventTarget {
-          constructor() { super(); sessions.add(this); }
-      }
-      class InputSourceObject {
-          constructor() { inputSources.add(this); }
-      }
-      class FrameObject {
-          constructor() { frames.add(this); }
-      }
-      class SpaceObject extends EventTarget {
-          constructor() { super(); spaces.add(this); }
-      }
-      Object.freeze(FrameObject.prototype);
-      Object.freeze(FrameObject);
-      Object.freeze(SpaceObject.prototype);
-      Object.freeze(SpaceObject);
-      Object.freeze(SessionObject.prototype);
-      Object.freeze(SessionObject);
-      Object.freeze(InputSourceObject.prototype);
-      Object.freeze(InputSourceObject);
-      const transforms = new WeakMap();
-      const hitTestAllocations = createHitTestAllocations({ sessions, spaces, frames, inputSources, transforms });
-      const planeAllocations = createPlaneAllocations(sessions);
-      const frameValues = new WeakMap();
-      const poseValues = new WeakMap();
-      const { bindings: handAllocations, initialize } = createHandAllocations(inputSources, poseValues);
-      initializeHandBackend = initialize;
-      return Object.freeze({ FrameObject, SpaceObject, SessionObject, InputSourceObject,
-          handAllocations,
-          layerAllocations: createLayerAllocations(sessions),
-          meshAllocations: createMeshAllocations(sessions),
-          planeAllocations,
-          planeValues: planeAllocations.planes,
-          planeSets: planeAllocations.sets,
-          roomCaptures: new WeakMap(),
-          hitTestAllocations,
-          rays: hitTestAllocations.rays,
-          hitSources: hitTestAllocations.hitSources,
-          transientHitSources: hitTestAllocations.transientHitSources,
-          hitResults: hitTestAllocations.hitResults,
-          transientHitResults: hitTestAllocations.transientHitResults,
-          transforms,
-          referenceOffsets: new WeakMap(),
-          referenceSpaceRequests: new WeakMap(),
-          frameValues,
-          viewerPoses: new WeakMap(),
-          poses: poseValues,
-          viewerViews: new WeakMap(),
-          views: new WeakMap(),
-          viewGeometry: new WeakMap(),
-          depthGeometry: new WeakSet(),
-          spaceRelations: new WeakMap(),
-          trackingOrigins: new WeakMap(),
-          bindingSubImages: new WeakMap(),
-          viewports: new WeakMap(),
-          layerViewports: new WeakMap(),
-          eventSessions: new WeakMap(),
-          eventInputs: new WeakMap(),
-          eventChanges: new WeakMap(),
-          eventHandlers: new WeakMap(),
-          sessions: Object.freeze({ has: (value) => sessions.has(value) }),
-          inputSources: Object.freeze({ has: (value) => inputSources.has(value) }),
-          frames: Object.freeze({ has: (value) => frames.has(value) }),
-          spaces: Object.freeze({ has: (value) => spaces.has(value) }),
-          joints: handAllocations.joints, });
-  }
-  const key = Symbol.for('WebXR-emulator.interface-brands');
-  let host = globalThis;
-  if (typeof window !== 'undefined') {
-      const pending = [window], visited = new Set();
-      while (pending.length) {
-          const candidate = pending.pop();
-          if (visited.has(candidate))
-              continue;
-          visited.add(candidate);
-          try {
-              void candidate.document;
-              host = candidate;
-              if (Object.prototype.hasOwnProperty.call(candidate, key))
-                  break;
-          }
-          catch ( _a) {  }
-          try {
-              if (candidate.opener)
-                  pending.push(candidate.opener);
-          }
-          catch ( _b) {  }
-          try {
-              pending.push(candidate.parent);
-          }
-          catch ( _c) {  }
-      }
-  }
-  const shared = host;
-  if (!Object.prototype.hasOwnProperty.call(shared, key)) {
-      Object.defineProperty(shared, key, { value: createBrands() });
-  }
-  const interfaceBrands = shared[key];
-  const brandHost = host;
-  const layerBrands = interfaceBrands.layerAllocations;
-
-  const sessionObjects = interfaceBrands.sessions;
-  const frameObjects = interfaceBrands.frames;
-  const spaceObjects = interfaceBrands.spaces;
-  const compatibleContexts = new WeakSet();
-  const invalidState = (message) => { throw new DOMException(message, 'InvalidStateError'); };
-  const unsupported = (message) => { throw new DOMException(message, 'NotSupportedError'); };
-  function convertPoint(value) {
-      const empty = value === null || value === undefined;
-      if (!empty && Object(value) !== value)
-          throw new TypeError('Expected DOMPointInit.');
-      const result = { w: 1, x: 0, y: 0, z: 0 };
-      for (const key of ['w', 'x', 'y', 'z']) {
-          const component = empty ? undefined : value[key];
-          if (component !== undefined)
-              result[key] = +component;
-      }
-      return [result.x, result.y, result.z, result.w];
-  }
-  function transformState(value) {
-      const state = interfaceBrands.transforms.get(value);
-      if (!state)
-          throw new TypeError('Expected XRRigidTransform.');
-      return state;
-  }
-  const transformObjects = Object.freeze({ has: (value) => interfaceBrands.transforms.has(value) });
-  const transformMatrix = (value) => transformState(value).geometry;
-  class XRRigidTransform {
-      constructor(position = {}, orientation = {}) {
-          const p = convertPoint(position), q = convertPoint(orientation);
-          if (p[3] !== 1)
-              throw new TypeError('Position w must equal 1.');
-          if (![...p, ...q].every(Number.isFinite))
-              throw new TypeError('Transform components must be finite.');
-          const transform = rigidTransform(p, q);
-          if (!transform)
-              throw new DOMException('Orientation cannot be normalized.', 'InvalidStateError');
-          const { matrix: geometry, rotation } = transform;
-          let matrix, inverse;
-          interfaceBrands.transforms.set(this, {
-              position: new DOMPointReadOnly(...p), orientation: new DOMPointReadOnly(...rotation), geometry,
-              matrix: () => {
-                  if (!matrix || matrix.buffer.byteLength === 0)
-                      matrix = new Float32Array(geometry);
-                  return matrix;
-              },
-              inverse: () => {
-                  if (!inverse) {
-                      inverse = XRRigidTransform._fromMatrix(inverseRigidTransform(geometry));
-                      interfaceBrands.transforms.get(inverse).inverse = () => this;
-                  }
-                  return inverse;
-              },
-          });
-      }
-      static _fromMatrix(matrix) {
-          const { position: p, rotation: q } = transformComponents(matrix);
-          return new XRRigidTransform({ x: p[0], y: p[1], z: p[2] }, { x: q[0], y: q[1], z: q[2], w: q[3] });
-      }
-      get position() { return transformState(this).position; }
-      get orientation() { return transformState(this).orientation; }
-      get matrix() { return transformState(this).matrix(); }
-      get inverse() { return transformState(this).inverse(); }
-  }
-  for (const name of ['position', 'orientation', 'matrix', 'inverse']) {
-      Object.defineProperty(XRRigidTransform.prototype, name, { ...Object.getOwnPropertyDescriptor(XRRigidTransform.prototype, name), enumerable: true });
-  }
-  function initializeSpaceRelation(space, origin, offset) {
-      let tracking = interfaceBrands.trackingOrigins.get(origin);
-      if (!tracking) {
-          tracking = { emulatedPosition: false };
-          interfaceBrands.trackingOrigins.set(origin, tracking);
-      }
-      interfaceBrands.spaceRelations.set(space, { origin, offset, tracking });
-  }
-  class XRSpace extends interfaceBrands.SpaceObject {
-      get _emulatedPosition() { return interfaceBrands.spaceRelations.get(this).tracking.emulatedPosition; }
-      set _emulatedPosition(value) { interfaceBrands.spaceRelations.get(this).tracking.emulatedPosition = value; }
-      constructor(_session, matrixProvider) {
-          super();
-          this._session = _session;
-          this.matrixProvider = matrixProvider;
-          this._baseMatrix = null;
-          initializeSpaceRelation(this, matrixProvider, create$3());
-      }
-      get _inverseBaseMatrix() { return this._baseMatrix && inverseMatrix(this._baseMatrix); }
-      _update() { this._baseMatrix = this.matrixProvider(); return this._baseMatrix; }
-      _adjustForOriginOffset(_matrix) { }
-  }
-  Object.setPrototypeOf(XRSpace.prototype, EventTarget.prototype);
-  class XRReferenceSpace extends XRSpace {
-      constructor(session, _type, nativeMatrix, offset = create$3()) {
-          super(session, () => {
-              const matrix = nativeMatrix();
-              return matrix && applyOffset(matrix, offset);
-          });
-          this._type = _type;
-          this.nativeMatrix = nativeMatrix;
-          this.offset = offset;
-          this.onreset = null;
-          initializeSpaceRelation(this, nativeMatrix, offset);
-          const allocate = this.createOffsetSpace.bind(this);
-          interfaceBrands.referenceOffsets.set(this, transform => allocate(applyOffset(offset, transform)));
-      }
-      getOffsetReferenceSpace(transform) {
-          const allocate = interfaceBrands.referenceOffsets.get(this);
-          if (!allocate)
-              throw new TypeError('Expected XRReferenceSpace.');
-          return allocate(transformMatrix(transform));
-      }
-      createOffsetSpace(offset) {
-          return new XRReferenceSpace(this._session, this._type, this.nativeMatrix, offset);
-      }
-  }
-  Object.defineProperty(XRReferenceSpace.prototype, 'getOffsetReferenceSpace', { enumerable: true });
-  class XRBoundedReferenceSpace extends XRReferenceSpace {
-      constructor(session, nativeMatrix, nativeBounds, offset = create$3()) {
-          super(session, 'bounded-floor', nativeMatrix, offset);
-          this.nativeBounds = nativeBounds;
-          const bounds = offsetBounds(nativeBounds, offset);
-          this.boundsValue = Object.freeze(bounds.map(p => Object.freeze(new DOMPointReadOnly(p[0], p[1], p[2], 1))));
-      }
-      get boundsGeometry() { return this.boundsValue; }
-      getOffsetReferenceSpace(transform) {
-          return super.getOffsetReferenceSpace(transform);
-      }
-      createOffsetSpace(offset) {
-          return new XRBoundedReferenceSpace(this._session, this.nativeMatrix, this.nativeBounds, offset);
-      }
-  }
-  const geometryAllocation = Symbol('geometry allocation');
-  function requireGeometryAllocation(token) {
-      if (token !== geometryAllocation)
-          throw new TypeError('Illegal constructor.');
-  }
-  function poseState(value) {
-      const state = interfaceBrands.poses.get(value);
-      if (!state)
-          throw new TypeError('Expected XRPose.');
-      return state;
-  }
-  function relativePose(space, base) {
-      const source = interfaceBrands.spaceRelations.get(space), target = interfaceBrands.spaceRelations.get(base);
-      if (source.origin === target.origin) {
-          const matrix = relativeTransform(source.offset, target.offset);
-          return matrix && { matrix, emulated: false };
-      }
-      const world = space._update(), baseWorld = base._update();
-      const matrix = world && baseWorld && relativeTransform(world, baseWorld);
-      return matrix && { matrix, emulated: source.tracking.emulatedPosition || target.tracking.emulatedPosition };
-  }
-  class XRPose {
-      constructor(transform, emulatedPosition, token) {
-          requireGeometryAllocation(token);
-          interfaceBrands.poses.set(this, { transform, emulatedPosition });
-      }
-      get transform() { return poseState(this).transform; }
-      get emulatedPosition() { return poseState(this).emulatedPosition; }
-      get linearVelocity() { poseState(this); return null; }
-      get angularVelocity() { poseState(this); return null; }
-  }
-  class XRViewerPose extends XRPose {
-      constructor(transform, views, emulatedPosition, token) {
-          super(transform, emulatedPosition, token);
-          interfaceBrands.viewerViews.set(this, Object.freeze([...views]));
-      }
-      get views() {
-          const views = interfaceBrands.viewerViews.get(this);
-          if (!views)
-              throw new TypeError('Expected XRViewerPose.');
-          return views;
-      }
-  }
-  function viewportState(value) {
-      const state = interfaceBrands.viewports.get(value);
-      if (!state)
-          throw new TypeError('Expected XRViewport.');
-      return state;
-  }
-  class XRViewport {
-      constructor(x, y, width, height, token) {
-          requireGeometryAllocation(token);
-          interfaceBrands.viewports.set(this, { x, y, width, height });
-      }
-      get x() { return viewportState(this).x; }
-      get y() { return viewportState(this).y; }
-      get width() { return viewportState(this).width; }
-      get height() { return viewportState(this).height; }
-  }
-  function initializeViewGeometry(value, transform, projection) {
-      const geometry = Array.from(projection);
-      let array;
-      interfaceBrands.viewGeometry.set(value, { transform, projection: geometry, array: () => {
-              if (!array || array.buffer.byteLength === 0)
-                  array = new Float32Array(geometry);
-              return array;
-          } });
-  }
-  function installViewGeometry(prototype, has) {
-      for (const name of ['transform', 'projectionMatrix']) {
-          Object.defineProperty(prototype, name, { enumerable: true, configurable: true, get() {
-                  if (!has(this))
-                      throw new TypeError('Expected a view geometry receiver.');
-                  const state = interfaceBrands.viewGeometry.get(this);
-                  return name === 'transform' ? state.transform : state.array();
-              } });
-      }
-  }
-  const projectionData = (value) => {
-      const state = interfaceBrands.viewGeometry.get(value);
-      if (!state)
-          throw new TypeError('Expected view geometry.');
-      return state.projection;
-  };
-  function viewState(value) {
-      const state = interfaceBrands.views.get(value);
-      if (!state)
-          throw new TypeError('Expected XRView.');
-      return state;
-  }
-  class XRView {
-      constructor(frame, eye, transform, projection, world, index, token) {
-          requireGeometryAllocation(token);
-          interfaceBrands.views.set(this, { frame, eye, index, world });
-          initializeViewGeometry(this, transform, projection);
-      }
-      get eye() { return viewState(this).eye; }
-      get index() { return viewState(this).index; }
-      get recommendedViewportScale() { viewState(this); return null; }
-      get isFirstPersonObserver() { viewState(this); return false; }
-      get _frame() { return viewState(this).frame; }
-      get _worldMatrix() { return viewState(this).world; }
-      requestViewportScale(scale) {
-          viewState(this);
-          if (arguments.length < 1)
-              throw new TypeError('Expected scale.');
-          if (scale !== null && scale !== undefined && !Number.isFinite(+scale))
-              throw new TypeError('Expected a finite double.');
-      }
-  }
-  installViewGeometry(XRView.prototype, value => interfaceBrands.views.has(value));
-  function enumerableMembers(prototype, names) {
-      for (const name of names)
-          Object.defineProperty(prototype, name, { ...Object.getOwnPropertyDescriptor(prototype, name), enumerable: true });
-  }
-  enumerableMembers(XRPose.prototype, ['transform', 'emulatedPosition', 'linearVelocity', 'angularVelocity']);
-  enumerableMembers(XRViewerPose.prototype, ['views']);
-  enumerableMembers(XRViewport.prototype, ['x', 'y', 'width', 'height']);
-  enumerableMembers(XRView.prototype, ['eye', 'index', 'recommendedViewportScale', 'isFirstPersonObserver', 'requestViewportScale']);
-
-  var geometry = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    XRBoundedReferenceSpace: XRBoundedReferenceSpace,
-    XRPose: XRPose,
-    XRReferenceSpace: XRReferenceSpace,
-    XRRigidTransform: XRRigidTransform,
-    XRSpace: XRSpace,
-    XRView: XRView,
-    XRViewerPose: XRViewerPose,
-    XRViewport: XRViewport,
-    compatibleContexts: compatibleContexts,
-    enumerableMembers: enumerableMembers,
-    frameObjects: frameObjects,
-    geometryAllocation: geometryAllocation,
-    initializeViewGeometry: initializeViewGeometry,
-    installViewGeometry: installViewGeometry,
-    invalidState: invalidState,
-    projectionData: projectionData,
-    relativePose: relativePose,
-    requireGeometryAllocation: requireGeometryAllocation,
-    sessionObjects: sessionObjects,
-    spaceObjects: spaceObjects,
-    transformMatrix: transformMatrix,
-    transformObjects: transformObjects,
-    unsupported: unsupported,
-    viewState: viewState
-  });
-
-  function installWebGLCompatibility() {
-      for (const Context of [globalThis.WebGLRenderingContext, globalThis.WebGL2RenderingContext]) {
-          if (!Context)
-              continue;
-          installOpaqueFramebufferGuards(Context);
-          Context.prototype.makeXRCompatible = function () {
-              if (this.isContextLost())
-                  return Promise.reject(new DOMException('WebGL context is lost.', 'InvalidStateError'));
-              compatibleContexts.add(this);
-              return Promise.resolve();
-          };
-      }
-      const patchCanvas = (prototype) => {
-          const original = prototype.getContext;
-          Object.defineProperty(prototype, 'getContext', { configurable: true, writable: true,
-              value(type, options) {
-                  const webgl = type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl';
-                  const requested = webgl && !!(options === null || options === void 0 ? void 0 : options.xrCompatible);
-                  const context = original.call(this, type, requested ? { ...options, xrCompatible: false } : options);
-                  if (requested && (context instanceof WebGLRenderingContext || (typeof WebGL2RenderingContext !== 'undefined' && context instanceof WebGL2RenderingContext)))
-                      compatibleContexts.add(context);
-                  return context;
-              },
-          });
-      };
-      patchCanvas(HTMLCanvasElement.prototype);
-      if (typeof OffscreenCanvas !== 'undefined')
-          patchCanvas(OffscreenCanvas.prototype);
-  }
-
-  function convertWebGLLayerOptions(value) {
-      if (value != null && typeof value !== 'object' && typeof value !== 'function')
-          throw new TypeError('Expected XRWebGLLayerInit dictionary.');
-      const dictionary = (value !== null && value !== void 0 ? value : {});
-      const result = {};
-      for (const key of ['alpha', 'antialias', 'depth', 'framebufferScaleFactor', 'ignoreDepthValues', 'stencil']) {
-          const member = dictionary[key];
-          if (key === 'framebufferScaleFactor') {
-              const number = member === undefined ? 1 : +member;
-              if (!Number.isFinite(number))
-                  throw new TypeError('framebufferScaleFactor must be a finite double.');
-              result[key] = number;
-          }
-          else
-              result[key] = member === undefined ? ['alpha', 'antialias', 'depth'].includes(key) : Boolean(member);
-      }
-      return result;
-  }
-  function preserve(gl, action) {
-      return compositorOperation(() => {
-          const gl2 = gl instanceof WebGL2RenderingContext ? gl : null;
-          const draw = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-          const read = gl2 === null || gl2 === void 0 ? void 0 : gl2.getParameter(gl2.READ_FRAMEBUFFER_BINDING);
-          const renderbuffer = gl.getParameter(gl.RENDERBUFFER_BINDING);
-          const texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
-          const unpack = gl2 === null || gl2 === void 0 ? void 0 : gl2.getParameter(gl2.PIXEL_UNPACK_BUFFER_BINDING);
-          const pack = gl2 === null || gl2 === void 0 ? void 0 : gl2.getParameter(gl2.PIXEL_PACK_BUFFER_BINDING);
-          const pixelStore = [gl.PACK_ALIGNMENT, gl.UNPACK_ALIGNMENT, ...(gl2 ? [gl2.PACK_ROW_LENGTH, gl2.PACK_SKIP_PIXELS, gl2.PACK_SKIP_ROWS, gl2.UNPACK_ROW_LENGTH, gl2.UNPACK_SKIP_PIXELS, gl2.UNPACK_SKIP_ROWS] : [])].map(key => [key, gl.getParameter(key)]);
-          const mask = gl.getParameter(gl.COLOR_WRITEMASK);
-          const depthMask = gl.getParameter(gl.DEPTH_WRITEMASK);
-          const front = gl.getParameter(gl.STENCIL_WRITEMASK), back = gl.getParameter(gl.STENCIL_BACK_WRITEMASK);
-          const color = gl.getParameter(gl.COLOR_CLEAR_VALUE);
-          const depth = gl.getParameter(gl.DEPTH_CLEAR_VALUE), stencil = gl.getParameter(gl.STENCIL_CLEAR_VALUE);
-          const enabled = [gl.SCISSOR_TEST, ...(gl2 ? [gl2.RASTERIZER_DISCARD] : [])].map(cap => [cap, gl.isEnabled(cap)]);
-          try {
-              if (gl2) {
-                  gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, null);
-                  gl2.bindBuffer(gl2.PIXEL_UNPACK_BUFFER, null);
-              }
-              for (const [key] of pixelStore)
-                  gl.pixelStorei(key, key === gl.PACK_ALIGNMENT || key === gl.UNPACK_ALIGNMENT ? 1 : 0);
-              return action();
-          }
-          finally {
-              for (const [key, value] of pixelStore)
-                  gl.pixelStorei(key, value);
-              if (gl2) {
-                  gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, pack);
-                  gl2.bindBuffer(gl2.PIXEL_UNPACK_BUFFER, unpack);
-                  gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, read);
-              }
-              gl.bindFramebuffer(gl2 ? gl2.DRAW_FRAMEBUFFER : gl.FRAMEBUFFER, draw);
-              gl.bindRenderbuffer(gl.RENDERBUFFER, renderbuffer);
-              gl.bindTexture(gl.TEXTURE_2D, texture);
-              gl.colorMask(mask[0], mask[1], mask[2], mask[3]);
-              gl.depthMask(depthMask);
-              gl.stencilMaskSeparate(gl.FRONT, front);
-              gl.stencilMaskSeparate(gl.BACK, back);
-              gl.clearColor(color[0], color[1], color[2], color[3]);
-              gl.clearDepth(depth);
-              gl.clearStencil(stencil);
-              for (const [cap, value] of enabled)
-                  value ? gl.enable(cap) : gl.disable(cap);
-          }
-      });
-  }
-  class XRFramebuffer {
-      constructor(gl, size, options, stereo) {
-          var _a;
-          this.gl = gl;
-          this.options = options;
-          this.active = false;
-          this.alive = true;
-          this.dirty = false;
-          this.canvas = document.createElement('canvas');
-          this.resolve = null;
-          this.texture = null;
-          this.buffers = [];
-          this.lastStereo = null;
-          const scale = Math.max(1 / 16, Math.min(2, options.framebufferScaleFactor));
-          const maximum = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
-          let width = Math.max(stereo ? 2 : 1, Math.min(maximum, Math.floor(size.width * scale)));
-          let height = Math.max(1, Math.min(maximum, Math.floor(size.height * scale)));
-          const reduction = Math.min(1, Math.sqrt(4194304 / (width * height)));
-          this.width = width = Math.max(stereo ? 2 : 1, Math.floor(width * reduction));
-          this.height = height = Math.max(1, Math.floor(height * reduction));
-          this.canvas.width = width;
-          this.canvas.height = height;
-          this.canvas.style.width = '100%';
-          this.canvas.style.height = '100%';
-          try {
-              const output = this.canvas.getContext('2d', { colorSpace: 'srgb' });
-              if (!output)
-                  throw new Error('Unable to create presentation context.');
-              this.output = output;
-              this.image = output.createImageData(width, height);
-              this.pixels = new Uint8Array(width * height * 4);
-          }
-          catch (_b) {
-              throw new DOMException('Unable to allocate XR presentation storage.', 'OperationError');
-          }
-          const gl2 = gl instanceof WebGL2RenderingContext ? gl : null;
-          const colorFormat = options.alpha ? (gl2 ? gl2.RGBA8 : gl.RGBA) : (gl2 ? gl2.RGB8 : gl.RGB);
-          const depthFormat = options.stencil ? (gl2 ? gl2.DEPTH24_STENCIL8 : gl.DEPTH_STENCIL) : gl.DEPTH_COMPONENT16;
-          let samples = 0;
-          if (gl2 && options.antialias) {
-              const counts = gl2.getInternalformatParameter(gl2.RENDERBUFFER, colorFormat, gl2.SAMPLES);
-              const depthCounts = options.depth || options.stencil ? gl2.getInternalformatParameter(gl2.RENDERBUFFER, depthFormat, gl2.SAMPLES) : counts;
-              samples = (_a = Array.from(counts).find(count => count > 1 && count <= 4 && Array.from(depthCounts).includes(count))) !== null && _a !== void 0 ? _a : 0;
-          }
-          this.antialias = samples > 1;
-          const created = gl.createFramebuffer();
-          if (!created)
-              throw new DOMException('Unable to create XR framebuffer.', 'OperationError');
-          this.framebuffer = created;
-          try {
-              preserve(gl, () => {
-                  gl.bindFramebuffer(gl.FRAMEBUFFER, created);
-                  this.texture = gl.createTexture();
-                  if (!this.texture)
-                      throw new Error('Unable to create color texture.');
-                  gl.bindTexture(gl.TEXTURE_2D, this.texture);
-                  gl.texImage2D(gl.TEXTURE_2D, 0, colorFormat, width, height, 0, options.alpha ? gl.RGBA : gl.RGB, gl.UNSIGNED_BYTE, null);
-                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-                  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-                  if (gl2 && samples) {
-                      this.resolve = gl.createFramebuffer();
-                      if (!this.resolve)
-                          throw new Error('Unable to create resolve framebuffer.');
-                      gl.bindFramebuffer(gl.FRAMEBUFFER, this.resolve);
-                      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texture, 0);
-                      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
-                          throw new Error('Incomplete XR resolve framebuffer.');
-                      gl.bindFramebuffer(gl.FRAMEBUFFER, created);
-                      this.attach(gl.COLOR_ATTACHMENT0, colorFormat, samples);
-                  }
-                  else
-                      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texture, 0);
-                  if (options.depth || options.stencil)
-                      this.attach(options.stencil ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT, depthFormat, samples);
-                  if (gl.isContextLost() || gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
-                      throw new Error('Incomplete XR framebuffer.');
-              });
-              ownFramebuffer(created, this);
-              this.clear();
-          }
-          catch (error) {
-              this.dispose();
-              throw new DOMException(`Unable to allocate XR framebuffer: ${String(error)}`, 'OperationError');
-          }
-      }
-      attach(attachment, format, samples) {
-          const gl = this.gl;
-          const buffer = gl.createRenderbuffer();
-          if (!buffer)
-              throw new Error('Unable to create XR renderbuffer.');
-          this.buffers.push(buffer);
-          gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
-          if (samples && gl instanceof WebGL2RenderingContext)
-              gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, this.width, this.height);
-          else
-              gl.renderbufferStorage(gl.RENDERBUFFER, format, this.width, this.height);
-          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, buffer);
-      }
-      get colorTexture() { return this.texture; }
-      clear() {
-          if (!this.alive || this.gl.isContextLost())
-              return;
-          const gl = this.gl;
-          preserve(gl, () => {
-              gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-              const drawBuffer = gl instanceof WebGL2RenderingContext ? gl.getParameter(gl.DRAW_BUFFER0) : 0;
-              gl.disable(gl.SCISSOR_TEST);
-              if (gl instanceof WebGL2RenderingContext) {
-                  gl.disable(gl.RASTERIZER_DISCARD);
-                  gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-              }
-              gl.colorMask(true, true, true, true);
-              gl.depthMask(true);
-              gl.stencilMaskSeparate(gl.FRONT, 0xffffffff);
-              gl.stencilMaskSeparate(gl.BACK, 0xffffffff);
-              gl.clearColor(0, 0, 0, 0);
-              gl.clearDepth(1);
-              gl.clearStencil(0);
-              gl.clear(gl.COLOR_BUFFER_BIT | (this.options.depth || this.options.stencil ? gl.DEPTH_BUFFER_BIT : 0) | (this.options.stencil ? gl.STENCIL_BUFFER_BIT : 0));
-              if (gl instanceof WebGL2RenderingContext)
-                  gl.drawBuffers([drawBuffer]);
-          });
-      }
-      present(stereo, force = false) {
-          const gl = this.gl;
-          if (!this.alive || gl.isContextLost())
-              return;
-          const update = force || this.dirty;
-          if (!update && stereo === this.lastStereo)
-              return;
-          this.lastStereo = stereo;
-          this.dirty = false;
-          if (update) {
-              preserve(gl, () => {
-                  var _a;
-                  gl.disable(gl.SCISSOR_TEST);
-                  if (gl instanceof WebGL2RenderingContext && this.resolve) {
-                      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.framebuffer);
-                      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.resolve);
-                      const sourceReadBuffer = gl.getParameter(gl.READ_BUFFER);
-                      gl.readBuffer(gl.COLOR_ATTACHMENT0);
-                      gl.blitFramebuffer(0, 0, this.width, this.height, 0, 0, this.width, this.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-                      gl.readBuffer(sourceReadBuffer);
-                  }
-                  gl.bindFramebuffer(gl.FRAMEBUFFER, (_a = this.resolve) !== null && _a !== void 0 ? _a : this.framebuffer);
-                  const readBuffer = gl instanceof WebGL2RenderingContext ? gl.getParameter(gl.READ_BUFFER) : 0;
-                  if (gl instanceof WebGL2RenderingContext)
-                      gl.readBuffer(gl.COLOR_ATTACHMENT0);
-                  gl.flush();
-                  gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.UNSIGNED_BYTE, this.pixels);
-                  if (gl instanceof WebGL2RenderingContext)
-                      gl.readBuffer(readBuffer);
-              });
-              const data = this.image.data, width = this.width, height = this.height;
-              for (let y = 0; y < height; y++)
-                  for (let x = 0; x < width; x++) {
-                      const source = ((height - 1 - y) * width + x) * 4, target = (y * width + x) * 4;
-                      const alpha = this.options.alpha ? this.pixels[source + 3] : 255;
-                      for (let c = 0; c < 3; c++)
-                          data[target + c] = alpha ? Math.min(255, Math.round(this.pixels[source + c] * 255 / alpha)) : 0;
-                      data[target + 3] = alpha;
-                  }
-          }
-          const width = this.width, height = this.height;
-          this.output.putImageData(this.image, 0, 0);
-          if (!stereo) {
-              this.output.globalCompositeOperation = 'copy';
-              this.output.drawImage(this.canvas, 0, 0, Math.floor(width / 2), height, 0, 0, width, height);
-              this.output.globalCompositeOperation = 'source-over';
-          }
-      }
-      dispose() {
-          if (!this.alive)
-              return;
-          this.active = false;
-          this.alive = false;
-          compositorOperation(() => {
-              this.gl.deleteFramebuffer(this.framebuffer);
-              this.gl.deleteFramebuffer(this.resolve);
-              this.gl.deleteTexture(this.texture);
-              for (const buffer of this.buffers)
-                  this.gl.deleteRenderbuffer(buffer);
-          });
-          this.buffers = [];
-          this.canvas.width = this.canvas.height = 1;
-          this.pixels = new Uint8Array(0);
-          this.image = new ImageData(1, 1);
-          this.texture = null;
-          this.resolve = null;
-      }
-  }
-
-  function eyeViewport(eye, width, height) {
-      const half = Math.floor(width / 2);
-      return { x: eye === 'right' ? half : 0, y: 0,
-          width: eye === 'none' ? width : eye === 'right' ? width - half : half, height };
-  }
-  function eyeProjection(eye, width, height, verticalFov, near, far) {
-      const aspect = eyeViewport(eye, width, height).width / height;
-      return { aspect, matrix: perspective(create$3(), verticalFov, aspect, near, far) };
-  }
-  function viewerMatrices(position, orientation, scale) {
-      const world = fromRotationTranslationScale(create$3(), orientation, position, scale);
-      const view = inverseMatrix(world);
-      if (!view)
-          return null;
-      const eyeView = (distance) => {
-          const eye = translate(create$3(), world, [Math.fround(distance), 0, 0]);
-          return invert(eye, eye);
-      };
-      return { world, view, left: eyeView(-0.02), right: eyeView(0.02) };
-  }
-  function viewTransforms(viewerRelative, inverseViewer, view) {
-      const world = inverseMatrix(view);
-      return world && { world, relative: applyOffset(viewerRelative, applyOffset(inverseViewer, world)) };
-  }
-  function quadProjection(projection, viewWorld, spaceWorld, transform, width, height) {
-      const matrix = applyOffset(spaceWorld, transform);
-      scale(matrix, matrix, [width / 2, height / 2, 1]);
-      multiply(matrix, inverseMatrix(viewWorld), matrix);
-      return multiply(matrix, projection, matrix);
-  }
-  function rayProjection(projection, world) {
-      const inverse = inverseMatrix(projection);
-      if (!inverse || !Array.from(inverse).every(Number.isFinite))
-          return null;
-      return { inverse, world, origin: getTranslation(create$2(), world) };
-  }
-  function unprojectRay(view, u, v) {
-      if (!(u >= 0 && u < 1 && v >= 0 && v < 1))
-          return null;
-      const { inverse, world, origin } = view;
-      const direction = transformMat4(create$2(), [2 * u - 1, 1 - 2 * v, 0], inverse);
-      const depthScale = -direction[2] / length(direction);
-      if (!Number.isFinite(depthScale))
-          return null;
-      transformMat4(direction, direction, world);
-      subtract(direction, direction, origin);
-      normalize$3(direction, direction);
-      return { direction, depthScale };
-  }
-  function tabletCoordinates(view, position, orientation, width, height) {
-      const pointer = fromRotationTranslation(create$3(), orientation, position);
-      multiply(pointer, view, pointer);
-      const x = pointer[12] / (width * 0.5), y = pointer[13] / (height * 0.5);
-      return { x, y, touching: Math.abs(x) <= 1 && Math.abs(y) <= 1 && pointer[14] >= 0 && pointer[14] <= 0.01 };
-  }
-  function tabletRay(world, axisX, axisY, width, height) {
-      const x = axisX * width / height, y = -axisY;
-      const direction = normalize$3(create$2(), [x, y, -1]);
-      const rotation = rotationTo(create(), [0, 0, -1], direction);
-      const ray = fromRotationTranslation(create$3(), rotation, [x * 0.1, y * 0.1, -0.1]);
-      return applyOffset(world, ray);
-  }
-
-  function convertNullableFloat(value) {
-      if (value === null || value === undefined)
-          return;
-      if (!Number.isFinite(Math.fround(+value)))
-          throw new TypeError('Expected a finite float.');
-  }
-  class XRLayer extends EventTarget {
-  }
-  const webglStorage = new WeakMap();
-  let XRWebGLLayer$1 = class XRWebGLLayer extends XRLayer {
-      constructor(_session, context, init) {
-          var _a;
-          super();
-          if (!sessionObjects.has(_session))
-              throw new TypeError('Expected XRSession.');
-          if (!(context instanceof WebGLRenderingContext) && !(typeof WebGL2RenderingContext !== 'undefined' && context instanceof WebGL2RenderingContext))
-              throw new TypeError('Expected WebGL context.');
-          const options = convertWebGLLayerOptions(init);
-          _session._assertLive();
-          if (context.isContextLost() || (_session._mode !== 'inline' && !compatibleContexts.has(context) && !((_a = context.getContextAttributes()) === null || _a === void 0 ? void 0 : _a.xrCompatible)))
-              invalidState('WebGL context is lost or not XR compatible.');
-          const storage = _session._mode === 'inline' ? null : new XRFramebuffer(context, _session._device.getRecommendedFramebufferSize(_session._id), options, !_session._device.handheld);
-          const layer = Reflect.construct(layerBrands.WebGLLayerAllocation, [_session, context, storage], new.target);
-          if (storage)
-              webglStorage.set(layer, storage);
-          const viewports = new Map();
-          interfaceBrands.layerViewports.set(layer, view => {
-              const { eye, frame } = viewState(view);
-              const cached = viewports.get(eye);
-              if ((cached === null || cached === void 0 ? void 0 : cached.frame) === frame)
-                  return cached.viewport;
-              const target = { x: 0, y: 0, width: 0, height: 0 };
-              _session._device.getViewport(_session._id, eye, layer, target);
-              let viewport = cached === null || cached === void 0 ? void 0 : cached.viewport;
-              if (!viewport || ['x', 'y', 'width', 'height'].some(key => viewport[key] !== target[key])) {
-                  viewport = new XRViewport(target.x, target.y, target.width, target.height, geometryAllocation);
-              }
-              viewports.set(eye, { viewport, frame });
-              return viewport;
-          });
-          return layer;
-      }
-      get antialias() { var _a, _b, _c, _d; return (_d = (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.antialias) !== null && _b !== void 0 ? _b : (_c = this.context.getContextAttributes()) === null || _c === void 0 ? void 0 : _c.antialias) !== null && _d !== void 0 ? _d : false; }
-      get ignoreDepthValues() { return true; }
-      get framebuffer() { var _a, _b; return (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.framebuffer) !== null && _b !== void 0 ? _b : null; }
-      get fixedFoveation() {
-          if (!layerBrands.webgl.has(this))
-              throw new TypeError('Expected XRWebGLLayer.');
-          return null;
-      }
-      set fixedFoveation(value) {
-          if (!layerBrands.webgl.has(this))
-              throw new TypeError('Expected XRWebGLLayer.');
-          convertNullableFloat(value);
-      }
-      get framebufferWidth() { var _a, _b; return (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.width) !== null && _b !== void 0 ? _b : this.context.drawingBufferWidth; }
-      get framebufferHeight() { var _a, _b; return (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.height) !== null && _b !== void 0 ? _b : this.context.drawingBufferHeight; }
-      get _presentationCanvas() { var _a, _b; return (_b = (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.canvas) !== null && _b !== void 0 ? _b : this.context.canvas; }
-      _clear() { var _a; (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.clear(); }
-      _activate(active) { const storage = webglStorage.get(this); if (storage)
-          storage.active = active && storage.alive; }
-      _present(force = false) { var _a; (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
-      _dispose() {
-          var _a;
-          (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.dispose();
-          this._session._webglLayers.delete(this);
-          this.context.canvas.removeEventListener('webglcontextlost', this.lost);
-      }
-      getViewport(view) {
-          const allocate = interfaceBrands.layerViewports.get(this);
-          if (!allocate)
-              throw new TypeError('Expected XRWebGLLayer.');
-          if (arguments.length < 1)
-              throw new TypeError('Expected XRView.');
-          const { frame } = viewState(view);
-          frame._assertActive(true);
-          if (frame.session !== this._session || this._session._currentAnimationFrame !== frame)
-              invalidState('View does not belong to the current animation frame of this session.');
-          return allocate(view);
-      }
-      static getNativeFramebufferScaleFactor(session) { if (!sessionObjects.has(session))
-          throw new TypeError('Expected XRSession.'); return session.ended ? 0 : 1; }
-  };
-  enumerableMembers(XRWebGLLayer$1.prototype, ['getViewport']);
-  function validateLayerSpace(session, space) {
-      if (!(space instanceof XRSpace) || space._session !== session)
-          throw new TypeError('Layer space must belong to the same session.');
-      return space;
-  }
-  const projectionAllocation = Symbol();
-  class XRCompositionLayer extends XRLayer {
-      constructor(binding, init, allocation) {
-          super();
-          const C = allocation === projectionAllocation ? layerBrands.ProjectionLayerAllocation : layerBrands.CompositionLayerAllocation;
-          return Reflect.construct(C, [binding, init], new.target);
-      }
-      get needsRedraw() { return this._needsRedraw; }
-      get textureWidth() { return this._width; }
-      get textureHeight() { return this._height; }
-      get textureArrayLength() { return 1; }
-      get textureType() { return 'texture'; }
-      destroy() {
-          if (this._destroyed)
-              return;
-          this._destroyed = true;
-          const gl = this._binding._gl2();
-          gl.deleteTexture(this._color);
-          gl.deleteTexture(this._depth);
-          this._binding._session._removeLayer(this);
-      }
-      _allocate(width, height) {
-          const gl = this._binding._gl2();
-          if (width === this._width && height === this._height)
-              return;
-          this._width = width;
-          this._height = height;
-          this._needsRedraw = true;
-          this._needsClear = true;
-          const texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
-          const unpackBuffer = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING);
-          gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
-          try {
-              gl.bindTexture(gl.TEXTURE_2D, this._color);
-              gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-              for (const parameter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER])
-                  gl.texParameteri(gl.TEXTURE_2D, parameter, gl.LINEAR);
-              for (const parameter of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T])
-                  gl.texParameteri(gl.TEXTURE_2D, parameter, gl.CLAMP_TO_EDGE);
-              if (this._depth) {
-                  gl.bindTexture(gl.TEXTURE_2D, this._depth);
-                  gl.texImage2D(gl.TEXTURE_2D, 0, this._hasStencil ? gl.DEPTH24_STENCIL8 : gl.DEPTH_COMPONENT24, width, height, 0, this._hasStencil ? gl.DEPTH_STENCIL : gl.DEPTH_COMPONENT, this._hasStencil ? gl.UNSIGNED_INT_24_8 : gl.UNSIGNED_INT, null);
-                  for (const parameter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER])
-                      gl.texParameteri(gl.TEXTURE_2D, parameter, gl.NEAREST);
-              }
-          }
-          finally {
-              gl.bindTexture(gl.TEXTURE_2D, texture);
-              gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, unpackBuffer);
-          }
-      }
-  }
-  class XRProjectionLayer extends XRCompositionLayer {
-      constructor(binding, init) { super(binding, init, projectionAllocation); }
-      get fixedFoveation() {
-          if (!layerBrands.projection.has(this))
-              throw new TypeError('Expected XRProjectionLayer.');
-          return null;
-      }
-      set fixedFoveation(value) {
-          if (!layerBrands.projection.has(this))
-              throw new TypeError('Expected XRProjectionLayer.');
-          convertNullableFloat(value);
-      }
-  }
-  for (const prototype of [XRWebGLLayer$1.prototype, XRProjectionLayer.prototype]) {
-      Object.defineProperty(prototype, 'fixedFoveation', { ...Object.getOwnPropertyDescriptor(prototype, 'fixedFoveation'), enumerable: true });
-  }
-  class XRQuadLayer extends XRCompositionLayer {
-      get space() { return this.spaceValue; }
-      set space(value) { this.spaceValue = validateLayerSpace(this._binding._session, value); }
-      constructor(binding, init) {
-          var _a, _b, _c;
-          super(binding, init);
-          this.spaceValue = validateLayerSpace(binding._session, init.space);
-          this.transform = (_a = init.transform) !== null && _a !== void 0 ? _a : new XRRigidTransform();
-          this.width = (_b = init.width) !== null && _b !== void 0 ? _b : 1;
-          this.height = (_c = init.height) !== null && _c !== void 0 ? _c : 1;
-      }
-  }
-  class XRSubImage {
-      constructor(viewport) {
-          this.viewport = viewport;
-      }
-  }
-  class XRWebGLSubImage extends XRSubImage {
-      constructor(viewport, colorTexture, depthStencilTexture, colorTextureWidth, colorTextureHeight) {
-          super(viewport);
-          this.colorTexture = colorTexture;
-          this.depthStencilTexture = depthStencilTexture;
-          this.colorTextureWidth = colorTextureWidth;
-          this.colorTextureHeight = colorTextureHeight;
-          this.imageIndex = 0;
-          this.motionVectorTexture = null;
-          this.depthStencilTextureWidth = depthStencilTexture ? colorTextureWidth : null;
-          this.depthStencilTextureHeight = depthStencilTexture ? colorTextureHeight : null;
-      }
-  }
-  let XRWebGLBinding$1 = class XRWebGLBinding {
-      constructor(_session, _context) {
-          this._session = _session;
-          this._context = _context;
-          this.nativeProjectionScaleFactor = 1;
-          this.layers = new Set();
-          this.framebuffer = null;
-          this.program = null;
-          this.vao = null;
-          if (!sessionObjects.has(_session))
-              throw new TypeError('Expected XRSession.');
-          _session._assertLive();
-          if (_session._mode === 'inline')
-              invalidState('XRWebGLBinding requires an immersive session.');
-          interfaceBrands.bindingSubImages.set(this, this.allocateViewSubImage.bind(this));
-          this._presentation = new XRWebGLLayer$1(_session, _context, { antialias: false });
-          _session.addEventListener('end', () => {
-              for (const layer of this.layers)
-                  layer.destroy();
-              if (_context instanceof WebGL2RenderingContext) {
-                  _context.deleteFramebuffer(this.framebuffer);
-                  _context.deleteProgram(this.program);
-                  _context.deleteVertexArray(this.vao);
-              }
-              this.layers.clear();
-          }, { once: true });
-      }
-      _gl2() { if (!(this._context instanceof WebGL2RenderingContext))
-          unsupported('Simulated composition layers require WebGL2.'); return this._context; }
-      assert() { this._session._assertLive(); if (this._context.isContextLost())
-          invalidState('WebGL context is lost.'); }
-      validate(init) {
-          this.assert();
-          const gl = this._gl2();
-          if (init.textureType && !['texture', 'texture-array'].includes(init.textureType))
-              throw new TypeError('Invalid XRTextureType.');
-          if (init.textureType === 'texture-array')
-              unsupported('Only 2D textures are implemented.');
-          if (init.colorFormat !== undefined && ![gl.RGBA, gl.RGBA8].includes(init.colorFormat))
-              unsupported('Only RGBA8 color textures are implemented.');
-          if (init.depthFormat != null && ![0, gl.DEPTH_COMPONENT, gl.DEPTH_COMPONENT24, gl.DEPTH_STENCIL, gl.DEPTH24_STENCIL8].includes(init.depthFormat))
-              unsupported('Only DEPTH_COMPONENT24 and DEPTH24_STENCIL8 depth textures are implemented.');
-          if (init.mipLevels !== undefined && init.mipLevels !== 1)
-              unsupported('Mipmapped layers are not implemented.');
-          if (init.isStatic)
-              unsupported('Static layers are not implemented.');
-      }
-      createProjectionLayer(init = {}) {
-          init = { ...init, depthFormat: init.depthFormat === undefined ? 0x1902 : Number(init.depthFormat) };
-          this.validate(init);
-          if (init.scaleFactor !== undefined && (!Number.isFinite(init.scaleFactor) || init.scaleFactor <= 0))
-              throw new TypeError('scaleFactor must be positive.');
-          const layer = new XRProjectionLayer(this, { ...init, layout: this._session._device.handheld ? 'mono' : 'stereo-left-right' });
-          this.initialize(layer);
-          return layer;
-      }
-      createQuadLayer(init) {
-          var _a, _b, _c;
-          init = { ...init, depthFormat: Number((_a = init.depthFormat) !== null && _a !== void 0 ? _a : 0) };
-          this._session._require('layers');
-          this.validate(init);
-          validateLayerSpace(this._session, init.space);
-          if (init.layout && init.layout !== 'mono')
-              unsupported('Only mono quad layers are implemented.');
-          for (const value of [init.viewPixelWidth, init.viewPixelHeight])
-              if (value === undefined || !Number.isInteger(value) || value <= 0)
-                  throw new TypeError('Quad pixel dimensions must be positive integers.');
-          if (init.transform && !transformObjects.has(init.transform))
-              throw new TypeError('Expected XRRigidTransform.');
-          if (((_b = init.width) !== null && _b !== void 0 ? _b : 1) <= 0 || ((_c = init.height) !== null && _c !== void 0 ? _c : 1) <= 0)
-              throw new TypeError('Quad physical dimensions must be positive.');
-          const layer = new XRQuadLayer(this, init);
-          this.initialize(layer);
-          return layer;
-      }
-      initialize(layer) {
-          try {
-              this.allocate(layer);
-              this.layers.add(layer);
-          }
-          catch (error) {
-              layer.destroy();
-              throw error;
-          }
-      }
-      createCylinderLayer() { return unsupported('Cylinder layers are not implemented.'); }
-      createEquirectLayer() { return unsupported('Equirectangular layers are not implemented.'); }
-      createCubeLayer() { return unsupported('Cube layers are not implemented.'); }
-      check(layer, frame) {
-          var _a;
-          this.assert();
-          frame._assertActive(true);
-          if (this._session._currentAnimationFrame !== frame)
-              invalidState('Frame is not current for this session.');
-          if (layer._binding._session !== this._session || layer._binding._context !== this._context || frame.session !== this._session || layer._destroyed)
-              invalidState('Layer/frame is not usable with this binding.');
-          if (!((_a = this._session.renderState.layers) === null || _a === void 0 ? void 0 : _a.includes(layer)))
-              invalidState('Layer is not in the active render state.');
-          this.allocate(layer);
-          if (layer._needsClear || (layer._clearOnAccess && layer._lastClearFrame !== frame)) {
-              this.clear(layer);
-              layer._needsClear = false;
-              layer._lastClearFrame = frame;
-          }
-      }
-      allocate(layer) {
-          var _a;
-          const gl = this._gl2();
-          const scale = Math.min(1, (_a = layer._init.scaleFactor) !== null && _a !== void 0 ? _a : 1);
-          const maximum = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-          const size = { width: this._presentation.framebufferWidth, height: this._presentation.framebufferHeight };
-          const width = layer instanceof XRProjectionLayer ? Math.max(2, Math.floor(size.width * scale)) : layer._init.viewPixelWidth;
-          const height = layer instanceof XRProjectionLayer ? Math.max(1, Math.floor(size.height * scale)) : layer._init.viewPixelHeight;
-          if (width > maximum || height > maximum)
-              unsupported('Layer exceeds MAX_TEXTURE_SIZE.');
-          layer._allocate(width, height);
-      }
-      getViewSubImage(layer, view) {
-          const allocate = interfaceBrands.bindingSubImages.get(this);
-          if (!allocate)
-              throw new TypeError('Expected XRWebGLBinding.');
-          if (arguments.length < 2)
-              throw new TypeError('Expected projection layer and view.');
-          if (!layerBrands.projection.has(layer))
-              throw new TypeError('Expected projection layer.');
-          viewState(view);
-          return allocate(layer, view);
-      }
-      allocateViewSubImage(layer, view) {
-          this.check(layer, view._frame);
-          const { x, y, width, height } = eyeViewport(view.eye, layer._width, layer._height);
-          const viewport = new XRViewport(x, y, width, height, geometryAllocation);
-          layer._needsRedraw = false;
-          return new XRWebGLSubImage(viewport, layer._color, layer._depth, layer._width, layer._height);
-      }
-      getSubImage(layer, frame, eye = 'none') {
-          if (!(layer instanceof XRQuadLayer) || !frameObjects.has(frame))
-              throw new TypeError('Expected quad layer and XRFrame.');
-          if (!['none', 'left', 'right'].includes(eye))
-              throw new TypeError('Invalid XREye.');
-          this.check(layer, frame);
-          setTimeout(() => { layer._needsRedraw = false; }, 0);
-          return new XRWebGLSubImage(new XRViewport(0, 0, layer._width, layer._height, geometryAllocation), layer._color, layer._depth, layer._width, layer._height);
-      }
-      getDepthInformation(view) { this.assert(); view._frame._assertActive(true); return unsupported('GPU depth is not supported; request cpu-optimized depth.'); }
-      getReflectionCubeMap(probe) { this.assert(); if (probe._session !== this._session)
-          invalidState('Probe belongs to a different session.'); return null; }
-      _prepare(layers) {
-          for (const layer of layers)
-              if (!layer._destroyed)
-                  this.allocate(layer);
-      }
-      clear(layer) {
-          const gl = this._gl2();
-          this.preserve(() => {
-              var _a;
-              (_a = this.framebuffer) !== null && _a !== void 0 ? _a : (this.framebuffer = gl.createFramebuffer());
-              gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-              gl.disable(gl.RASTERIZER_DISCARD);
-              gl.disable(gl.SCISSOR_TEST);
-              gl.colorMask(true, true, true, true);
-              gl.depthMask(true);
-              gl.clearColor(0, 0, 0, 0);
-              gl.clearDepth(1);
-              gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, layer._color, 0);
-              gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, null, 0);
-              gl.framebufferTexture2D(gl.FRAMEBUFFER, layer._hasStencil ? gl.DEPTH_STENCIL_ATTACHMENT : gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, layer._depth, 0);
-              gl.stencilMaskSeparate(gl.FRONT, 0xffffffff);
-              gl.stencilMaskSeparate(gl.BACK, 0xffffffff);
-              gl.clearStencil(0);
-              gl.clear(gl.COLOR_BUFFER_BIT | (layer._depth ? gl.DEPTH_BUFFER_BIT : 0) | (layer._hasStencil ? gl.STENCIL_BUFFER_BIT : 0));
-          });
-      }
-      _compose(frame, layers) {
-          const gl = this._gl2();
-          webglStorage.get(this._presentation).dirty = true;
-          this.preserve(() => {
-              this.setupProgram();
-              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._presentation.framebuffer);
-              const drawBuffer = gl.getParameter(gl.DRAW_BUFFER0);
-              gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
-              try {
-                  gl.useProgram(this.program);
-                  gl.bindVertexArray(this.vao);
-                  gl.disable(gl.DEPTH_TEST);
-                  gl.disable(gl.SCISSOR_TEST);
-                  gl.disable(gl.CULL_FACE);
-                  gl.colorMask(true, true, true, true);
-                  for (const cap of [gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE])
-                      gl.disable(cap);
-                  gl.enable(gl.BLEND);
-                  gl.blendEquation(gl.FUNC_ADD);
-                  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-                  gl.activeTexture(gl.TEXTURE0);
-                  gl.bindSampler(0, null);
-                  gl.uniform1i(gl.getUniformLocation(this.program, 'image'), 0);
-                  const pose = frame.getViewerPose(this._session._viewer);
-                  for (const layer of layers) {
-                      if (layer._destroyed)
-                          continue;
-                      gl.bindTexture(gl.TEXTURE_2D, layer._color);
-                      for (const view of pose.views) {
-                          const viewport = this._presentation.getViewport(view);
-                          gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
-                          let matrix = create$3();
-                          let uv = [0, 1];
-                          if (layer instanceof XRProjectionLayer) {
-                              gl.disable(gl.CULL_FACE);
-                              if (view.eye !== 'none') {
-                                  const left = eyeViewport('left', layer._width, layer._height).width / layer._width;
-                                  const right = view.eye === 'right' && !layer.forceMonoPresentation;
-                                  uv = [right ? left : 0, right ? 1 - left : left];
-                              }
-                          }
-                          else if (layer instanceof XRQuadLayer) {
-                              gl.enable(gl.CULL_FACE);
-                              gl.cullFace(gl.BACK);
-                              gl.frontFace(gl.CCW);
-                              const world = frame._world(layer.space);
-                              if (!world)
-                                  continue;
-                              matrix = quadProjection(projectionData(view), view._worldMatrix, world, transformMatrix(layer.transform), layer.width, layer.height);
-                          }
-                          gl.uniform2f(gl.getUniformLocation(this.program, 'alphaOptions'), layer.opacity, layer.blendTextureSourceAlpha ? 1 : 0);
-                          gl.uniformMatrix4fv(gl.getUniformLocation(this.program, 'matrix'), false, matrix);
-                          gl.uniform2fv(gl.getUniformLocation(this.program, 'uvRange'), uv);
-                          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-                      }
-                  }
-              }
-              finally {
-                  gl.drawBuffers([drawBuffer]);
-              }
-              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-              const output = gl.getParameter(gl.DRAW_BUFFER0);
-              gl.drawBuffers([gl.BACK]);
-              gl.disable(gl.BLEND);
-              gl.disable(gl.CULL_FACE);
-              gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
-              gl.bindTexture(gl.TEXTURE_2D, webglStorage.get(this._presentation).colorTexture);
-              gl.uniformMatrix4fv(gl.getUniformLocation(this.program, 'matrix'), false, create$3());
-              gl.uniform2f(gl.getUniformLocation(this.program, 'uvRange'), 0, 1);
-              gl.uniform2f(gl.getUniformLocation(this.program, 'alphaOptions'), 1, 1);
-              gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-              gl.drawBuffers([output]);
-          });
-      }
-      setupProgram() {
-          if (this.program)
-              return;
-          const gl = this._gl2();
-          const compile = (type, source) => { const shader = gl.createShader(type); gl.shaderSource(shader, source); gl.compileShader(shader); if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
-              throw new Error(gl.getShaderInfoLog(shader)); return shader; };
-          const vertex = compile(gl.VERTEX_SHADER, `#version 300 es
-      uniform mat4 matrix; uniform vec2 uvRange; out vec2 uv;
-      void main() { vec2 p = vec2((gl_VertexID & 1) == 1 ? 1.0 : -1.0, gl_VertexID >= 2 ? 1.0 : -1.0);
-        uv = (p + 1.0) * 0.5; uv.x = uvRange.x + uv.x * uvRange.y; gl_Position = matrix * vec4(p,0,1); }`);
-          const fragment = compile(gl.FRAGMENT_SHADER, `#version 300 es
-      precision mediump float; uniform sampler2D image; uniform vec2 alphaOptions; in vec2 uv; out vec4 color; void main() { color = texture(image,uv); if (alphaOptions.y < 0.5) color.a = 1.0; color *= clamp(alphaOptions.x,0.0,1.0); }`);
-          this.program = gl.createProgram();
-          gl.attachShader(this.program, vertex);
-          gl.attachShader(this.program, fragment);
-          gl.linkProgram(this.program);
-          gl.deleteShader(vertex);
-          gl.deleteShader(fragment);
-          if (!gl.getProgramParameter(this.program, gl.LINK_STATUS))
-              throw new Error(gl.getProgramInfoLog(this.program));
-          this.vao = gl.createVertexArray();
-      }
-      preserve(action) {
-          const gl = this._gl2();
-          const saved = new Map();
-          for (const parameter of [gl.DRAW_FRAMEBUFFER_BINDING, gl.READ_FRAMEBUFFER_BINDING, gl.CURRENT_PROGRAM, gl.VERTEX_ARRAY_BINDING, gl.ACTIVE_TEXTURE,
-              gl.VIEWPORT, gl.SCISSOR_BOX, gl.COLOR_WRITEMASK, gl.DEPTH_WRITEMASK, gl.COLOR_CLEAR_VALUE, gl.DEPTH_CLEAR_VALUE,
-              gl.BLEND_SRC_RGB, gl.BLEND_DST_RGB, gl.BLEND_SRC_ALPHA, gl.BLEND_DST_ALPHA, gl.BLEND_EQUATION_RGB, gl.BLEND_EQUATION_ALPHA,
-              gl.CULL_FACE_MODE, gl.FRONT_FACE, gl.STENCIL_WRITEMASK, gl.STENCIL_BACK_WRITEMASK, gl.STENCIL_CLEAR_VALUE])
-              saved.set(parameter, gl.getParameter(parameter));
-          const enabled = [gl.BLEND, gl.DEPTH_TEST, gl.SCISSOR_TEST, gl.CULL_FACE, gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE].map(cap => [cap, gl.isEnabled(cap)]);
-          gl.activeTexture(gl.TEXTURE0);
-          const texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
-          const sampler = gl.getParameter(gl.SAMPLER_BINDING);
-          try {
-              compositorOperation(action);
-          }
-          finally {
-              gl.bindSampler(0, sampler);
-              gl.bindTexture(gl.TEXTURE_2D, texture);
-              gl.activeTexture(saved.get(gl.ACTIVE_TEXTURE));
-              gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, saved.get(gl.DRAW_FRAMEBUFFER_BINDING));
-              gl.bindFramebuffer(gl.READ_FRAMEBUFFER, saved.get(gl.READ_FRAMEBUFFER_BINDING));
-              gl.useProgram(saved.get(gl.CURRENT_PROGRAM));
-              gl.bindVertexArray(saved.get(gl.VERTEX_ARRAY_BINDING));
-              const viewport = saved.get(gl.VIEWPORT);
-              gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-              const scissor = saved.get(gl.SCISSOR_BOX);
-              gl.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
-              const mask = saved.get(gl.COLOR_WRITEMASK);
-              gl.colorMask(mask[0], mask[1], mask[2], mask[3]);
-              gl.depthMask(saved.get(gl.DEPTH_WRITEMASK));
-              const color = saved.get(gl.COLOR_CLEAR_VALUE);
-              gl.clearColor(color[0], color[1], color[2], color[3]);
-              gl.clearDepth(saved.get(gl.DEPTH_CLEAR_VALUE));
-              gl.blendFuncSeparate(saved.get(gl.BLEND_SRC_RGB), saved.get(gl.BLEND_DST_RGB), saved.get(gl.BLEND_SRC_ALPHA), saved.get(gl.BLEND_DST_ALPHA));
-              gl.blendEquationSeparate(saved.get(gl.BLEND_EQUATION_RGB), saved.get(gl.BLEND_EQUATION_ALPHA));
-              gl.stencilMaskSeparate(gl.FRONT, saved.get(gl.STENCIL_WRITEMASK));
-              gl.stencilMaskSeparate(gl.BACK, saved.get(gl.STENCIL_BACK_WRITEMASK));
-              gl.clearStencil(saved.get(gl.STENCIL_CLEAR_VALUE));
-              gl.cullFace(saved.get(gl.CULL_FACE_MODE));
-              gl.frontFace(saved.get(gl.FRONT_FACE));
-              for (const [cap, value] of enabled)
-                  value ? gl.enable(cap) : gl.disable(cap);
-          }
-      }
-  };
-
-  var layers = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    XRCompositionLayer: XRCompositionLayer,
-    XRLayer: XRLayer,
-    XRProjectionLayer: XRProjectionLayer,
-    XRQuadLayer: XRQuadLayer,
-    XRSubImage: XRSubImage,
-    XRWebGLBinding: XRWebGLBinding$1,
-    XRWebGLLayer: XRWebGLLayer$1,
-    XRWebGLSubImage: XRWebGLSubImage
-  });
-
-  class XRAnchorSet {
-      constructor(anchors) { this.valuesSet = new Set(anchors); }
-      get size() { return this.valuesSet.size; }
-      has(anchor) { return this.valuesSet.has(anchor); }
-      values() { return this.valuesSet.values(); }
-      keys() { return this.valuesSet.keys(); }
-      entries() { return this.valuesSet.entries(); }
-      forEach(callback, thisArg) { for (const anchor of this)
-          callback.call(thisArg, anchor, anchor, this); }
-      [Symbol.iterator]() { return this.values(); }
-  }
-  class XRAnchor {
-      constructor(_session, _matrix) {
-          this._session = _session;
-          this._matrix = _matrix;
-          this.deleted = false;
-          this.space = new XRSpace(_session, () => this.deleted ? null : _matrix);
-      }
-      get anchorSpace() { if (this.deleted)
-          invalidState('Anchor was deleted.'); this._session._assertLive(); return this.space; }
-      delete() { this.deleted = true; this._session._anchors.delete(this); }
-      async requestPersistentHandle() { this._session._assertLive(); if (this.deleted)
-          invalidState('Anchor was deleted.'); return unsupported('Persistent anchors are not simulated.'); }
-  }
-  const jointObjects = interfaceBrands.joints;
-  const handBindings = interfaceBrands.handAllocations;
-  function handState(value) {
-      const state = handBindings.hands.get(value);
-      if (!state)
-          throw new TypeError('Expected XRHand.');
-      return state;
-  }
-  function jointState(value) {
-      const state = handBindings.joints.get(value);
-      if (!state)
-          throw new TypeError('Expected XRJointSpace.');
-      return state;
-  }
-  function illegalHandConstruction() { throw new TypeError('Illegal constructor.'); }
-  class XRJointSpace extends XRSpace {
-      constructor() { super(illegalHandConstruction(), () => null); }
-      get jointName() { return jointState(this).name; }
-      get _radius() { return jointState(this).radius; }
-      _update() { this._baseMatrix = jointState(this).update(); return this._baseMatrix; }
-  }
-  class XRJointPose extends XRPose {
-      constructor() { super(illegalHandConstruction(), false); }
-      get radius() {
-          const radius = handBindings.poses.get(this);
-          if (radius === undefined)
-              throw new TypeError('Expected XRJointPose.');
-          return radius;
-      }
-  }
-  const handIteratorPrototype = Object.create(Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())));
-  Object.defineProperties(handIteratorPrototype, {
-      next: { value: { next() {
-                  const step = handBindings.next(this);
-                  const value = Array.isArray(step.value) ? [step.value[0], step.value[1]] : step.value;
-                  return { value, done: step.done };
-              } }.next, enumerable: true, configurable: true, writable: true },
-      [Symbol.toStringTag]: { value: 'XRHand Iterator', configurable: true },
-  });
-  class XRHand {
-      constructor() { throw new TypeError('Illegal constructor.'); }
-      get size() { return handState(this).size; }
-      get(key) {
-          const state = handState(this);
-          if (arguments.length < 1)
-              throw new TypeError('Expected XRHandJoint.');
-          const name = `${key}`;
-          if (!jointNames.includes(name))
-              throw new TypeError('Invalid XRHandJoint.');
-          return state.get(name);
-      }
-      keys() { handState(this); return handBindings.iterator(this, 'keys', handIteratorPrototype); }
-      values() { handState(this); return handBindings.iterator(this, 'values', handIteratorPrototype); }
-      entries() { handState(this); return handBindings.iterator(this, 'entries', handIteratorPrototype); }
-      forEach(callback, thisArg) {
-          const state = handState(this);
-          if (typeof callback !== 'function')
-              throw new TypeError('Expected callback.');
-          for (const [name, joint] of state.entries())
-              Reflect.apply(callback, thisArg, [joint, name, this]);
-      }
-      [Symbol.iterator]() { return this.entries(); }
-  }
-  Object.defineProperty(XRHand.prototype, Symbol.iterator, { value: XRHand.prototype.entries, writable: true, configurable: true });
-  Object.defineProperty(XRHand.prototype.forEach, 'length', { value: 1, configurable: true });
-  for (const [C, members] of [[XRHand, ['size', 'get', 'keys', 'values', 'entries', 'forEach']], [XRJointSpace, ['jointName']], [XRJointPose, ['radius']]]) {
-      enumerableMembers(C.prototype, members);
-      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
-  }
-  class XRLightProbe extends EventTarget {
-      constructor(_session) {
-          super();
-          this._session = _session;
-          this.onreflectionchange = null;
-          this.probeSpace = new XRSpace(_session, () => create$3());
-      }
-  }
-  class XRLightEstimate {
-      constructor() {
-          this.primaryLightDirection = new DOMPointReadOnly(-1 / Math.sqrt(3), 1 / Math.sqrt(3), -1 / Math.sqrt(3), 0);
-          this.primaryLightIntensity = new DOMPointReadOnly(4 * Math.PI, 4 * Math.PI, 4 * Math.PI, 1);
-          const light = 4 * Math.PI;
-          const { x, y, z } = this.primaryLightDirection;
-          const basis = [0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x,
-              1.092548 * x * y, 1.092548 * y * z, 0.315392 * (3 * z * z - 1), 1.092548 * x * z, 0.546274 * (x * x - y * y)];
-          this.sphericalHarmonicsCoefficients = new Float32Array(basis.flatMap(value => [value * light, value * light, value * light]));
-      }
-  }
-  class XRDepthInformation {
-      constructor(_frame, view) {
-          this._frame = _frame;
-          this.view = view;
-          this.width = 32;
-          this.height = 32;
-          this.normDepthBufferFromNormView = new XRRigidTransform();
-          interfaceBrands.depthGeometry.add(this);
-          initializeViewGeometry(this, view.transform, projectionData(view));
-          this.rawValueToMeters = _frame.session.depthDataFormat === 'float32' ? 1 : 0.001;
-      }
-  }
-  installViewGeometry(XRDepthInformation.prototype, value => interfaceBrands.depthGeometry.has(value));
-  class XRCPUDepthInformation extends XRDepthInformation {
-      constructor(frame, view) {
-          super(frame, view);
-          this.samples = this.rawValueToMeters === 1 ? new Float32Array(this.width * this.height) : new Uint16Array(this.width * this.height);
-          const projection = rayProjection(projectionData(view), view._worldMatrix);
-          if (!projection)
-              return;
-          for (let y = 0; y < this.height; y++)
-              for (let x = 0; x < this.width; x++) {
-                  const ray = unprojectRay(projection, (x + 0.5) / this.width, (y + 0.5) / this.height);
-                  if (!ray)
-                      continue;
-                  const hit = frame.session._device.arScene.getHitTestResults(projection.origin, ray.direction)[0];
-                  if (hit) {
-                      const depth = hit.distance * ray.depthScale;
-                      const raw = Math.round(depth / this.rawValueToMeters);
-                      this.samples[y * this.width + x] = this.rawValueToMeters === 1 ? depth : raw > 0 && raw <= 65535 ? raw : 0;
-                  }
-              }
-      }
-      get data() { this._frame._assertActive(true); return this.samples.buffer; }
-      getDepthInMeters(x, y) {
-          this._frame._assertActive(true);
-          if (![x, y].every(Number.isFinite))
-              throw new TypeError('Coordinates must be finite.');
-          if (x < 0 || x > 1 || y < 0 || y > 1)
-              throw new RangeError('Depth coordinates must be in [0,1].');
-          return this.samples[Math.min(this.height - 1, Math.floor(y * this.height)) * this.width + Math.min(this.width - 1, Math.floor(x * this.width))] * this.rawValueToMeters;
-      }
-  }
-
-  var sensing = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    XRAnchor: XRAnchor,
-    XRAnchorSet: XRAnchorSet,
-    XRCPUDepthInformation: XRCPUDepthInformation,
-    XRDepthInformation: XRDepthInformation,
-    XRHand: XRHand,
-    XRJointPose: XRJointPose,
-    XRJointSpace: XRJointSpace,
-    XRLightEstimate: XRLightEstimate,
-    XRLightProbe: XRLightProbe,
-    jointObjects: jointObjects
-  });
-
-  function planeState(value) {
-      const state = interfaceBrands.planeValues.get(value);
-      if (!state)
-          throw new TypeError('Expected XRPlane.');
-      return state;
-  }
-  function planeSetState(value) {
-      const state = interfaceBrands.planeSets.get(value);
-      if (!state)
-          throw new TypeError('Expected XRPlaneSet.');
-      return state;
-  }
-  class XRPlaneSet {
-      constructor(_values) { throw new TypeError('Illegal constructor.'); }
-      get size() { return planeSetState(this).size; }
-      has(value) {
-          const set = planeSetState(this);
-          if (!arguments.length)
-              throw new TypeError('XRPlane is required.');
-          planeState(value);
-          return set.has(value);
-      }
-      values() { return planeSetState(this).values(); }
-      keys() { return this.values(); }
-      entries() { return planeSetState(this).entries(); }
-      forEach(callback, thisArg = undefined) {
-          const set = planeSetState(this);
-          if (typeof callback !== 'function')
-              throw new TypeError('Expected callable callback.');
-          for (const value of set.values())
-              Reflect.apply(callback, thisArg, [value, value, this]);
-      }
-      [Symbol.iterator]() { return this.values(); }
-  }
-  Object.defineProperties(XRPlaneSet.prototype, {
-      keys: { value: XRPlaneSet.prototype.values, writable: true, configurable: true, enumerable: true },
-      [Symbol.iterator]: { value: XRPlaneSet.prototype.values, writable: true, configurable: true },
-      [Symbol.toStringTag]: { value: 'XRPlaneSet', configurable: true },
-  });
-  const meshBindings = interfaceBrands.meshAllocations;
-  function meshState(value) {
-      const state = meshBindings.meshes.get(value);
-      if (!state)
-          throw new TypeError('Expected XRMesh.');
-      return state;
-  }
-  function meshSetState(value) {
-      const state = meshBindings.sets.get(value);
-      if (!state)
-          throw new TypeError('Expected XRMeshSet.');
-      return state;
-  }
-  class XRMeshSet {
-      constructor(_values) { throw new TypeError('Illegal constructor.'); }
-      get size() { return meshSetState(this).size; }
-      has(value) {
-          const set = meshSetState(this);
-          if (!arguments.length)
-              throw new TypeError('XRMesh is required.');
-          meshState(value);
-          return set.has(value);
-      }
-      values() { return meshSetState(this).values(); }
-      keys() { return this.values(); }
-      entries() { return meshSetState(this).entries(); }
-      forEach(callback, thisArg = undefined) {
-          const set = meshSetState(this);
-          if (typeof callback !== 'function')
-              throw new TypeError('Expected callable callback.');
-          for (const value of set.values())
-              Reflect.apply(callback, thisArg, [value, value, this]);
-      }
-      [Symbol.iterator]() { return this.values(); }
-  }
-  Object.defineProperties(XRMeshSet.prototype, {
-      keys: { value: XRMeshSet.prototype.values, writable: true, configurable: true, enumerable: true },
-      [Symbol.iterator]: { value: XRMeshSet.prototype.values, writable: true, configurable: true },
-      [Symbol.toStringTag]: { value: 'XRMeshSet', configurable: true },
-  });
-  class XRPlane {
-      constructor(_session) { throw new TypeError('Illegal constructor.'); }
-      get planeSpace() { return planeState(this).space; }
-      get polygon() { return planeState(this).polygon; }
-      get orientation() { return planeState(this).orientation; }
-      get lastChangedTime() { return planeState(this).changed; }
-      get semanticLabel() { planeState(this); return null; }
-  }
-  Object.defineProperty(XRPlane, 'length', { value: 0 });
-  Object.defineProperty(XRPlaneSet, 'length', { value: 0 });
-  Object.defineProperty(XRPlane.prototype, Symbol.toStringTag, { value: 'XRPlane', configurable: true });
-  for (const prototype of [XRPlane.prototype, XRPlaneSet.prototype]) {
-      for (const name of Object.getOwnPropertyNames(prototype)) {
-          if (name !== 'constructor')
-              Object.defineProperty(prototype, name, { enumerable: true });
-      }
-  }
-  class XRMesh {
-      constructor(_session) { throw new TypeError('Illegal constructor.'); }
-      get meshSpace() { return meshState(this).space; }
-      get vertices() { return meshState(this).vertices(); }
-      get indices() { return meshState(this).indices(); }
-      get lastChangedTime() { return meshState(this).changed(); }
-      get semanticLabel() { meshState(this); return null; }
-  }
-  Object.defineProperty(XRMesh.prototype, Symbol.toStringTag, { value: 'XRMesh', configurable: true });
-  for (const C of [XRMesh, XRMeshSet]) {
-      Object.defineProperty(C, 'length', { value: 0 });
-      for (const name of Object.getOwnPropertyNames(C.prototype)) {
-          if (name !== 'constructor')
-              Object.defineProperty(C.prototype, name, { enumerable: true });
-      }
-  }
-  class EnvironmentTracker {
-      constructor(session) {
-          this.planes = new interfaceBrands.planeAllocations.PlaneTracker(session, XRPlane.prototype, XRPlaneSet.prototype);
-          this.meshes = new interfaceBrands.meshAllocations.MeshTracker(session, XRMesh.prototype, XRMeshSet.prototype);
-      }
-      update(time) { this.meshes.update(time); this.planes.update(time); }
-      snapshot() { return { planes: this.planes.snapshot(), meshes: this.meshes.snapshot() }; }
-      clear() { this.planes.clear(); this.meshes.clear(); }
-  }
-
-  var environment = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    EnvironmentTracker: EnvironmentTracker,
-    XRMesh: XRMesh,
-    XRMeshSet: XRMeshSet,
-    XRPlane: XRPlane,
-    XRPlaneSet: XRPlaneSet,
-    roomMeshes: roomMeshes,
-    roomSurfaces: roomSurfaces
-  });
-
-  const backends = new WeakMap();
-  function createHaptics(window) {
-      const { Promise, TypeError, DOMException, String: toString } = window;
-      const toNumber = window.Math.min.bind(window.Math);
-      const document = window.document;
-      const schedule = window.setTimeout.bind(window), unschedule = window.clearTimeout.bind(window);
-      const requireBackend = (value) => {
-          const backend = backends.get(value);
-          if (!backend)
-              throw new TypeError('Expected virtual GamepadHapticActuator receiver.');
-          return backend;
-      };
-      const assertLive = (backend) => {
-          const detached = window.frameElement !== null && !window.frameElement.isConnected;
-          if (document.visibilityState === 'hidden' || !document.defaultView || window.closed || detached || !backend.live()) {
-              throw new DOMException('The document or XR input source is inactive.', 'InvalidStateError');
-          }
-      };
-      function convert(value) {
-          if (value != null && typeof value !== 'object' && typeof value !== 'function')
-              throw new TypeError('Expected GamepadEffectParameters dictionary.');
-          const dictionary = (value !== null && value !== void 0 ? value : {});
-          const result = {};
-          for (const key of ['duration', 'leftTrigger', 'rightTrigger', 'startDelay', 'strongMagnitude', 'weakMagnitude']) {
-              const member = dictionary[key];
-              let number = member === undefined ? 0 : toNumber(member);
-              if (key === 'duration' || key === 'startDelay') {
-                  number = !Number.isFinite(number) || number === 0 ? 0 : Number(BigInt.asUintN(64, BigInt(Math.trunc(number))));
-              }
-              else if (!Number.isFinite(number))
-                  throw new TypeError(`${key} must be finite.`);
-              result[key] = number;
-          }
-          return result;
-      }
-      const prototype = window.Object.defineProperties(window.Object.create(window.Object.prototype), Object.getOwnPropertyDescriptors({
-          get effects() { return requireBackend(this).effects; },
-          playEffect(type, parameters = {}) {
-              return new Promise(resolve => {
-                  const backend = requireBackend(this);
-                  if (arguments.length === 0)
-                      throw new TypeError('Effect type is required.');
-                  if (typeof type === 'symbol')
-                      throw new TypeError('Effect type cannot be a Symbol.');
-                  const effect = toString(type);
-                  if (effect !== 'dual-rumble' && effect !== 'trigger-rumble')
-                      throw new TypeError('Invalid GamepadHapticEffectType.');
-                  const params = convert(parameters);
-                  for (const key of effect === 'dual-rumble' ? ['strongMagnitude', 'weakMagnitude'] : ['strongMagnitude', 'weakMagnitude', 'leftTrigger', 'rightTrigger']) {
-                      if (params[key] < 0 || params[key] > 1)
-                          throw new TypeError(`${key} must be in [0, 1].`);
-                  }
-                  assertLive(backend);
-                  backend.cancel();
-                  if (effect !== 'dual-rumble')
-                      throw new DOMException('Only dual-rumble is simulated.', 'NotSupportedError');
-                  resolve(backend.play(params));
-              });
-          },
-          reset() {
-              return new Promise(resolve => {
-                  const backend = requireBackend(this);
-                  assertLive(backend);
-                  resolve(backend.reset());
-              });
-          },
-          [Symbol.toStringTag]: 'GamepadHapticActuator',
-      }));
-      return (live, emit) => {
-          const effects = Object.freeze(window.Array.of('dual-rumble'));
-          const settlements = new Map();
-          const settle = (resolve, result) => {
-              const timer = schedule(() => { settlements.delete(timer); resolve(result); }, 0);
-              settlements.set(timer, { resolve, result });
-          };
-          let pending;
-          const stop = (result, teardown = false) => {
-              const previous = pending;
-              if (!previous)
-                  return;
-              pending = undefined;
-              for (const timer of previous.timers)
-                  unschedule(timer);
-              emit({ state: 'idle', startDelay: 0, duration: 0, strongMagnitude: 0, weakMagnitude: 0 }, teardown);
-              if (teardown)
-                  previous.resolve(result);
-              else
-                  settle(previous.resolve, result);
-          };
-          const backend = {
-              effects, live, cancel: () => stop('preempted'),
-              reset: () => new Promise(resolve => { stop('preempted'); settle(resolve, 'complete'); }),
-              play: parameters => new Promise(resolve => {
-                  const startDelay = Math.min(5000, parameters.startDelay);
-                  const duration = Math.min(5000 - startDelay, parameters.duration);
-                  const state = { startDelay, duration, strongMagnitude: parameters.strongMagnitude, weakMagnitude: parameters.weakMagnitude };
-                  const request = { resolve, timers: [] };
-                  pending = request;
-                  const start = () => {
-                      if (pending !== request)
-                          return;
-                      if (!live() || document.visibilityState === 'hidden') {
-                          stop('preempted');
-                          return;
-                      }
-                      emit({ ...state, startDelay: 0, state: 'playing' });
-                      request.timers.push(schedule(() => { if (pending === request)
-                          stop('complete'); }, duration));
-                  };
-                  if (startDelay) {
-                      emit({ ...state, state: 'delayed' });
-                      request.timers.push(schedule(start, startDelay));
-                  }
-                  else
-                      start();
-              }),
-          };
-          const value = Object.freeze(window.Object.create(prototype));
-          backends.set(value, backend);
-          return { value, cancel: backend.cancel, retire: () => {
-                  stop('preempted', true);
-                  for (const [timer, settlement] of settlements) {
-                      unschedule(timer);
-                      settlement.resolve(settlement.result);
-                  }
-                  settlements.clear();
-              } };
-      };
-  }
-
-  class DeviceAdapter {
-      constructor(global) {
-          this.global = global;
-          this.listeners = new Map();
-      }
-      addEventListener(type, listener) {
-          var _a;
-          const list = (_a = this.listeners.get(type)) !== null && _a !== void 0 ? _a : new Set();
-          list.add(listener);
-          this.listeners.set(type, list);
-      }
-      removeEventListener(type, listener) { var _a; (_a = this.listeners.get(type)) === null || _a === void 0 ? void 0 : _a.delete(listener); }
-      dispatchEvent(type, detail) {
-          var _a;
-          for (const listener of [...((_a = this.listeners.get(type)) !== null && _a !== void 0 ? _a : [])])
-              listener(detail);
-      }
-  }
-  class ControllerInput {
-      constructor(primaryButtonIndex, primarySqueezeButtonIndex) {
-          this.primaryButtonIndex = primaryButtonIndex;
-          this.primarySqueezeButtonIndex = primarySqueezeButtonIndex;
-          this.active = false;
-          this.handedness = 'none';
-          this.targetRayMode = 'tracked-pointer';
-          this.primaryActionPressed = false;
-          this.primarySqueezeActionPressed = false;
-          this.axes = Object.freeze([]);
-          this.buttons = Object.freeze([]);
-          this.timestamp = 0;
-          const controller = this;
-          this.gamepadValue = Object.freeze({
-              id: '', index: -1, mapping: 'xr-standard',
-              get connected() { return controller.active; },
-              get timestamp() { return controller.timestamp; },
-              get axes() { return controller.axes; },
-              get buttons() { return controller.buttons; },
-              vibrationActuator: null, hapticActuators: Object.freeze([]),
-          });
-          this.inputSource = {
-              get handedness() { return controller.handedness; },
-              get targetRayMode() { return controller.targetRayMode; },
-              get profiles() { return controller.targetRayMode === 'screen' ? ['generic-touchscreen'] : ['meta-quest-touch-plus', 'oculus-touch-v3', 'oculus-touch', 'generic-trigger-squeeze-thumbstick']; },
-              get gamepad() { return controller.gamepadValue; },
-          };
-      }
-      updateFromGamepad(gamepad) {
-          this.handedness = gamepad.hand;
-          this.timestamp = performance.now();
-          this.axes = Object.freeze([...gamepad.axes]);
-          this.buttons = Object.freeze(gamepad.buttons.map((button, index) => Object.freeze(index === 2 ? { pressed: false, touched: false, value: 0 } : { ...button, touched: button.pressed })));
-      }
-  }
-  class SourceGamepad {
-      constructor(mapping, actuator = null) {
-          this.connected = true;
-          this.timestamp = 0;
-          this.axes = Object.freeze([]);
-          this.buttons = Object.freeze([]);
-          const state = this;
-          this.value = Object.freeze({
-              id: '', index: -1, mapping,
-              get connected() { return state.connected; },
-              get timestamp() { return state.timestamp; },
-              get axes() { return state.axes; },
-              get buttons() { return state.buttons; },
-              vibrationActuator: actuator, hapticActuators: Object.freeze([]),
-          });
-      }
-      sample(gamepad) {
-          if (!this.connected)
-              return;
-          this.timestamp = gamepad.timestamp;
-          this.axes = Object.freeze([...gamepad.axes]);
-          this.buttons = Object.freeze(gamepad.buttons.map(button => Object.freeze({ pressed: button.pressed, touched: button.touched, value: button.value })));
-      }
-      retire() { this.connected = false; }
-  }
-
-  function point(value, direction = false) {
-      if (value !== null && value !== undefined && Object(value) !== value)
-          throw new TypeError('Expected point dictionary.');
-      const input = value;
-      const out = { w: direction ? 0 : 1, x: 0, y: 0, z: direction ? -1 : 0 };
-      for (const key of ['w', 'x', 'y', 'z']) {
-          const member = input === null || input === void 0 ? void 0 : input[key];
-          if (member !== undefined)
-              out[key] = +member;
-          if (direction && !Number.isFinite(out[key]))
-              throw new TypeError('Direction members must be finite doubles.');
-      }
-      return out;
-  }
-  function rayState(value) {
-      const state = interfaceBrands.rays.get(value);
-      if (!state)
-          throw new TypeError('Expected XRRay.');
-      return state;
-  }
-  class XRRay extends interfaceBrands.hitTestAllocations.RayAllocation {
-      constructor(origin = {}, direction = {}) {
-          let p, d;
-          if (arguments.length === 1 && transformObjects.has(origin)) {
-              const m = transformMatrix(origin);
-              p = { x: m[12], y: m[13], z: m[14], w: 1 };
-              d = { x: -m[8], y: -m[9], z: -m[10], w: 0 };
-          }
-          else {
-              p = point(origin);
-              d = point(direction, true);
-          }
-          if (p.w !== 1 || d.w !== 0 || (d.x === 0 && d.y === 0 && d.z === 0))
-              throw new TypeError('Invalid ray origin or direction.');
-          super(p, d);
-      }
-      get origin() { return rayState(this).origin; }
-      get direction() { return rayState(this).direction; }
-      get matrix() { return rayState(this).matrix(); }
-  }
-  enumerableMembers(XRRay.prototype, ['origin', 'direction', 'matrix']);
-  Object.defineProperty(XRRay.prototype, Symbol.toStringTag, { value: 'XRRay', configurable: true });
-
   const _raycaster = new Raycaster();
   const _tempVector = new Vector3();
   const _tempVector2 = new Vector3();
@@ -27592,6 +27457,546 @@ void main() {
   		}
   		super.updateMatrixWorld( force );
   	}
+  }
+
+  const STATE = {
+      NONE: -1,
+      ROTATE: 0,
+      FORWARD: 1,
+      PAN: 2
+  };
+  const MOUSE = {
+      ROTATE: 0,
+      FORWARD: 1,
+      PAN: 2
+  };
+  const changeEvent = { type: 'change' };
+  class MyControls extends EventDispatcher {
+      constructor(object, domElement) {
+          super();
+          this.object = object;
+          this.domElement = domElement;
+          this._enabled = true;
+          this.state = STATE.NONE;
+          this.screen = { left: 0, top: 0, width: 0, height: 0 };
+          this.rotateSpeed = 1.0;
+          this.forwardSpeed = 1.0;
+          this.panSpeed = 1.0;
+          this._rotateStart = new Vector2();
+          this._rotateEnd = new Vector2();
+          this._forwardStart = new Vector2();
+          this._forwardEnd = new Vector2();
+          this._panStart = new Vector2();
+          this._panEnd = new Vector2();
+          domElement.addEventListener('mousedown', event => {
+              if (!this.enabled || this.state !== STATE.NONE) {
+                  return;
+              }
+              switch (event.button) {
+                  case MOUSE.ROTATE:
+                      this.state = STATE.ROTATE;
+                      break;
+                  case MOUSE.FORWARD:
+                      this.state = STATE.FORWARD;
+                      break;
+                  case MOUSE.PAN:
+                      this.state = STATE.PAN;
+                      break;
+              }
+              switch (this.state) {
+                  case STATE.ROTATE:
+                      this._rotateStart.copy(getMouseOnScreen(event));
+                      this._rotateEnd.copy(this._rotateStart);
+                      break;
+                  case STATE.FORWARD:
+                      this._forwardStart.copy(getMouseOnScreen(event));
+                      this._forwardEnd.copy(this._forwardStart);
+                      break;
+                  case STATE.PAN:
+                      this._panStart.copy(getMouseOnScreen(event));
+                      this._panEnd.copy(this._panStart);
+                      break;
+              }
+          }, false);
+          domElement.addEventListener('mouseup', event => {
+              if (!this.enabled || this.state === STATE.NONE) {
+                  return;
+              }
+              switch (this.state) {
+                  case STATE.ROTATE:
+                      this._rotateEnd.copy(getMouseOnScreen(event));
+                      break;
+                  case STATE.FORWARD:
+                      this._forwardEnd.copy(getMouseOnScreen(event));
+                      break;
+                  case STATE.PAN:
+                      this._panEnd.copy(getMouseOnScreen(event));
+                      break;
+              }
+              this.update();
+              this.state = STATE.NONE;
+          }, false);
+          domElement.addEventListener('mousemove', event => {
+              if (!this.enabled || this.state === STATE.NONE) {
+                  return;
+              }
+              switch (this.state) {
+                  case STATE.ROTATE:
+                      this._rotateEnd.copy(getMouseOnScreen(event));
+                      break;
+                  case STATE.FORWARD:
+                      this._forwardEnd.copy(getMouseOnScreen(event));
+                      break;
+                  case STATE.PAN:
+                      this._panEnd.copy(getMouseOnScreen(event));
+                      break;
+              }
+          }, false);
+          domElement.addEventListener('wheel', event => {
+              if (!this.enabled) {
+                  return;
+              }
+              event.preventDefault();
+              if (this.state !== STATE.NONE) {
+                  return;
+              }
+              this._forwardStart.set(0, 0);
+              this._forwardEnd.set(0, 0);
+              switch (event.deltaMode) {
+                  case 0:
+                      this._forwardEnd.y += event.deltaY * 0.000025;
+                      break;
+                  case 1:
+                      this._forwardEnd.y += event.deltaY * 0.001;
+                      break;
+                  case 2:
+                      this._forwardEnd.y += event.deltaY * 0.0025;
+                      break;
+              }
+              this.forwardCamera();
+          }, false);
+          const vector2 = new Vector2();
+          const getMouseOnScreen = (event) => {
+              const rect = domElement.getBoundingClientRect();
+              vector2.set((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
+              return vector2;
+          };
+          this.update();
+      }
+      rotateCamera() {
+          const vector2 = new Vector2().copy(this._rotateEnd).sub(this._rotateStart);
+          const rotation = new Vector3(vector2.y, vector2.x, 0);
+          const quaternion = new Quaternion().setFromEuler(new Euler().setFromVector3(rotation));
+          this.object.quaternion.multiply(quaternion);
+          this._rotateStart.copy(this._rotateEnd);
+          this.dispatchEvent(changeEvent);
+      }
+      forwardCamera() {
+          const vector2 = new Vector2().copy(this._forwardEnd).sub(this._forwardStart);
+          const direction = new Vector3(0, 0, vector2.y).applyQuaternion(this.object.quaternion);
+          this.object.position.add(direction);
+          this._forwardStart.copy(this._forwardEnd);
+          this.dispatchEvent(changeEvent);
+      }
+      panCamera() {
+          const vector2 = new Vector2().copy(this._panEnd).sub(this._panStart);
+          const direction = new Vector3(-vector2.x, vector2.y, 0).applyQuaternion(this.object.quaternion);
+          this.object.position.add(direction);
+          this._panStart.copy(this._panEnd);
+          this.dispatchEvent(changeEvent);
+      }
+      update() {
+          if (!this.enabled) {
+              return;
+          }
+          switch (this.state) {
+              case STATE.ROTATE:
+                  this.rotateCamera();
+                  break;
+              case STATE.FORWARD:
+                  this.forwardCamera();
+                  break;
+              case STATE.PAN:
+                  this.panCamera();
+                  break;
+          }
+      }
+      dispose() {
+      }
+      get enabled() {
+          return this._enabled;
+      }
+      set enabled(value) {
+          this._enabled = value;
+          if (!value) {
+              this.state = STATE.NONE;
+              this._rotateStart.copy(this._rotateEnd);
+              this._forwardStart.copy(this._forwardEnd);
+              this._panStart.copy(this._panEnd);
+          }
+      }
+  }
+
+  const DEFAULT_CAMERA_POSITION = [0, 1.6, 0];
+  const DEFAULT_TABLET_POSITION = [0, 1.6, -0.2];
+  const DEFAULT_POINTER_POSITION = [0, 1.6, -0.15];
+  const dummyCanvasTexture = new CanvasTexture(document.createElement('canvas'));
+  dummyCanvasTexture.colorSpace = SRGBColorSpace;
+  const raycaster = new Raycaster();
+  class ARScene {
+      constructor(room, deviceSize, handheld = true, realm = window) {
+          this.room = room;
+          this.handheld = handheld;
+          this.realm = realm;
+          this.stereoEffectEnabled = true;
+          this.domOverlay = null;
+          this.disposed = false;
+          this.resetControls = () => { };
+          this.cleanup = [];
+          this.appTexture = { value: dummyCanvasTexture };
+          this.applicationAspects = null;
+          this.isTouched = false;
+          this.onCameraPoseUpdate = null;
+          this.onTabletPoseUpdate = null;
+          this.onTouch = null;
+          this.onRelease = null;
+          this._init(deviceSize);
+      }
+      _init(deviceSize) {
+          const window = this.realm, document = window.document;
+          const width = window.innerWidth;
+          const height = window.innerHeight;
+          const canvas = document.createElement('canvas');
+          const context = canvas.getContext('webgl2', { antialias: true });
+          if (!context)
+              throw new Error('WebXR Emulator AR rendering requires WebGL2.');
+          const renderer = new WebGLRenderer({ canvas, context });
+          renderer.setSize(width, height);
+          renderer.setPixelRatio(window.devicePixelRatio);
+          renderer.domElement.oncontextmenu = () => { return false; };
+          const renderTarget = new WebGLRenderTarget(1024, 1024);
+          const scene = new Scene();
+          scene.add(this.room.root);
+          scene.background = new Color(0x444444);
+          const camera = new PerspectiveCamera(90, width / height, 0.001, 1000.0);
+          camera.position.fromArray(DEFAULT_CAMERA_POSITION);
+          const tabletCamera = new PerspectiveCamera(90, deviceSize.width / deviceSize.height, 0.1, 1000.0);
+          const light = new DirectionalLight(0xffffff, 4 * Math.PI);
+          light.position.set(-1, 1, -1);
+          scene.add(light);
+          const outsideFrameWidth = 0.005;
+          const screen = new Mesh(new PlaneGeometry(deviceSize.width - outsideFrameWidth, deviceSize.height - outsideFrameWidth), new MeshBasicMaterial({ color: 0xffffff, map: renderTarget.texture, toneMapped: false }));
+          screen.position.z = deviceSize.depth * 0.5 + 0.0001;
+          screen.add(tabletCamera);
+          screen.material.onBeforeCompile = shader => {
+              shader.uniforms.appTexture = this.appTexture;
+              shader.fragmentShader = shader.fragmentShader
+                  .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\nuniform sampler2D appTexture;')
+                  .replace('#include <map_fragment>', `
+          vec4 roomColor = texture2D(map, vMapUv);
+          vec4 appColor = texture2D(appTexture, vMapUv);
+          diffuseColor *= vec4(mix(roomColor.rgb, appColor.rgb, appColor.a), roomColor.a);
+        `);
+          };
+          screen.material.customProgramCacheKey = () => 'ar-screen-composite-v1';
+          const tablet = new Mesh(new BoxGeometry(deviceSize.width, deviceSize.height, deviceSize.depth), new MeshStandardMaterial({ color: 0x000000 }));
+          tablet.position.fromArray(DEFAULT_TABLET_POSITION);
+          tablet.add(screen);
+          scene.add(tablet);
+          const pointer = new Mesh(new SphereGeometry(0.01), new MeshBasicMaterial({ color: 0xff8888, transparent: true, opacity: 0.6 }));
+          pointer.visible = false;
+          pointer.position.fromArray(DEFAULT_POINTER_POSITION);
+          scene.add(pointer);
+          const cameraControls = new MyControls(camera, renderer.domElement);
+          this.resetControls = () => {
+              cameraControls.enabled = false;
+              cameraControls.enabled = true;
+          };
+          cameraControls.addEventListener('change', () => {
+              if (this.onCameraPoseUpdate) {
+                  this.onCameraPoseUpdate(camera.position.toArray(), camera.quaternion.toArray());
+              }
+          });
+          const transformControls = new TransformControls(camera, renderer.domElement);
+          transformControls.setMode('translate');
+          transformControls.attach(tablet);
+          transformControls.addEventListener('change', () => {
+              if (this.onTabletPoseUpdate) {
+                  this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
+              }
+          });
+          transformControls.addEventListener('mouseDown', () => {
+              cameraControls.enabled = false;
+          });
+          transformControls.addEventListener('mouseUp', () => {
+              cameraControls.enabled = true;
+          });
+          scene.add(transformControls.getHelper());
+          if (!this.handheld) {
+              transformControls.enabled = false;
+              transformControls.getHelper().visible = false;
+              tablet.visible = false;
+              screen.remove(tabletCamera);
+          }
+          this.cleanup.push(() => { cameraControls.dispose(); transformControls.dispose(); renderTarget.dispose(); });
+          const mouse = new Vector2();
+          const targetObjects = [screen, tablet];
+          let mouseDownTime = null;
+          const transformModes = {
+              disabled: 0,
+              translate: 1,
+              rotate: 2
+          };
+          let transformMode = transformModes.translate;
+          const raycast = (event) => {
+              const rect = renderer.domElement.getBoundingClientRect();
+              const point = {
+                  x: (event.clientX - rect.left) / rect.width,
+                  y: (event.clientY - rect.top) / rect.height
+              };
+              mouse.set(point.x * 2 - 1, -(point.y * 2) + 1);
+              raycaster.setFromCamera(mouse, camera);
+              return raycaster.intersectObjects(targetObjects, false);
+          };
+          renderer.domElement.addEventListener('mousedown', event => {
+              if (!this.handheld)
+                  return;
+              if (event.button === 0) {
+                  mouseDownTime = null;
+                  if (!transformControls.dragging && raycast(event).length > 0) {
+                      mouseDownTime = performance.now();
+                  }
+              }
+              else if (event.button === 2) {
+                  if (this.isTouched) {
+                      return;
+                  }
+                  const results = raycast(event);
+                  if (results.length > 0 && results[0].object === screen) {
+                      this.isTouched = true;
+                      cameraControls.enabled = false;
+                      if (this.onTouch) {
+                          this.onTouch(results[0].point.toArray());
+                      }
+                  }
+              }
+              event.preventDefault();
+          }, false);
+          renderer.domElement.addEventListener('mouseup', event => {
+              if (!this.handheld)
+                  return;
+              if (event.button === 0) {
+                  if (mouseDownTime === null) {
+                      return;
+                  }
+                  const mouseUpTime = performance.now();
+                  const thresholdTime = 300;
+                  if (mouseUpTime - mouseDownTime > thresholdTime) {
+                      return;
+                  }
+                  transformMode = transformMode === transformModes.disabled ? transformModes.translate :
+                      transformMode === transformModes.translate ? transformModes.rotate :
+                          transformModes.disabled;
+                  switch (transformMode) {
+                      case transformModes.disabled:
+                          transformControls.getHelper().visible = false;
+                          transformControls.enabled = false;
+                          break;
+                      case transformModes.translate:
+                          transformControls.getHelper().visible = true;
+                          transformControls.enabled = true;
+                          transformControls.setMode('translate');
+                          break;
+                      case transformModes.rotate:
+                          transformControls.getHelper().visible = true;
+                          transformControls.enabled = true;
+                          transformControls.setMode('rotate');
+                          break;
+                  }
+              }
+              else if (event.button === 2) {
+                  cameraControls.enabled = true;
+                  if (!this.isTouched) {
+                      return;
+                  }
+                  this.isTouched = false;
+                  if (this.onRelease) {
+                      this.onRelease();
+                  }
+              }
+              event.preventDefault();
+          }, false);
+          renderer.domElement.addEventListener('mousemove', event => {
+              event.preventDefault();
+              if (!this.isTouched) {
+                  return;
+              }
+              const results = raycast(event);
+              if (results.length === 0 || results[0].object !== screen) {
+                  this.isTouched = false;
+                  if (this.onRelease) {
+                      this.onRelease();
+                  }
+                  return;
+              }
+              if (this.onTouch) {
+                  this.onTouch(results[0].point.toArray());
+              }
+          }, false);
+          const compositeScene = new Scene();
+          const compositeCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
+          const composite = new Mesh(new PlaneGeometry(2, 2), screen.material.clone());
+          composite.material.depthTest = false;
+          composite.material.depthWrite = false;
+          composite.material.onBeforeCompile = screen.material.onBeforeCompile;
+          composite.material.customProgramCacheKey = screen.material.customProgramCacheKey;
+          compositeScene.add(composite);
+          this.cleanup.push(() => { composite.geometry.dispose(); composite.material.dispose(); });
+          const animate = (time) => {
+              var _a, _b, _c;
+              if (this.disposed)
+                  return;
+              window.requestAnimationFrame(animate);
+              if (!renderer.domElement.isConnected)
+                  return;
+              this.room.frame(time);
+              if (!this.handheld) {
+                  cameraControls.update();
+                  this.appTexture.value.needsUpdate = true;
+                  const width = renderer.domElement.width;
+                  const height = renderer.domElement.height;
+                  if (renderTarget.width !== width || renderTarget.height !== height)
+                      renderTarget.setSize(width, height);
+                  const eyes = this.stereoEffectEnabled ? [-0.02, 0.02] : [-0.02];
+                  const eyeCamera = tabletCamera;
+                  eyeCamera.fov = 90;
+                  renderTarget.scissorTest = true;
+                  for (let i = 0; i < eyes.length; i++) {
+                      const leftWidth = Math.floor(width / eyes.length);
+                      const eyeWidth = eyes.length === 1 ? width : i === 0 ? leftWidth : width - leftWidth;
+                      eyeCamera.aspect = (_b = (_a = this.applicationAspects) === null || _a === void 0 ? void 0 : _a[i]) !== null && _b !== void 0 ? _b : eyeWidth / height;
+                      eyeCamera.updateProjectionMatrix();
+                      eyeCamera.position.copy(camera.position);
+                      eyeCamera.quaternion.copy(camera.quaternion);
+                      eyeCamera.translateX(eyes[i]);
+                      renderTarget.viewport.set(i === 0 ? 0 : leftWidth, 0, eyeWidth, height);
+                      renderTarget.scissor.copy(renderTarget.viewport);
+                      renderer.setRenderTarget(renderTarget);
+                      renderer.render(scene, eyeCamera);
+                  }
+                  renderer.setRenderTarget(null);
+                  renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
+                  renderer.render(compositeScene, compositeCamera);
+                  return;
+              }
+              screen.visible = false;
+              scene.traverse(object => {
+                  if (object.userData.virtual) {
+                      object.visible = true;
+                  }
+              });
+              renderer.setRenderTarget(renderTarget);
+              renderer.render(scene, tabletCamera);
+              cameraControls.update();
+              this.appTexture.value.needsUpdate = true;
+              screen.visible = true;
+              scene.traverse(object => {
+                  if (object.userData.virtual) {
+                      object.visible = false;
+                  }
+              });
+              renderer.setRenderTarget(null);
+              renderer.render(scene, camera);
+              (_c = this.domOverlay) === null || _c === void 0 ? void 0 : _c.update();
+          };
+          window.requestAnimationFrame(animate);
+          const onResize = () => {
+              const width = window.innerWidth;
+              const height = window.innerHeight;
+              renderer.setPixelRatio(window.devicePixelRatio);
+              renderer.setSize(width, height);
+              camera.aspect = width / height;
+              camera.updateProjectionMatrix();
+          };
+          window.addEventListener('resize', onResize);
+          this.cleanup.push(() => window.removeEventListener('resize', onResize));
+          this.renderer = renderer;
+          this.scene = scene;
+          this.camera = camera;
+          this.screen = screen;
+          this.tablet = tablet;
+          this.pointer = pointer;
+          this.tabletCamera = tabletCamera;
+      }
+      inject(div) {
+          const document = this.realm.document;
+          const appendCanvas = () => {
+              div.appendChild(this.renderer.domElement);
+          };
+          if (document.body) {
+              appendCanvas();
+          }
+          else {
+              document.addEventListener('DOMContentLoaded', appendCanvas);
+          }
+      }
+      eject() {
+          var _a;
+          (_a = this.domOverlay) === null || _a === void 0 ? void 0 : _a.dispose();
+          this.domOverlay = null;
+          const element = this.renderer.domElement;
+          element.remove();
+          this.isTouched = false;
+          this.resetControls();
+          this.released();
+      }
+      dispose() {
+          this.disposed = true;
+          this.eject();
+          this.releaseCanvas();
+          for (const cleanup of this.cleanup)
+              cleanup();
+          this.scene.traverse(object => {
+              const mesh = object;
+              if (!mesh.isMesh)
+                  return;
+              mesh.geometry.dispose();
+              for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material])
+                  material.dispose();
+          });
+          this.renderer.dispose();
+      }
+      setCanvas(canvas) {
+          this.releaseCanvas();
+          const texture = new CanvasTexture(canvas);
+          texture.colorSpace = SRGBColorSpace;
+          this.appTexture.value = texture;
+      }
+      releaseCanvas() {
+          if (this.appTexture.value !== dummyCanvasTexture)
+              this.appTexture.value.dispose();
+          this.appTexture.value = dummyCanvasTexture;
+      }
+      updateCameraTransform(positionArray, quaternionArray) {
+          this.camera.position.fromArray(positionArray);
+          this.camera.quaternion.fromArray(quaternionArray);
+      }
+      updateTabletTransform(positionArray, quaternionArray) {
+          this.tablet.position.fromArray(positionArray);
+          this.tablet.quaternion.fromArray(quaternionArray);
+      }
+      updatePointerTransform(positionArray, quaternionArray) {
+          this.pointer.position.fromArray(positionArray);
+          this.pointer.quaternion.fromArray(quaternionArray);
+      }
+      touched() {
+          this.pointer.material.color.setHex(0x8888ff);
+          this.pointer.visible = true;
+      }
+      released() {
+          this.pointer.material.color.setHex(0xff8888);
+          this.pointer.visible = false;
+      }
   }
 
   function toTrianglesDrawMode( geometry, drawMode ) {
@@ -30042,204 +30447,202 @@ void main() {
   	} );
   }
 
-  const STATE = {
-      NONE: -1,
-      ROTATE: 0,
-      FORWARD: 1,
-      PAN: 2
-  };
-  const MOUSE = {
-      ROTATE: 0,
-      FORWARD: 1,
-      PAN: 2
-  };
-  const changeEvent = { type: 'change' };
-  class MyControls extends EventDispatcher {
-      constructor(object, domElement) {
-          super();
-          this.object = object;
-          this.domElement = domElement;
-          this._enabled = true;
-          this.state = STATE.NONE;
-          this.screen = { left: 0, top: 0, width: 0, height: 0 };
-          this.rotateSpeed = 1.0;
-          this.forwardSpeed = 1.0;
-          this.panSpeed = 1.0;
-          this._rotateStart = new Vector2();
-          this._rotateEnd = new Vector2();
-          this._forwardStart = new Vector2();
-          this._forwardEnd = new Vector2();
-          this._panStart = new Vector2();
-          this._panEnd = new Vector2();
-          domElement.addEventListener('mousedown', event => {
-              if (!this.enabled || this.state !== STATE.NONE) {
-                  return;
-              }
-              switch (event.button) {
-                  case MOUSE.ROTATE:
-                      this.state = STATE.ROTATE;
-                      break;
-                  case MOUSE.FORWARD:
-                      this.state = STATE.FORWARD;
-                      break;
-                  case MOUSE.PAN:
-                      this.state = STATE.PAN;
-                      break;
-              }
-              switch (this.state) {
-                  case STATE.ROTATE:
-                      this._rotateStart.copy(getMouseOnScreen(event));
-                      this._rotateEnd.copy(this._rotateStart);
-                      break;
-                  case STATE.FORWARD:
-                      this._forwardStart.copy(getMouseOnScreen(event));
-                      this._forwardEnd.copy(this._forwardStart);
-                      break;
-                  case STATE.PAN:
-                      this._panStart.copy(getMouseOnScreen(event));
-                      this._panEnd.copy(this._panStart);
-                      break;
-              }
-          }, false);
-          domElement.addEventListener('mouseup', event => {
-              if (!this.enabled || this.state === STATE.NONE) {
-                  return;
-              }
-              switch (this.state) {
-                  case STATE.ROTATE:
-                      this._rotateEnd.copy(getMouseOnScreen(event));
-                      break;
-                  case STATE.FORWARD:
-                      this._forwardEnd.copy(getMouseOnScreen(event));
-                      break;
-                  case STATE.PAN:
-                      this._panEnd.copy(getMouseOnScreen(event));
-                      break;
-              }
-              this.update();
-              this.state = STATE.NONE;
-          }, false);
-          domElement.addEventListener('mousemove', event => {
-              if (!this.enabled || this.state === STATE.NONE) {
-                  return;
-              }
-              switch (this.state) {
-                  case STATE.ROTATE:
-                      this._rotateEnd.copy(getMouseOnScreen(event));
-                      break;
-                  case STATE.FORWARD:
-                      this._forwardEnd.copy(getMouseOnScreen(event));
-                      break;
-                  case STATE.PAN:
-                      this._panEnd.copy(getMouseOnScreen(event));
-                      break;
-              }
-          }, false);
-          domElement.addEventListener('wheel', event => {
-              if (!this.enabled) {
-                  return;
-              }
-              event.preventDefault();
-              if (this.state !== STATE.NONE) {
-                  return;
-              }
-              this._forwardStart.set(0, 0);
-              this._forwardEnd.set(0, 0);
-              switch (event.deltaMode) {
-                  case 0:
-                      this._forwardEnd.y += event.deltaY * 0.000025;
-                      break;
-                  case 1:
-                      this._forwardEnd.y += event.deltaY * 0.001;
-                      break;
-                  case 2:
-                      this._forwardEnd.y += event.deltaY * 0.0025;
-                      break;
-              }
-              this.forwardCamera();
-          }, false);
-          const vector2 = new Vector2();
-          const getMouseOnScreen = (event) => {
-              const rect = domElement.getBoundingClientRect();
-              vector2.set((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
-              return vector2;
-          };
-          this.update();
-      }
-      rotateCamera() {
-          const vector2 = new Vector2().copy(this._rotateEnd).sub(this._rotateStart);
-          const rotation = new Vector3(vector2.y, vector2.x, 0);
-          const quaternion = new Quaternion().setFromEuler(new Euler().setFromVector3(rotation));
-          this.object.quaternion.multiply(quaternion);
-          this._rotateStart.copy(this._rotateEnd);
-          this.dispatchEvent(changeEvent);
-      }
-      forwardCamera() {
-          const vector2 = new Vector2().copy(this._forwardEnd).sub(this._forwardStart);
-          const direction = new Vector3(0, 0, vector2.y).applyQuaternion(this.object.quaternion);
-          this.object.position.add(direction);
-          this._forwardStart.copy(this._forwardEnd);
-          this.dispatchEvent(changeEvent);
-      }
-      panCamera() {
-          const vector2 = new Vector2().copy(this._panEnd).sub(this._panStart);
-          const direction = new Vector3(-vector2.x, vector2.y, 0).applyQuaternion(this.object.quaternion);
-          this.object.position.add(direction);
-          this._panStart.copy(this._panEnd);
-          this.dispatchEvent(changeEvent);
-      }
-      update() {
-          if (!this.enabled) {
+  function roomMeshes(room) {
+      const meshes = [];
+      function visit(object) {
+          if (/^(sky|gizmo|helper)$/i.test(object.name) || /Helper|Gizmo/.test(object.type) ||
+              object.userData.helper || object.userData.gizmo)
               return;
+          if (object.isMesh === true)
+              meshes.push(object);
+          for (const child of object.children)
+              visit(child);
+      }
+      if (room)
+          visit(room);
+      return meshes;
+  }
+  function meshSource(mesh) {
+      var _a, _b, _c;
+      const { geometry, material } = mesh;
+      const position = geometry.getAttribute('position'), index = geometry.index;
+      const matrixWorld = mesh.matrixWorld.clone();
+      const triangles = new Map();
+      const mirrored = matrixWorld.determinant() < 0;
+      const { start, count } = geometry.drawRange;
+      const vertices = Array.from({ length: (_a = position === null || position === void 0 ? void 0 : position.count) !== null && _a !== void 0 ? _a : 0 }, (_, i) => new Vector3().fromBufferAttribute(position, i));
+      const length = (_b = index === null || index === void 0 ? void 0 : index.count) !== null && _b !== void 0 ? _b : vertices.length;
+      function capture(offset, depthOnly) {
+          if (offset + 2 >= length)
+              return;
+          const points = [0, 1, 2].map(i => vertices[index ? index.getX(offset + i) : offset + i]);
+          if (!points.every(p => p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z)))
+              return;
+          const triangle = { offset, points, depthOnly, depthSide: undefined };
+          triangles.set(offset, triangle);
+          return triangle;
+      }
+      for (let offset = 0; offset + 2 < length; offset += 3)
+          capture(offset, false);
+      function depthRange(first, end, side) {
+          var _a;
+          if (mirrored && side !== DoubleSide)
+              side = side === FrontSide ? BackSide : FrontSide;
+          for (let offset = Math.max(first, start); offset < Math.min(length, end, start + count); offset += 3) {
+              const triangle = (_a = triangles.get(offset)) !== null && _a !== void 0 ? _a : capture(offset, true);
+              if (!triangle)
+                  continue;
+              const previous = triangle.depthSide;
+              triangle.depthSide = previous === undefined || previous === side ? side : DoubleSide;
           }
-          switch (this.state) {
-              case STATE.ROTATE:
-                  this.rotateCamera();
-                  break;
-              case STATE.FORWARD:
-                  this.forwardCamera();
-                  break;
-              case STATE.PAN:
-                  this.panCamera();
-                  break;
+      }
+      if (mesh.layers.isEnabled(0)) {
+          if (Array.isArray(material)) {
+              for (const group of geometry.groups) {
+                  const entry = material[(_c = group.materialIndex) !== null && _c !== void 0 ? _c : 0];
+                  if (entry)
+                      depthRange(group.start, group.start + group.count, entry.side);
+              }
           }
+          else
+              depthRange(0, length, material.side);
       }
-      dispose() {
+      return { uuid: mesh.uuid, matrixWorld, triangles: [...triangles.values()] };
+  }
+  function worldTriangles(mesh) {
+      return mesh.triangles.map(({ offset, points, depthSide, depthOnly }) => ({
+          key: `${mesh.uuid}:${offset}`, points: points.map(p => p.clone().applyMatrix4(mesh.matrixWorld)), depthSide, depthOnly
+      }));
+  }
+  function meshSurfaces(triangles) {
+      const surfaces = [];
+      for (const { key, points, depthOnly } of triangles) {
+          if (depthOnly)
+              continue;
+          const x = points[1].clone().sub(points[0]);
+          const edge = points[2].clone().sub(points[0]);
+          const y = x.clone().cross(edge);
+          if (y.lengthSq() < 1e-12)
+              continue;
+          x.normalize();
+          y.normalize();
+          const z = x.clone().cross(y);
+          const center = points[0].clone().add(points[1]).add(points[2]).multiplyScalar(1 / 3);
+          const matrix = new Matrix4().makeBasis(x, y, z).setPosition(center);
+          const vertices = points.flatMap(point => { const delta = point.clone().sub(center); return [delta.dot(x), 0, delta.dot(z)]; });
+          surfaces.push({ key, points, matrix: new Float32Array(matrix.elements), vertices,
+              orientation: Math.abs(y.y) > 0.999 ? 'horizontal' : Math.abs(y.y) < 0.001 ? 'vertical' : null });
       }
-      get enabled() {
-          return this._enabled;
-      }
-      set enabled(value) {
-          this._enabled = value;
-          if (!value) {
-              this.state = STATE.NONE;
-              this._rotateStart.copy(this._rotateEnd);
-              this._forwardStart.copy(this._forwardEnd);
-              this._panStart.copy(this._panEnd);
-          }
-      }
+      return surfaces;
   }
 
-  function roomHitTestGeometry(room) {
-      room === null || room === void 0 ? void 0 : room.updateWorldMatrix(true, true);
-      return { planes: roomMeshes(room).flatMap(planeRegions), meshes: roomSurfaces(room) };
+  const epsilon = 1e-5;
+  const canonical = (e) => { var _a; const first = (_a = e.toArray().find(v => Math.abs(v) > epsilon)) !== null && _a !== void 0 ? _a : 1; return first < 0 ? e.negate() : e; };
+  const edgeKey = (a, b) => [a, b].map(p => p.toArray().map(v => Math.round(v / epsilon)).join(',')).sort().join(':');
+  function planeRegions(mesh) {
+      const triangles = [];
+      for (const { offset, points, depthOnly } of mesh.triangles) {
+          if (depthOnly)
+              continue;
+          const normal = points[1].clone().sub(points[0]).cross(points[2].clone().sub(points[0]));
+          const area = normal.length() / 2;
+          if (area < 1e-10)
+              continue;
+          triangles.push({ ids: [offset], points, normal: normal.normalize(), area });
+      }
+      const groups = [];
+      const pending = new Set(triangles);
+      for (const seed of triangles) {
+          if (!pending.delete(seed))
+              continue;
+          const group = [seed], edges = new Set();
+          const addEdges = (r) => r.points.forEach((p, i) => edges.add(edgeKey(p, r.points[(i + 1) % 3])));
+          addEdges(seed);
+          for (let changed = true; changed;) {
+              changed = false;
+              for (const candidate of pending) {
+                  if (seed.normal.dot(candidate.normal) < 1 - 1e-8 || candidate.points.some(p => Math.abs(p.clone().sub(seed.points[0]).dot(seed.normal)) > epsilon))
+                      continue;
+                  if (!candidate.points.some((p, i) => edges.has(edgeKey(p, candidate.points[(i + 1) % 3]))))
+                      continue;
+                  pending.delete(candidate);
+                  group.push(candidate);
+                  addEdges(candidate);
+                  changed = true;
+              }
+          }
+          groups.push(group);
+      }
+      const regions = [];
+      for (const group of groups) {
+          const edges = new Map();
+          for (const triangle of group)
+              triangle.points.forEach((p, i) => {
+                  const q = triangle.points[(i + 1) % 3], key = edgeKey(p, q), edge = edges.get(key);
+                  if (edge)
+                      edge.count++;
+                  else
+                      edges.set(key, { a: p, b: q, count: 1 });
+              });
+          const boundary = [...edges.values()].filter(e => e.count === 1);
+          const directions = boundary.map(e => canonical(e.b.clone().sub(e.a)));
+          directions.sort((a, b) => Math.abs(b.lengthSq() - a.lengthSq()) > epsilon ? b.lengthSq() - a.lengthSq() : b.x - a.x || b.y - a.y || b.z - a.z);
+          if (!directions.length)
+              continue;
+          const x = directions[0].normalize(), normal = group[0].normal, z = x.clone().cross(normal);
+          const projected = boundary.map(e => ({ a: [e.a.dot(x), e.a.dot(z)], b: [e.b.dot(x), e.b.dot(z)] }));
+          const coordinates = projected.flatMap(e => [e.a[0], e.b[0]]).sort((a, b) => a - b);
+          const cuts = coordinates.filter((v, i) => !i || v - coordinates[i - 1] > epsilon);
+          const distance = group[0].points[0].dot(normal);
+          const point = (u, v) => x.clone().multiplyScalar(u).addScaledVector(z, v).addScaledVector(normal, distance);
+          const at = (e, u) => e.a[1] + (e.b[1] - e.a[1]) * (u - e.a[0]) / (e.b[0] - e.a[0]);
+          let part = 0;
+          for (let i = 0; i + 1 < cuts.length; i++) {
+              const left = cuts[i], right = cuts[i + 1], mid = (left + right) / 2;
+              const hits = projected.filter(e => mid > Math.min(e.a[0], e.b[0]) && mid < Math.max(e.a[0], e.b[0])).sort((a, b) => at(a, mid) - at(b, mid));
+              for (let j = 0; j + 1 < hits.length; j += 2) {
+                  const a = hits[j], b = hits[j + 1];
+                  const points = [point(left, at(a, left)), point(right, at(a, right)), point(right, at(b, right)), point(left, at(b, left))];
+                  const unique = points.filter((p, k) => p.distanceTo(points[(k + 1) % 4]) > epsilon);
+                  if (unique.length < 3)
+                      continue;
+                  regions.push({ ids: [group[0].ids[0], part++], points: unique, normal, area: 0, axis: x });
+              }
+          }
+      }
+      return regions.map(region => {
+          const axis = region.axis;
+          const origin = region.points[0].clone().applyMatrix4(mesh.matrixWorld);
+          const x = region.points[0].clone().add(axis).applyMatrix4(mesh.matrixWorld).sub(origin).normalize();
+          const normalMatrix = new Matrix4().copy(mesh.matrixWorld).invert().transpose();
+          const y = region.normal.clone().transformDirection(normalMatrix);
+          const z = x.clone().cross(y).normalize();
+          const world = region.points.map(p => p.clone().applyMatrix4(mesh.matrixWorld));
+          const points = world.map(p => p.clone().sub(origin));
+          const xs = points.map(p => p.dot(x)), zs = points.map(p => p.dot(z));
+          const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cz = (Math.min(...zs) + Math.max(...zs)) / 2;
+          const center = origin.addScaledVector(x, cx).addScaledVector(z, cz);
+          return { points: world, key: `${mesh.uuid}:${region.ids.join(',')}`, matrix: new Float32Array(new Matrix4().makeBasis(x, y, z).setPosition(center).elements),
+              vertices: points.flatMap((p, i) => [xs[i] - cx, 0, zs[i] - cz]),
+              orientation: Math.abs(y.y) > 0.999 ? 'horizontal' : Math.abs(y.y) < 0.001 ? 'vertical' : null };
+      });
   }
+
   function intersectHitTestGeometry(origin, direction, geometry, types) {
       const ray = new Ray(new Vector3().fromArray(origin), new Vector3().fromArray(direction).normalize());
       const hits = [];
       if (![...ray.origin.toArray(), ...ray.direction.toArray()].every(Number.isFinite) || !ray.direction.lengthSq())
           return hits;
-      for (const [entityType, surfaces] of [['plane', geometry.planes], ['mesh', geometry.meshes]]) {
+      for (const entityType of ['plane', 'mesh']) {
           if (!types.includes(entityType))
               continue;
-          for (const surface of surfaces) {
-              const matrix = new Matrix4().fromArray(surface.matrix);
-              const points = Array.from({ length: surface.vertices.length / 3 }, (_, i) => new Vector3().fromArray(surface.vertices, i * 3).applyMatrix4(matrix));
+          for (const surface of entityType === 'plane' ? geometry.planes : geometry.meshes) {
+              const { points } = surface;
               for (let i = 1; i + 1 < points.length; i++) {
                   const point = ray.intersectTriangle(points[0], points[i], points[i + 1], false, new Vector3());
                   if (!point)
                       continue;
-                  const normal = new Vector3(0, 1, 0).transformDirection(matrix);
+                  const normal = new Vector3(0, 1, 0).transformDirection(new Matrix4().fromArray(surface.matrix));
                   hits.push({ point, normal, distance: point.distanceTo(ray.origin), entityType });
                   break;
               }
@@ -30248,356 +30651,152 @@ void main() {
       return hits.sort((a, b) => a.distance - b.distance);
   }
 
-  const DEFAULT_CAMERA_POSITION = [0, 1.6, 0];
-  const DEFAULT_TABLET_POSITION = [0, 1.6, -0.2];
-  const DEFAULT_POINTER_POSITION = [0, 1.6, -0.15];
-  const dummyCanvasTexture = new CanvasTexture(document.createElement('canvas'));
-  dummyCanvasTexture.colorSpace = SRGBColorSpace;
-  const raycaster = new Raycaster();
-  class ARScene {
-      constructor(deviceSize, handheld = true, realm = window) {
-          this.handheld = handheld;
-          this.realm = realm;
-          this.room = null;
-          this.stereoEffectEnabled = true;
-          this.domOverlay = null;
+  class RenderBuffers {
+      constructor() {
+          this.contents = new WeakMap();
+          this.positions = new WeakMap();
+      }
+      syncBuffer(buffer) {
+          const previous = this.contents.get(buffer);
+          const array = buffer.array;
+          if (previous && previous.length === array.length && array.every((value, i) => value === previous[i]))
+              return previous;
+          if (previous) {
+              buffer.clearUpdateRanges();
+              buffer.needsUpdate = true;
+          }
+          const contents = array.slice();
+          this.contents.set(buffer, contents);
+          return contents;
+      }
+      syncGeometry(geometry) {
+          if (geometry.index)
+              this.syncBuffer(geometry.index);
+          const attribute = geometry.getAttribute('position');
+          if (attribute) {
+              const { itemSize, count, normalized } = attribute;
+              const stride = 'data' in attribute ? attribute.data.stride : itemSize;
+              const offset = 'data' in attribute ? attribute.offset : 0;
+              const contents = this.syncBuffer('data' in attribute ? attribute.data : attribute);
+              const previous = this.positions.get(geometry);
+              if ((previous === null || previous === void 0 ? void 0 : previous.attribute) === attribute) {
+                  const layoutChanged = previous.itemSize !== itemSize || previous.normalized !== normalized ||
+                      previous.stride !== stride || previous.offset !== offset;
+                  if (layoutChanged)
+                      geometry.dispose();
+                  else if (previous.contents === contents && previous.count === count)
+                      return;
+              }
+              this.positions.set(geometry, { attribute, contents, itemSize, count, normalized, stride, offset });
+          }
+          else if (!this.positions.delete(geometry))
+              return;
+          if (geometry.boundingSphere)
+              geometry.computeBoundingSphere();
+          if (geometry.boundingBox)
+              geometry.computeBoundingBox();
+      }
+  }
+  class RoomFrame {
+      constructor(hall, buffers) {
+          hall.updateWorldMatrix(true, true);
+          this.sources = roomMeshes(hall).map(mesh => {
+              buffers === null || buffers === void 0 ? void 0 : buffers.syncGeometry(mesh.geometry);
+              return meshSource(mesh);
+          });
+      }
+      get triangles() { var _a; return (_a = this.world) !== null && _a !== void 0 ? _a : (this.world = this.sources.flatMap(worldTriangles)); }
+      get meshes() { var _a; return (_a = this.meshRegions) !== null && _a !== void 0 ? _a : (this.meshRegions = meshSurfaces(this.triangles)); }
+      get planes() { var _a; return (_a = this.planeRegions) !== null && _a !== void 0 ? _a : (this.planeRegions = this.sources.flatMap(planeRegions)); }
+      hitTest(origin, direction, types) {
+          return intersectHitTestGeometry(origin, direction, this, types);
+      }
+      depthDistance(origin, direction) {
+          const ray = new Ray(new Vector3().fromArray(origin), new Vector3().fromArray(direction).normalize());
+          const point = new Vector3();
+          let nearest = Infinity;
+          for (const { points, depthSide } of this.triangles) {
+              if (depthSide === undefined)
+                  continue;
+              const [a, b, c] = points;
+              const hit = depthSide === BackSide ? ray.intersectTriangle(c, b, a, true, point)
+                  : ray.intersectTriangle(a, b, c, depthSide !== DoubleSide, point);
+              if (hit)
+                  nearest = Math.min(nearest, hit.distanceToSquared(ray.origin));
+          }
+          return nearest === Infinity ? null : Math.sqrt(nearest);
+      }
+  }
+  function releaseHall(hall) {
+      hall.removeFromParent();
+      const resources = new Set();
+      hall.traverse(object => {
+          const mesh = object;
+          if (!mesh.isMesh)
+              return;
+          resources.add(mesh.geometry);
+          for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+              resources.add(material);
+              for (const value of Object.values(material))
+                  if (value instanceof Texture)
+                      resources.add(value);
+          }
+      });
+      for (const resource of resources)
+          resource.dispose();
+  }
+  class VirtualRoom {
+      constructor() {
+          this.root = new Group();
+          this.buffers = new RenderBuffers();
+          this.asset = null;
+          this.generation = 0;
           this.disposed = false;
-          this.resetControls = () => { };
-          this.cleanup = [];
-          this.appTexture = { value: dummyCanvasTexture };
-          this.applicationAspects = null;
-          this.isTouched = false;
-          this.onCameraPoseUpdate = null;
-          this.onTabletPoseUpdate = null;
-          this.onTouch = null;
-          this.onRelease = null;
-          this._init(deviceSize);
       }
-      _init(deviceSize) {
-          const window = this.realm, document = window.document;
-          const width = window.innerWidth;
-          const height = window.innerHeight;
-          const canvas = document.createElement('canvas');
-          const context = canvas.getContext('webgl2', { antialias: true });
-          if (!context)
-              throw new Error('WebXR Emulator AR rendering requires WebGL2.');
-          const renderer = new WebGLRenderer({ canvas, context });
-          renderer.setSize(width, height);
-          renderer.setPixelRatio(window.devicePixelRatio);
-          renderer.domElement.oncontextmenu = () => { return false; };
-          const renderTarget = new WebGLRenderTarget(1024, 1024);
-          const scene = new Scene();
-          scene.background = new Color(0x444444);
-          const camera = new PerspectiveCamera(90, width / height, 0.001, 1000.0);
-          camera.position.fromArray(DEFAULT_CAMERA_POSITION);
-          const tabletCamera = new PerspectiveCamera(90, deviceSize.width / deviceSize.height, 0.1, 1000.0);
-          const light = new DirectionalLight(0xffffff, 4 * Math.PI);
-          light.position.set(-1, 1, -1);
-          scene.add(light);
-          const outsideFrameWidth = 0.005;
-          const screen = new Mesh(new PlaneGeometry(deviceSize.width - outsideFrameWidth, deviceSize.height - outsideFrameWidth), new MeshBasicMaterial({ color: 0xffffff, map: renderTarget.texture, toneMapped: false }));
-          screen.position.z = deviceSize.depth * 0.5 + 0.0001;
-          screen.add(tabletCamera);
-          screen.material.onBeforeCompile = shader => {
-              shader.uniforms.appTexture = this.appTexture;
-              shader.fragmentShader = shader.fragmentShader
-                  .replace('#include <map_pars_fragment>', '#include <map_pars_fragment>\nuniform sampler2D appTexture;')
-                  .replace('#include <map_fragment>', `
-          vec4 roomColor = texture2D(map, vMapUv);
-          vec4 appColor = texture2D(appTexture, vMapUv);
-          diffuseColor *= vec4(mix(roomColor.rgb, appColor.rgb, appColor.a), roomColor.a);
-        `);
-          };
-          screen.material.customProgramCacheKey = () => 'ar-screen-composite-v1';
-          const tablet = new Mesh(new BoxGeometry(deviceSize.width, deviceSize.height, deviceSize.depth), new MeshStandardMaterial({ color: 0x000000 }));
-          tablet.position.fromArray(DEFAULT_TABLET_POSITION);
-          tablet.add(screen);
-          scene.add(tablet);
-          const pointer = new Mesh(new SphereGeometry(0.01), new MeshBasicMaterial({ color: 0xff8888, transparent: true, opacity: 0.6 }));
-          pointer.visible = false;
-          pointer.position.fromArray(DEFAULT_POINTER_POSITION);
-          scene.add(pointer);
-          const cameraControls = new MyControls(camera, renderer.domElement);
-          this.resetControls = () => {
-              cameraControls.enabled = false;
-              cameraControls.enabled = true;
-          };
-          cameraControls.addEventListener('change', () => {
-              if (this.onCameraPoseUpdate) {
-                  this.onCameraPoseUpdate(camera.position.toArray(), camera.quaternion.toArray());
-              }
-          });
-          const transformControls = new TransformControls(camera, renderer.domElement);
-          transformControls.setMode('translate');
-          transformControls.attach(tablet);
-          transformControls.addEventListener('change', () => {
-              if (this.onTabletPoseUpdate) {
-                  this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
-              }
-          });
-          transformControls.addEventListener('mouseDown', () => {
-              cameraControls.enabled = false;
-          });
-          transformControls.addEventListener('mouseUp', () => {
-              cameraControls.enabled = true;
-          });
-          scene.add(transformControls.getHelper());
-          if (!this.handheld) {
-              transformControls.enabled = false;
-              transformControls.getHelper().visible = false;
-              tablet.visible = false;
-              screen.remove(tabletCamera);
-          }
-          this.cleanup.push(() => { cameraControls.dispose(); transformControls.dispose(); renderTarget.dispose(); });
-          const mouse = new Vector2();
-          const targetObjects = [screen, tablet];
-          let mouseDownTime = null;
-          const transformModes = {
-              disabled: 0,
-              translate: 1,
-              rotate: 2
-          };
-          let transformMode = transformModes.translate;
-          const raycast = (event) => {
-              const rect = renderer.domElement.getBoundingClientRect();
-              const point = {
-                  x: (event.clientX - rect.left) / rect.width,
-                  y: (event.clientY - rect.top) / rect.height
-              };
-              mouse.set(point.x * 2 - 1, -(point.y * 2) + 1);
-              raycaster.setFromCamera(mouse, camera);
-              return raycaster.intersectObjects(targetObjects, false);
-          };
-          renderer.domElement.addEventListener('mousedown', event => {
-              if (!this.handheld)
-                  return;
-              if (event.button === 0) {
-                  mouseDownTime = null;
-                  if (!transformControls.dragging && raycast(event).length > 0) {
-                      mouseDownTime = performance.now();
-                  }
-              }
-              else if (event.button === 2) {
-                  if (this.isTouched) {
-                      return;
-                  }
-                  const results = raycast(event);
-                  if (results.length > 0 && results[0].object === screen) {
-                      this.isTouched = true;
-                      cameraControls.enabled = false;
-                      if (this.onTouch) {
-                          this.onTouch(results[0].point.toArray());
-                      }
-                  }
-              }
-              event.preventDefault();
-          }, false);
-          renderer.domElement.addEventListener('mouseup', event => {
-              if (!this.handheld)
-                  return;
-              if (event.button === 0) {
-                  if (mouseDownTime === null) {
-                      return;
-                  }
-                  const mouseUpTime = performance.now();
-                  const thresholdTime = 300;
-                  if (mouseUpTime - mouseDownTime > thresholdTime) {
-                      return;
-                  }
-                  transformMode = transformMode === transformModes.disabled ? transformModes.translate :
-                      transformMode === transformModes.translate ? transformModes.rotate :
-                          transformModes.disabled;
-                  switch (transformMode) {
-                      case transformModes.disabled:
-                          transformControls.getHelper().visible = false;
-                          transformControls.enabled = false;
-                          break;
-                      case transformModes.translate:
-                          transformControls.getHelper().visible = true;
-                          transformControls.enabled = true;
-                          transformControls.setMode('translate');
-                          break;
-                      case transformModes.rotate:
-                          transformControls.getHelper().visible = true;
-                          transformControls.enabled = true;
-                          transformControls.setMode('rotate');
-                          break;
-                  }
-              }
-              else if (event.button === 2) {
-                  cameraControls.enabled = true;
-                  if (!this.isTouched) {
-                      return;
-                  }
-                  this.isTouched = false;
-                  if (this.onRelease) {
-                      this.onRelease();
-                  }
-              }
-              event.preventDefault();
-          }, false);
-          renderer.domElement.addEventListener('mousemove', event => {
-              event.preventDefault();
-              if (!this.isTouched) {
-                  return;
-              }
-              const results = raycast(event);
-              if (results.length === 0 || results[0].object !== screen) {
-                  this.isTouched = false;
-                  if (this.onRelease) {
-                      this.onRelease();
-                  }
-                  return;
-              }
-              if (this.onTouch) {
-                  this.onTouch(results[0].point.toArray());
-              }
-          }, false);
-          const compositeScene = new Scene();
-          const compositeCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
-          const composite = new Mesh(new PlaneGeometry(2, 2), screen.material.clone());
-          composite.material.depthTest = false;
-          composite.material.depthWrite = false;
-          composite.material.onBeforeCompile = screen.material.onBeforeCompile;
-          composite.material.customProgramCacheKey = screen.material.customProgramCacheKey;
-          compositeScene.add(composite);
-          this.cleanup.push(() => { composite.geometry.dispose(); composite.material.dispose(); });
-          const animate = () => {
-              var _a, _b, _c;
-              if (this.disposed)
-                  return;
-              requestAnimationFrame(animate);
-              if (!renderer.domElement.isConnected)
-                  return;
-              if (!this.handheld) {
-                  cameraControls.update();
-                  this.appTexture.value.needsUpdate = true;
-                  const width = renderer.domElement.width;
-                  const height = renderer.domElement.height;
-                  if (renderTarget.width !== width || renderTarget.height !== height)
-                      renderTarget.setSize(width, height);
-                  const eyes = this.stereoEffectEnabled ? [-0.02, 0.02] : [-0.02];
-                  const eyeCamera = tabletCamera;
-                  eyeCamera.fov = 90;
-                  renderTarget.scissorTest = true;
-                  for (let i = 0; i < eyes.length; i++) {
-                      const leftWidth = Math.floor(width / eyes.length);
-                      const eyeWidth = eyes.length === 1 ? width : i === 0 ? leftWidth : width - leftWidth;
-                      eyeCamera.aspect = (_b = (_a = this.applicationAspects) === null || _a === void 0 ? void 0 : _a[i]) !== null && _b !== void 0 ? _b : eyeWidth / height;
-                      eyeCamera.updateProjectionMatrix();
-                      eyeCamera.position.copy(camera.position);
-                      eyeCamera.quaternion.copy(camera.quaternion);
-                      eyeCamera.translateX(eyes[i]);
-                      renderTarget.viewport.set(i === 0 ? 0 : leftWidth, 0, eyeWidth, height);
-                      renderTarget.scissor.copy(renderTarget.viewport);
-                      renderer.setRenderTarget(renderTarget);
-                      renderer.render(scene, eyeCamera);
-                  }
-                  renderer.setRenderTarget(null);
-                  renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
-                  renderer.render(compositeScene, compositeCamera);
-                  return;
-              }
-              screen.visible = false;
-              scene.traverse(object => {
-                  if (object.userData.virtual) {
-                      object.visible = true;
-                  }
-              });
-              renderer.setRenderTarget(renderTarget);
-              renderer.render(scene, tabletCamera);
-              cameraControls.update();
-              this.appTexture.value.needsUpdate = true;
-              screen.visible = true;
-              scene.traverse(object => {
-                  if (object.userData.virtual) {
-                      object.visible = false;
-                  }
-              });
-              renderer.setRenderTarget(null);
-              renderer.render(scene, camera);
-              (_c = this.domOverlay) === null || _c === void 0 ? void 0 : _c.update();
-          };
-          animate();
-          const onResize = () => {
-              const width = window.innerWidth;
-              const height = window.innerHeight;
-              renderer.setPixelRatio(window.devicePixelRatio);
-              renderer.setSize(width, height);
-              camera.aspect = width / height;
-              camera.updateProjectionMatrix();
-          };
-          window.addEventListener('resize', onResize);
-          this.cleanup.push(() => window.removeEventListener('resize', onResize));
-          this.renderer = renderer;
-          this.scene = scene;
-          this.camera = camera;
-          this.screen = screen;
-          this.tablet = tablet;
-          this.pointer = pointer;
-          this.tabletCamera = tabletCamera;
-          this.room = null;
-      }
-      inject(div) {
-          const document = this.realm.document;
-          const appendCanvas = () => {
-              div.appendChild(this.renderer.domElement);
-          };
-          if (document.body) {
-              appendCanvas();
-          }
-          else {
-              document.addEventListener('DOMContentLoaded', appendCanvas);
-          }
-      }
-      eject() {
+      get hall() { return this.asset; }
+      set hall(value) {
           var _a;
-          (_a = this.domOverlay) === null || _a === void 0 ? void 0 : _a.dispose();
-          this.domOverlay = null;
-          const element = this.renderer.domElement;
-          element.remove();
-          this.isTouched = false;
-          this.resetControls();
-          this.released();
+          if (this.disposed || (value !== null && value === this.mountedHall))
+              return;
+          this.generation++;
+          this.revision = undefined;
+          (_a = this.asset) === null || _a === void 0 ? void 0 : _a.removeFromParent();
+          this.asset = value;
+          if (value)
+              this.root.add(value);
       }
-      dispose() {
-          this.disposed = true;
-          this.eject();
-          this.releaseCanvas();
-          for (const cleanup of this.cleanup)
-              cleanup();
-          this.scene.traverse(object => {
-              const mesh = object;
-              if (!mesh.isMesh)
-                  return;
-              mesh.geometry.dispose();
-              for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material])
-                  material.dispose();
-          });
-          this.renderer.dispose();
-      }
-      setCanvas(canvas) {
-          this.releaseCanvas();
-          const texture = new CanvasTexture(canvas);
-          texture.colorSpace = SRGBColorSpace;
-          this.appTexture.value = texture;
-      }
-      releaseCanvas() {
-          if (this.appTexture.value !== dummyCanvasTexture)
-              this.appTexture.value.dispose();
-          this.appTexture.value = dummyCanvasTexture;
-      }
-      getHitTestGeometry() { return roomHitTestGeometry(this.room); }
-      getHitTestResults(origin, direction, types, geometry) {
+      get mountedHall() {
           var _a;
-          if (types)
-              return intersectHitTestGeometry(origin, direction, geometry !== null && geometry !== void 0 ? geometry : this.getHitTestGeometry(), types);
-          raycaster.set(new Vector3().fromArray(origin), new Vector3().fromArray(direction));
-          (_a = this.room) === null || _a === void 0 ? void 0 : _a.updateWorldMatrix(true, true);
-          return raycaster.intersectObjects(roomMeshes(this.room), false).map(hit => ({ ...hit,
-              normal: hit.face.normal.clone().applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize(), entityType: 'mesh' }));
+          for (let parent = (_a = this.asset) === null || _a === void 0 ? void 0 : _a.parent; parent; parent = parent.parent) {
+              if (parent === this.root)
+                  return this.asset;
+          }
+          return null;
       }
-      loadVirtualRoomAsset(buffer) {
+      frame(time) {
+          var _a;
+          const hall = this.mountedHall;
+          if (!hall) {
+              this.revision = undefined;
+              return null;
+          }
+          if (((_a = this.revision) === null || _a === void 0 ? void 0 : _a.time) !== time)
+              this.revision = { time, frame: new RoomFrame(hall, this.buffers) };
+          return this.revision.frame;
+      }
+      raycastSource(origin, direction) {
+          const hall = this.mountedHall;
+          if (!hall)
+              return [];
+          const raycaster = new Raycaster(new Vector3().fromArray(origin), new Vector3().fromArray(direction).normalize());
+          hall.updateWorldMatrix(true, true);
+          return raycaster.intersectObjects(roomMeshes(hall), false).map(hit => ({ ...hit,
+              normal: hit.face.normal.clone().applyMatrix3(new Matrix3().getNormalMatrix(hit.object.matrixWorld)).normalize() }));
+      }
+      load(buffer) {
+          if (this.disposed)
+              return;
+          const generation = ++this.generation;
           const loader = new GLTFLoader();
           loader.register(parser => {
               parser.textureLoader = new TextureLoader(parser.options.manager)
@@ -30606,31 +30805,24 @@ void main() {
               return { name: 'WEBXR_emulator_image_textures' };
           });
           loader.parse(new Uint8Array(buffer).slice().buffer, '', gltf => {
-              this.scene.add(gltf.scene);
-              this.room = gltf.scene;
+              if (generation !== this.generation)
+                  return releaseHall(gltf.scene);
+              if (this.asset)
+                  releaseHall(this.asset);
+              this.hall = gltf.scene;
           }, error => {
-              console.error(error);
+              if (generation === this.generation)
+                  console.error(error);
           });
       }
-      updateCameraTransform(positionArray, quaternionArray) {
-          this.camera.position.fromArray(positionArray);
-          this.camera.quaternion.fromArray(quaternionArray);
-      }
-      updateTabletTransform(positionArray, quaternionArray) {
-          this.tablet.position.fromArray(positionArray);
-          this.tablet.quaternion.fromArray(quaternionArray);
-      }
-      updatePointerTransform(positionArray, quaternionArray) {
-          this.pointer.position.fromArray(positionArray);
-          this.pointer.quaternion.fromArray(quaternionArray);
-      }
-      touched() {
-          this.pointer.material.color.setHex(0x8888ff);
-          this.pointer.visible = true;
-      }
-      released() {
-          this.pointer.material.color.setHex(0xff8888);
-          this.pointer.visible = false;
+      dispose() {
+          this.disposed = true;
+          this.generation++;
+          this.root.removeFromParent();
+          if (this.asset)
+              releaseHall(this.asset);
+          this.asset = null;
+          this.revision = undefined;
       }
   }
 
@@ -30785,6 +30977,8 @@ void main() {
           super(global);
           this.domOverlayPreview = false;
           this.domOverlayPreviewFlat = false;
+          this.room = new VirtualRoom();
+          this.roomFrame = null;
           this.sessions = new Map();
           this.modes = config.modes || DEFAULT_MODES;
           this.features = config.features || [];
@@ -30894,7 +31088,7 @@ void main() {
           }
           if (mode === 'immersive-ar') {
               if (!this.arScene) {
-                  this.arScene = new ARScene(this.deviceSize, this.handheld, this.global);
+                  this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
                   this._requestVirtualRoomAsset();
                   this.arScene.onTouch = position => {
                       this.touched = true;
@@ -30943,9 +31137,11 @@ void main() {
       cancelAnimationFrame(handle) {
           this.global.cancelAnimationFrame(handle);
       }
-      onFrameStart(sessionId, renderState) {
+      onFrameStart(sessionId, time, renderState) {
           var _a, _b;
           const session = this.sessions.get(sessionId);
+          if (session.ar)
+              this.roomFrame = this.room.frame(time);
           const near = renderState.depthNear;
           const far = renderState.depthFar;
           const width = session.baseLayer.framebufferWidth;
@@ -31072,6 +31268,7 @@ void main() {
               if (session.baseLayer)
                   this._removeBaseLayerCanvasFromDiv(sessionId);
               if (session.ar && this.arScene) {
+                  this.roomFrame = null;
                   this.arScene.eject();
                   this.arScene.releaseCanvas();
               }
@@ -31186,6 +31383,7 @@ void main() {
           return [x, y];
       }
       _hitTest(sessionId, hitTestSources, hitTestResults) {
+          var _a, _b;
           let activeHitTestSourceNum = 0;
           for (let i = 0; i < hitTestSources.length; i++) {
               const source = hitTestSources[i];
@@ -31198,7 +31396,6 @@ void main() {
           }
           hitTestSources.length = activeHitTestSourceNum;
           hitTestResults.clear();
-          const geometry = hitTestSources.length ? this.arScene.getHitTestGeometry() : null;
           for (const source of hitTestSources) {
               if (sessionId !== source._session._id) {
                   continue;
@@ -31230,7 +31427,7 @@ void main() {
               const direction = set(create$2(), offsetRay.direction.x, offsetRay.direction.y, offsetRay.direction.z);
               transformMat4(origin, origin, baseMatrix);
               transformQuat(direction, direction, getRotation(create(), baseMatrix));
-              const arHitTestResults = this.arScene.getHitTestResults(origin, direction, source._entityTypes, geometry);
+              const arHitTestResults = (_b = (_a = this.roomFrame) === null || _a === void 0 ? void 0 : _a.hitTest(origin, direction, source._entityTypes)) !== null && _b !== void 0 ? _b : [];
               const results = [];
               for (const result of arHitTestResults) {
                   const normal = result.normal;
@@ -31351,6 +31548,8 @@ void main() {
               this.resolution = config.resolution || DEFAULT_RESOLUTION;
               this.deviceSize = config.size || DEFAULT_DEVICE_SIZE;
               if (wasHandheld !== this.handheld && this.arScene) {
+                  this.room.dispose();
+                  this.room = new VirtualRoom();
                   this.arScene.dispose();
                   this.arScene = null;
               }
@@ -31411,9 +31610,9 @@ void main() {
               this._updateStereoEffect(event.detail.enabled);
           });
           this.global.addEventListener('webxr-virtual-room-response', event => {
-              var _a;
               const virtualRoomAssetBuffer = event.detail.buffer;
-              (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.loadVirtualRoomAsset(virtualRoomAssetBuffer);
+              if (this.arScene)
+                  this.room.load(virtualRoomAssetBuffer);
           });
       }
   }
@@ -32170,7 +32369,7 @@ void main() {
                   this._viewer._update();
                   for (const source of this._hitSources)
                       source._space._update();
-                  this._device.onFrameStart(this._id, { depthNear: this.renderState.depthNear, depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_e = this.renderState.inlineVerticalFieldOfView) !== null && _e !== void 0 ? _e : Math.PI / 2 });
+                  this._device.onFrameStart(this._id, time, { depthNear: this.renderState.depthNear, depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_e = this.renderState.inlineVerticalFieldOfView) !== null && _e !== void 0 ? _e : Math.PI / 2 });
                   this.rawSources = this._mode === 'inline' ? [] : this._device.getInputSources();
                   const replaced = [];
                   const next = this.rawSources.map(source => {
@@ -32691,12 +32890,11 @@ void main() {
               return new XRLightEstimate();
           }
           getDepthInformation(view) {
-              var _a;
               this._assertActive(true);
               this.session._require('depth-sensing');
               if (viewState(view).frame !== this)
                   invalidState('View belongs to a different frame.');
-              if (!this.session.depthActive || !((_a = this.session._device.arScene) === null || _a === void 0 ? void 0 : _a.room))
+              if (!this.session.depthActive || !this.session._device.roomFrame)
                   return null;
               return new XRCPUDepthInformation(this, view);
           }

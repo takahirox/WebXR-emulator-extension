@@ -34,7 +34,7 @@ export function observeMeshes() {
       const objects=scene.children.filter((o:any)=>o.isMesh && o.geometry?.getAttribute('position')?.count===3 && o.geometry.index?.count===3 && !o.material.wireframe);
       p.objects=objects.length;
       if(p.frames%5!==0)return result;
-      const room=f.session._device.arScene.room,source:number[][][]=[];
+      const room=f.session._device.room.hall,source:number[][][]=[];
       room?.updateWorldMatrix(true,true);
       room?.traverse((o:any)=>{
         const pos=o.geometry?.getAttribute('position');if(!o.isMesh||o.name==='sky'||!pos)return;
@@ -117,7 +117,7 @@ export async function runMeshApplications(driver:Driver) {
     // and let its timestamp-dependent processMeshes rebuild the actual scene.
     // Screenshot work can advance frames. Capture the mutation's marker in the
     // same task, and wait for a full (every fifth frame) observation after it.
-    const poseMutationFrame=await driver.evaluate(`const room=window.firefoxSession._device.arScene.room;window.meshRoom=room;window.meshOriginal={position:room.position.clone(),rotation:room.rotation.clone(),scale:room.scale.clone()};room.position.x+=0.2;room.rotation.x+=0.05;return window.meshProbe.frames;`);
+    const poseMutationFrame=await driver.evaluate(`const room=window.firefoxSession._device.room.hall;window.meshRoom=room;window.meshOriginal={position:room.position.clone(),rotation:room.rotation.clone(),scale:room.scale.clone()};room.position.x+=0.2;room.rotation.x+=0.05;return window.meshProbe.frames;`);
     const poseOnly=await eventually(aligned,p=>p.observedFrame>poseMutationFrame && ready(p) && p.maxApiError<1e-4 && p.maxRoomError<1e-4 && p.centers.some((center:number[],i:number)=>Math.hypot(...center.map((v,j)=>v-moved.centers[i][j]))>1e-4),'backend rigid pose observed with moved centers and room alignment');
     console.log('mesh phase','pose only');assert.deepEqual(poseOnly.times,moved.times);assert.deepEqual(poseOnly.geometryIds,moved.geometryIds);assert(poseOnly.maxRoomError<1e-4);
     assert.notDeepEqual(poseOnly.centers,moved.centers);await capture('pose-only');
@@ -125,11 +125,11 @@ export async function runMeshApplications(driver:Driver) {
     await eventually(aligned,p=>p.frames>poseOnly.frames+20 && p.rebuilds>=p.count,'Sample rebuilt geometry after shape change',60000);
     const shape=await aligned();console.log('mesh phase','shape rebuilt');assert(shape.notifications>=shape.count && shape.disposed>=shape.count);assert(shape.maxApiError<1e-4 && shape.maxRoomError<1e-4);
     assert.notDeepEqual(shape.geometryIds,poseOnly.geometryIds);assert(shape.times.every((v:number,i:number)=>v>poseOnly.times[i]));await capture('shape');assert.notEqual(rendering.find(r=>r.label==='shape').textureSHA256,rendering.find(r=>r.label==='pose-only').textureSHA256,'rebuild changes actual rendered mesh pixels');
-    await driver.evaluate(`window.meshOld=[...window.firefoxSession._environment.snapshot().meshes];window.firefoxSession._device.arScene.room=null;`);
+    await driver.evaluate(`window.meshOld=[...window.firefoxSession._environment.snapshot().meshes];window.firefoxSession._device.room.hall=null;`);
     await eventually(aligned,p=>p.count===0 && p.objects===0,'original Sample removes retired meshes');
     const removed=await driver.evaluate('return {probe:window.meshProbe,oldNull:window.meshOld.every(m=>m.meshSpace._update()===null)}');assert(removed.oldNull);
     await capture('removed');
-    await driver.evaluate('window.firefoxSession._device.arScene.room=window.meshRoom');
+    await driver.evaluate('window.firefoxSession._device.room.hall=window.meshRoom');
     await eventually(aligned,p=>p.frames>shape.frames+30 && ready(p),'original Sample reacquires mesh objects');
     const reacquired=await driver.evaluate('return {probe:window.meshProbe,fresh:window.meshOld.every(m=>!window.firefoxSession._environment.snapshot().meshes.has(m))}');assert(reacquired.fresh && reacquired.probe.maxRoomError<1e-4);await capture('reacquired');
     const sessionState=await driver.evaluate(`window.meshOldSession=window.firefoxSession;window.meshOldLayer=window.firefoxSession.renderState.baseLayer??window.firefoxSession.renderState.layers[0]._binding._presentation;window.meshAtEnd=[...window.firefoxSession._environment.snapshot().meshes];return {requests:window.firefoxXR.requests,views:window.firefoxXR.views};`);
