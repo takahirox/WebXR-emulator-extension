@@ -30894,6 +30894,9 @@ void main() {
           return nearest === Infinity ? null : Math.sqrt(nearest);
       }
   }
+  function hasUsableSurface(hall) {
+      return new RoomFrame(hall).meshes.some(surface => Array.from(surface.matrix).every(Number.isFinite) && surface.vertices.every(Number.isFinite));
+  }
   function releaseHall(hall) {
       hall.removeFromParent();
       const resources = new Set();
@@ -30980,7 +30983,7 @@ void main() {
           }
           if (!gltf.scene)
               return false;
-          if (generation !== this.generation || (mode === 'initial' && !roomMeshes(gltf.scene).length)) {
+          if (generation !== this.generation || (mode === 'initial' && !hasUsableSurface(gltf.scene))) {
               releaseHall(gltf.scene);
               return false;
           }

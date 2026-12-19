@@ -28525,6 +28525,7 @@ void main() {
 	    renderHaptics();
 	}
 	const sessions = new SessionBridge(tabId);
+	const restoredPoses = new WeakMap();
 	chrome.devtools.network.onNavigated.addListener(() => {
 	    clearHaptics();
 	    sessions.disconnect();
@@ -28568,6 +28569,7 @@ void main() {
 	                if (!node) {
 	                    return;
 	                }
+	                restoredPoses.delete(node);
 	                node.position.fromArray(message.position);
 	                node.quaternion.fromArray(message.quaternion);
 	                updateHeadsetPropertyComponent();
@@ -28582,6 +28584,7 @@ void main() {
 	                if (!node) {
 	                    return;
 	                }
+	                restoredPoses.delete(node);
 	                node.position.fromArray(message.position);
 	                node.quaternion.fromArray(message.quaternion);
 	                updateControllerPropertyComponent(key);
@@ -28633,14 +28636,17 @@ void main() {
 	    });
 	};
 	const notifyPoses = (frameId) => {
+	    var _a, _b;
 	    for (const key in assetNodes) {
-	        if (assetNodes[key]) {
-	            if (key === DEVICE.HEADSET) {
-	                notifyPoseChange(assetNodes[key], frameId);
-	            }
-	            else {
-	                notifyInputPoseChange(key, assetNodes[key], frameId);
-	            }
+	        const node = assetNodes[key];
+	        if (!node)
+	            continue;
+	        const pose = (_b = (_a = restoredPoses.get(node)) === null || _a === void 0 ? void 0 : _a.startup) !== null && _b !== void 0 ? _b : node;
+	        if (key === DEVICE.HEADSET) {
+	            notifyPoseChange(pose, frameId);
+	        }
+	        else {
+	            notifyInputPoseChange(key, pose, frameId);
 	        }
 	    }
 	};
@@ -28765,7 +28771,12 @@ void main() {
 	        orbitControls.enabled = true;
 	    });
 	    controls.addEventListener('change', () => {
-	        onChange();
+	        var _a;
+	        const displayed = (_a = restoredPoses.get(target)) === null || _a === void 0 ? void 0 : _a.displayed;
+	        if (!displayed || !target.position.equals(displayed.position) || !target.quaternion.equals(displayed.quaternion)) {
+	            restoredPoses.delete(target);
+	            onChange();
+	        }
 	        render();
 	    });
 	    return controls;
@@ -28782,6 +28793,15 @@ void main() {
 	    }
 	};
 	let restoringPanel = true;
+	function restorePose(node, pose) {
+	    var _a, _b;
+	    const startup = (_b = (_a = restoredPoses.get(node)) === null || _a === void 0 ? void 0 : _a.startup) !== null && _b !== void 0 ? _b : {
+	        position: node.position.clone(), quaternion: node.quaternion.clone()
+	    };
+	    node.position.fromArray(pose.position);
+	    node.quaternion.fromArray(pose.quaternion);
+	    restoredPoses.set(node, { startup, displayed: { position: node.position.clone(), quaternion: node.quaternion.clone() } });
+	}
 	function restoreSessionPoses() {
 	    const state = sessions.current;
 	    if (!restoringPanel || !state || state.handheld !== states.handheld)
@@ -28789,14 +28809,12 @@ void main() {
 	    const camera = state.handheld ? state.observer : state.device;
 	    const headset = assetNodes[DEVICE.HEADSET];
 	    if (headset) {
-	        headset.position.fromArray(camera.position);
-	        headset.quaternion.fromArray(camera.quaternion);
+	        restorePose(headset, camera);
 	        updateHeadsetPropertyComponent();
 	    }
 	    const phone = assetNodes[DEVICE.LEFT_CONTROLLER];
 	    if (state.handheld && phone) {
-	        phone.position.fromArray(state.device.position);
-	        phone.quaternion.fromArray(state.device.quaternion);
+	        restorePose(phone, state.device);
 	        updateControllerPropertyComponent(DEVICE.LEFT_CONTROLLER);
 	    }
 	    if (headset && (!state.handheld || phone))
@@ -29184,6 +29202,7 @@ void main() {
 	                key === DEVICE.LEFT_CONTROLLER ? DEVICE.TABLET :
 	                    key;
 	        }
+	        restoredPoses.delete(device);
 	        device.position.copy(defaultTransforms[defaultTransformKey].position);
 	        device.rotation.copy(defaultTransforms[defaultTransformKey].rotation);
 	    }

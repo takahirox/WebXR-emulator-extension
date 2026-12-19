@@ -295,7 +295,7 @@ try {
   });
   // Observe the real panel's discovery replies without exposing test hooks
   // or adding controls to the shipped extension.
-  await panel.evaluate(() => {
+  const observeStatuses = () => panel.evaluate(() => {
     const probe = window as unknown as StatusProbe;
     probe.statuses = [];
     chrome.runtime.onMessage.addListener(({source, message}) => {
@@ -303,6 +303,7 @@ try {
           message.tabId === chrome.devtools.inspectedWindow.tabId) probe.statuses.push(message);
     });
   });
+  await observeStatuses();
   const readStatuses = () => panel.evaluate(() => (window as unknown as StatusProbe).statuses);
   const sendCommand = (route: PanelStatus, command: SessionCommand) =>
     panel.evaluate(({route, command}) => {
@@ -339,11 +340,18 @@ try {
   const move: SessionCommand = {kind: 'pose', target: 'device', pose: {position: [0.125, 1.6, 0], quaternion: [0, 0, 0, 1]}};
   assert.equal(await sendCommand(firstRoute, move), true);
   await firstFrame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === 0.125);
+  await panel.evaluate(() => { location.reload(); });
+  await eventually(() => panel.evaluate(() => document.querySelector('#headsetPosition')?.textContent),
+    value => value === '0.13 1.60 0.00', 'reopened panel restores the first viewer pose');
+  await observeStatuses();
+  await firstFrame.evaluate(() => { window.dispatchEvent(new CustomEvent('webxr-session-query')); });
   await startFrame(secondFrame);
   const liveFrames = await eventually(readStatuses, replies =>
     new Set(replies.filter(r => r.state.mode && r.frameId !== 0).map(r => r.frameId)).size === 2, 'two live session routes');
   assert.equal(await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]),
     0.125, 'starting a sibling session preserves the first viewer pose');
+  assert.equal(await secondFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]),
+    0, 'the sibling starts with the shared default, independent of the restored pose');
   const route = liveFrames.reverse().find(r => r.state.mode && r.frameId === firstRoute.frameId)!;
   const sibling = liveFrames.find(r => r.state.mode && r.frameId && r.frameId !== route.frameId)!;
   assert.equal(await sendCommand({...route, frameId: sibling.frameId}, move), false, 'wrong document rejected');
