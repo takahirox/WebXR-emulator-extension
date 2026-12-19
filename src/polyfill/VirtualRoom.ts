@@ -1,35 +1,59 @@
 import {BackSide, DoubleSide, Group, Matrix3, Mesh, Object3D, Ray, Raycaster, Texture, TextureLoader, Vector3} from 'three';
-import type {BufferAttribute, BufferGeometry, InterleavedBufferAttribute, TypedArray} from 'three';
+import type {BufferAttribute, BufferGeometry, InterleavedBuffer, InterleavedBufferAttribute, TypedArray} from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {meshSource, meshSurfaces, roomMeshes, worldTriangles, type MeshSource, type Surface} from './api/room-surfaces';
 import {planeRegions} from './api/plane-regions';
 import {intersectHitTestGeometry} from './api/hit-test-geometry';
 
-type RenderBuffers = WeakMap<BufferGeometry, {position?: TypedArray; index?: TypedArray}>;
-
-// Three.js uploads by version, but BufferAttribute setters and direct array
-// writes do not bump it. Keep only the last buffer contents across frames.
-function syncBuffer(attribute: BufferAttribute | InterleavedBufferAttribute, previous?: TypedArray) {
-  const buffer = 'data' in attribute ? attribute.data : attribute;
-  const array = buffer.array;
-  if (previous && previous.length === array.length && array.every((value, i) => value === previous[i])) return previous;
-  if (previous) {
-    buffer.clearUpdateRanges();
-    buffer.needsUpdate = true;
-  }
-  return array.slice();
+interface PositionView {
+  attribute: BufferAttribute | InterleavedBufferAttribute;
+  contents: TypedArray;
+  itemSize: number;
+  count: number;
+  normalized: boolean;
+  stride: number;
+  offset: number;
 }
 
-function syncGeometry(geometry: BufferGeometry, buffers: RenderBuffers) {
-  const previous = buffers.get(geometry);
-  const attribute = geometry.getAttribute('position');
-  const position = attribute && syncBuffer(attribute, previous?.position);
-  const index = geometry.index ? syncBuffer(geometry.index, previous?.index) : undefined;
-  if (position !== previous?.position) {
+class RenderBuffers {
+  // Three.js retains GPU buffers across detachment. Track the backing buffer
+  // independently of whichever geometry currently references it.
+  private readonly contents = new WeakMap<BufferAttribute | InterleavedBuffer, TypedArray>();
+  private readonly positions = new WeakMap<BufferGeometry, PositionView>();
+
+  private syncBuffer(buffer: BufferAttribute | InterleavedBuffer) {
+    const previous = this.contents.get(buffer);
+    const array = buffer.array;
+    if (previous && previous.length === array.length && array.every((value, i) => value === previous[i])) return previous;
+    if (previous) {
+      // Setters and direct array writes do not bump the upload version.
+      buffer.clearUpdateRanges();
+      buffer.needsUpdate = true;
+    }
+    const contents = array.slice();
+    this.contents.set(buffer, contents);
+    return contents;
+  }
+
+  syncGeometry(geometry: BufferGeometry) {
+    if (geometry.index) this.syncBuffer(geometry.index);
+    const attribute = geometry.getAttribute('position');
+    if (attribute) {
+      const {itemSize, count, normalized} = attribute;
+      const stride = 'data' in attribute ? attribute.data.stride : itemSize;
+      const offset = 'data' in attribute ? attribute.offset : 0;
+      const contents = this.syncBuffer('data' in attribute ? attribute.data : attribute);
+      // Bounds belong to the geometry's view of the data, not just its bytes.
+      const previous = this.positions.get(geometry);
+      if (previous?.attribute === attribute && previous.contents === contents &&
+          previous.itemSize === itemSize && previous.count === count && previous.normalized === normalized &&
+          previous.stride === stride && previous.offset === offset) return;
+      this.positions.set(geometry, {attribute, contents, itemSize, count, normalized, stride, offset});
+    } else if (!this.positions.delete(geometry)) return;
+
     if (geometry.boundingSphere) geometry.computeBoundingSphere();
     if (geometry.boundingBox) geometry.computeBoundingBox();
   }
-  buffers.set(geometry, {position, index});
 }
 
 /** Numeric geometry for one animation frame. No session objects or tracking state. */
@@ -42,7 +66,7 @@ export class RoomFrame {
   constructor(hall: Object3D, buffers?: RenderBuffers) {
     hall.updateWorldMatrix(true, true);
     this.sources = roomMeshes(hall).map(mesh => {
-      if (buffers) syncGeometry(mesh.geometry, buffers);
+      buffers?.syncGeometry(mesh.geometry);
       return meshSource(mesh);
     });
   }
@@ -88,7 +112,7 @@ function releaseHall(hall: Object3D) {
 
 export class VirtualRoom {
   readonly root = new Group();
-  private readonly buffers: RenderBuffers = new WeakMap();
+  private readonly buffers = new RenderBuffers();
   private asset: Object3D | null = null;
   private generation = 0;
   private revision?: {time: number; frame: RoomFrame};

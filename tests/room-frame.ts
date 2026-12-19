@@ -80,6 +80,29 @@ test('only edited buffers require uploads and position edits refresh both cached
   assert.deepEqual(versions(), [p + 1, i + 1]);
 });
 
+test('switching position offsets in the same interleaved buffer refreshes cached bounds', () => {
+  const room = new VirtualRoom(), geometry = new BufferGeometry();
+  const data = new InterleavedBuffer(new Float32Array([
+    5,-1,-2, -1,-1,-2,
+    7,-1,-2,  1,-1,-2,
+    6, 1,-2,  0, 1,-2,
+  ]), 6);
+  geometry.setAttribute('position', new InterleavedBufferAttribute(data, 3, 0));
+  room.hall = new Mesh(geometry, new MeshBasicMaterial());
+  room.frame(1);
+  geometry.computeBoundingBox();
+  assert.equal(room.raycastSource(origin, forward).length, 0); // Also caches the sphere.
+
+  geometry.setAttribute('position', new InterleavedBufferAttribute(data, 3, 3));
+  const frame = room.frame(2)!;
+  assert.equal(room.raycastSource(origin, forward)[0]?.distance, 2);
+  assert.equal(frame.hitTest(origin, forward, ['mesh'])[0]?.distance, 2);
+  assert.equal(frame.depthDistance(origin, forward), 2);
+  assert.equal(geometry.boundingBox!.min.x, -1);
+  assert.equal(geometry.boundingSphere!.center.x, 0);
+  assert.equal(data.version, 0, 'changing the view does not require uploading unchanged data');
+});
+
 test('decorative and editing subtrees never produce sensing candidates', () => {
   const room = new VirtualRoom(), hall = new Group();
   room.root.add(triangle(-1)); // A presentation sibling.
