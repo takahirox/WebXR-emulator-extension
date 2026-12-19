@@ -492,7 +492,7 @@ class XRSession extends SessionBase {
     if (!this.presentation || this.presentation.context.isContextLost()) return;
     this._viewer._update();
     for (const source of this._hitSources) source._space._update();
-    this._device.onFrameStart(this._id, {depthNear: this.renderState.depthNear, depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
+    this._device.onFrameStart(this._id, time, {depthNear: this.renderState.depthNear, depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
     this.rawSources = this._mode === 'inline' ? [] : this._device.getInputSources();
     const replaced: XRInputSource[] = [];
     const next: XRInputSource[] = this.rawSources.map(source => {
@@ -676,7 +676,7 @@ class XRFrame extends FrameBase {
   getDepthInformation(view: XRView) {
     this._assertActive(true); this.session._require('depth-sensing');
     if (viewState(view).frame !== this) invalidState('View belongs to a different frame.');
-    if (!this.session.depthActive || !this.session._device.arScene?.room) return null;
+    if (!this.session.depthActive || !this.session._device.roomFrame) return null;
     return new XRCPUDepthInformation(this, view);
   }
   getHitTestResults(source: XRHitTestSource) { frameState(this); hitSourceState(source); this._assertActive(); if (!this.hitResults.has(source)) invalidState('Hit test source was not active for this frame.'); return this.hitResults.get(source)!.slice(); }
