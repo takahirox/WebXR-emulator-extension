@@ -32,7 +32,7 @@ export function observePlanes() {
     const requested=pose && multiply(pose.transform.matrix,local);
     const reticle=w.planeProbe.reticle?.slice();
     const base=this.session._device.getBasePoseMatrix();
-    const hits=this.session._device.arScene.getHitTestResults([base[12],base[13],base[14]],[-base[8],-base[9],-base[10]]);
+    const hits=this.session._device.room.raycastSource([base[12],base[13],base[14]],[-base[8],-base[9],-base[10]]);
     const roomHit=hits[0]?.point.toArray();
     const referenceWorld=reference._update();
     void result.then(anchor=>w.planeProbe.anchors.push({anchor,session:this.session,local,requested,reticle,roomHit,referenceWorld}),()=>{});

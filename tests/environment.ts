@@ -4,7 +4,8 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {BufferGeometry, Float32BufferAttribute, Group, Mesh, MeshBasicMaterial, Vector3} from 'three';
 import {mat4, vec3} from 'gl-matrix';
-import {EnvironmentTracker, XRPlane, XRPlaneSet, XRMesh, XRMeshSet, roomSurfaces} from '../src/polyfill/api/environment';
+import {EnvironmentTracker, XRPlane, XRPlaneSet, XRMesh, XRMeshSet} from '../src/polyfill/api/environment';
+import {RoomFrame} from '../src/polyfill/VirtualRoom';
 import {interfaceBrands} from '../src/polyfill/api/interface-brand';
 import type {XRSession} from '../src/polyfill/api/runtime';
 import type {XRFrame} from '../src/polyfill/api/runtime';
@@ -22,6 +23,10 @@ function fixtureSession(fields: object): XRSession {
   return Object.assign(new interfaceBrands.SessionObject(), fields) as XRSession;
 }
 
+function fixtureDevice(hall: Group | null) {
+  return {hall, get roomFrame() { return this.hall && new RoomFrame(this.hall); }};
+}
+
 test('room patches preserve world geometry, identity, updates and removal', () => {
   const room = new Group();
   const geometry = new BufferGeometry();
@@ -29,7 +34,7 @@ test('room patches preserve world geometry, identity, updates and removal', () =
   geometry.setIndex([0, 2, 1, 0, 3, 2]);
   const floor = new Mesh(geometry, new MeshBasicMaterial()); room.add(floor);
   const sky = floor.clone(); sky.name = 'sky'; room.add(sky);
-  const device = {arScene: {room: room as Group | null}};
+  const device = fixtureDevice(room);
   const session = fixtureSession({_device: device, enabledFeatures: ['plane-detection', 'mesh-detection'], ended: false});
   const tracker = new EnvironmentTracker(session);
   tracker.update(10);
@@ -65,13 +70,13 @@ test('room patches preserve world geometry, identity, updates and removal', () =
   assert.equal(plane.lastChangedTime, 40, 'shape changes update existing objects');
   assert.equal(mesh.lastChangedTime, 40);
   assert(tracker.snapshot().meshes.has(mesh));
-  device.arScene.room = null; tracker.update(50);
+  device.hall = null; tracker.update(50);
   assert.equal(tracker.snapshot().planes.size, 0);
   assert.equal(tracker.snapshot().meshes.size, 0);
   assert.equal(plane.planeSpace._update(), null);
   assert.equal(mesh.meshSpace._update(), null);
   assert.equal(first.planes.size, 1, 'old frame membership is a snapshot');
-  device.arScene.room = room; tracker.update(60);
+  device.hall = room; tracker.update(60);
   assert(!tracker.snapshot().planes.has(plane), 'reacquired surfaces have fresh identity');
   const current = [...tracker.snapshot().planes][0]; tracker.clear();
   assert.equal(current.planeSpace._update(), null);
@@ -80,7 +85,7 @@ test('room patches preserve world geometry, identity, updates and removal', () =
 
 test('small cumulative shape changes eventually publish new polygon metadata',()=>{
   const room=new Group(),floor=rectangle(-2,-2,2,2);room.add(floor);
-  const session=fixtureSession({_device:{arScene:{room}},enabledFeatures:['plane-detection'],ended:false});
+  const session=fixtureSession({_device:fixtureDevice(room),enabledFeatures:['plane-detection'],ended:false});
   const tracker=new EnvironmentTracker(session);tracker.update(1);const plane=[...tracker.snapshot().planes][0],polygon=plane.polygon;
   for(let i=1;i<=30;i++){floor.scale.x=1+i*1e-6;tracker.update(i+1);}
   assert(plane.lastChangedTime>1 && plane.polygon!==polygon,'accumulated geometry changes cannot disappear below per-frame tolerance');
@@ -90,7 +95,7 @@ test('non-indexed, sloped and degenerate geometry; feature independence', () => 
   const room = new Group(); const geometry = new BufferGeometry();
   geometry.setAttribute('position', new Float32BufferAttribute([0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], 3));
   room.add(new Mesh(geometry));
-  const session = fixtureSession({_device: {arScene: {room}}, enabledFeatures: ['mesh-detection'], ended: false});
+  const session = fixtureSession({_device: fixtureDevice(room), enabledFeatures: ['mesh-detection'], ended: false});
   const tracker = new EnvironmentTracker(session); tracker.update(1);
   assert.equal(tracker.snapshot().planes.size, 0);
   assert.equal(tracker.snapshot().meshes.size, 1, 'degenerate triangle omitted');
@@ -107,8 +112,8 @@ test('depth formats encode a known plane in meters, quantize and never wrap', ()
     let distance = 2.3456;
     // Independent analytic plane at z=-distance. Off-axis ray length varies,
     // while the expected camera-plane depth is constant for every pixel.
-    const frame = {session: {depthDataFormat: format, _device: {arScene: {
-      getHitTestResults: (_origin: unknown, direction: vec3) => [{distance: distance / -direction[2]}],
+    const frame = {session: {depthDataFormat: format, _device: {roomFrame: {
+      depthDistance: (_origin: unknown, direction: vec3) => distance / -direction[2],
     }}}, _assertActive() {}} as unknown as XRFrame;
     const projection = mat4.perspective(mat4.create(), Math.PI / 2, 1, 0.1, 1000);
     const view = new XRView(frame, 'none', new XRRigidTransform(), new Float32Array(projection), mat4.create(), 0, geometryAllocation);
@@ -135,7 +140,7 @@ const fixtureMeasurements: unknown[]=[];
 // The expected boundary and area are supplied by fixtures, independently of the
 // extraction code. Proxy corners follow pinned XRPlanes' BoxGeometry formula.
 function measure(room: Group) {
-  const session = fixtureSession({_device: {arScene: {room}}, enabledFeatures: ['plane-detection'], ended: false});
+  const session = fixtureSession({_device: fixtureDevice(room), enabledFeatures: ['plane-detection'], ended: false});
   const tracker = new EnvironmentTracker(session); tracker.update(1);
   return [...tracker.snapshot().planes].map(plane => {
     const polygon = plane.polygon;
@@ -211,7 +216,7 @@ test('connected coplanar hole survives internal-edge cancellation',()=>{
 
 test('plane interfaces are nonconstructible, branded readonly setlikes',()=>{
   const room=new Group();room.add(rectangle(-1,-1,1,1));
-  const session=fixtureSession({_device:{arScene:{room}},enabledFeatures:['plane-detection'],ended:false});
+  const session=fixtureSession({_device:fixtureDevice(room),enabledFeatures:['plane-detection'],ended:false});
   const tracker=new EnvironmentTracker(session);tracker.update(1);const set=tracker.snapshot().planes, plane=[...set][0];
   assert.throws(()=>new XRPlane(session),TypeError);assert.throws(()=>new XRPlaneSet([]),TypeError);
   assert.equal(XRPlane.length,0);assert.equal(XRPlaneSet.length,0);assert.equal(set.forEach.length,1);
@@ -234,7 +239,7 @@ test('plane interfaces are nonconstructible, branded readonly setlikes',()=>{
 
 test('plane allocation ignores mutable public superclass chains and caller state',()=>{
   const room=new Group();room.add(rectangle(-1,-1,1,1));
-  const session=fixtureSession({_device:{arScene:{room}},enabledFeatures:['plane-detection'],ended:false});
+  const session=fixtureSession({_device:fixtureDevice(room),enabledFeatures:['plane-detection'],ended:false});
   const tracker=new EnvironmentTracker(session),planeBase=Object.getPrototypeOf(XRPlane),setBase=Object.getPrototypeOf(XRPlaneSet);
   let intercepted=0;
   try {
@@ -250,7 +255,7 @@ test('plane allocation ignores mutable public superclass chains and caller state
 test('plane registry does not expose brand, record or membership writers',async t=>{
   for(const attack of ['registration','replacement','deletion','record','pose','signature','populated set','empty set'])await t.test(attack,()=>{
     const room=new Group();room.add(rectangle(-1,-1,1,1));
-    const session=fixtureSession({_device:{arScene:{room}},enabledFeatures:['plane-detection'],ended:false});
+    const session=fixtureSession({_device:fixtureDevice(room),enabledFeatures:['plane-detection'],ended:false});
     const tracker=new EnvironmentTracker(session);tracker.update(1);
     const set=tracker.snapshot().planes,plane=[...set][0],values=interfaceBrands.planeValues as any,sets=interfaceBrands.planeSets as any;
     const attempt=(fn:()=>void)=>{try{fn();}catch{ /* blocked mutations are expected */ }};
@@ -304,7 +309,7 @@ test('packaged hall plane coverage and centered XRPlanes proxy measurements',asy
   const loader=new GLTFLoader().register(()=>({name:'test_material',loadMaterial:async()=>new MeshBasicMaterial()}));
   const {scene}=await loader.parseAsync(buffer.buffer.slice(buffer.byteOffset,buffer.byteOffset+buffer.byteLength),'');
   const results=measure(scene);
-  const triangles=roomSurfaces(scene);
+  const triangles=new RoomFrame(scene).meshes;
   const area=(v:number[])=>new Vector3(v[3]-v[0],v[4]-v[1],v[5]-v[2]).cross(new Vector3(v[6]-v[0],v[7]-v[1],v[8]-v[2])).length()/2;
   const sourceArea=triangles.reduce((n,s)=>n+area(s.vertices),0);
   const triangleWorld=triangles.map(s=>[0,3,6].map(i=>vec3.transformMat4(vec3.create(),s.vertices.slice(i,i+3),s.matrix)));
@@ -346,6 +351,7 @@ test('hit testing filters independently classified plane and mesh fixtures', asy
   // deliberately do not derive one type by relabeling hits of the other.
   const surface = (z: number) => ({key: String(z), orientation: 'vertical' as const,
     matrix: new Float32Array([1,0,0,0, 0,0,1,0, 0,-1,0,0, 0,0,z,1]),
+    points: [[-1,1],[1,1],[1,-1],[-1,-1]].map(([x,y]) => new Vector3(x,y,z)),
     vertices: [-1,0,-1, 1,0,-1, 1,0,1, -1,0,1]});
   const geometry = {planes: [surface(-2)], meshes: [surface(-1), surface(-3)]};
   const cast = (types: string[], origin = [0,0,0]) => intersectHitTestGeometry(origin, [0,0,-1], geometry, types);
@@ -366,12 +372,12 @@ test('unchanged mesh geometry at Float32 precision retains its publication times
   const geometry = new BufferGeometry();
   geometry.setAttribute('position', new Float32BufferAttribute([0, 0, 0, 512, 0, 0, 0, 0, 512], 3));
   room.add(new Mesh(geometry));
-  const session = fixtureSession({_device: {arScene: {room}}, enabledFeatures: ['mesh-detection'], ended: false});
+  const session = fixtureSession({_device: fixtureDevice(room), enabledFeatures: ['mesh-detection'], ended: false});
   const tracker = new EnvironmentTracker(session);
   tracker.update(1);
   const mesh = [...tracker.snapshot().meshes][0];
   const vertices = mesh.vertices, indices = mesh.indices;
-  assert(roomSurfaces(room)[0].vertices.some((value, i) => Math.abs(value - vertices[i]) > 1e-5),
+  assert(new RoomFrame(room).meshes[0].vertices.some((value, i) => Math.abs(value - vertices[i]) > 1e-5),
     'fixture exercises rounding greater than the publication tolerance');
   for (let time = 2; time <= 10; time++) {
     tracker.update(time);
@@ -383,7 +389,7 @@ test('unchanged mesh geometry at Float32 precision retains its publication times
 
 test('mesh publication retains the published baseline and isolates writable arrays', () => {
   const room=new Group(),floor=rectangle(-2,-2,2,2);room.add(floor);
-  const session=fixtureSession({_device:{arScene:{room}},enabledFeatures:['mesh-detection'],ended:false});
+  const session=fixtureSession({_device:fixtureDevice(room),enabledFeatures:['mesh-detection'],ended:false});
   const tracker=new EnvironmentTracker(session),peer=new EnvironmentTracker(fixtureSession({...session}));tracker.update(1);peer.update(1);
   const first=tracker.snapshot(),mesh=[...first.meshes][0],space=mesh.meshSpace,initial=mesh.vertices,indices=mesh.indices;
   for(const field of ['space','matrix','signature','changed','verticesValue','indicesValue','_update','_remove']) assert(!Object.prototype.hasOwnProperty.call(mesh,field));
@@ -403,8 +409,8 @@ test('mesh publication retains the published baseline and isolates writable arra
   for(let i=2;i<=30;i++){floor.scale.x=1+i*1e-6;tracker.update(i+4);}
   assert(mesh.lastChangedTime>4);assert.notDeepEqual(mesh.vertices,expected,'cumulative deformation eventually publishes');
   const changed=mesh.lastChangedTime;tracker.update(99);assert.equal(mesh.lastChangedTime,changed);
-  const sourceBefore=roomSurfaces(room).map(s=>s.vertices);mesh.vertices.fill(NaN);mesh.indices.fill(42);
-  assert.deepEqual(roomSurfaces(room).map(s=>s.vertices),sourceBefore,'public arrays cannot corrupt room sensing');
+  const sourceBefore=new RoomFrame(room).meshes.map(s=>s.vertices);mesh.vertices.fill(NaN);mesh.indices.fill(42);
+  assert.deepEqual(new RoomFrame(room).meshes.map(s=>s.vertices),sourceBefore,'public arrays cannot corrupt room sensing');
   floor.geometry.setIndex([0,3,1]);tracker.update(100);
   assert.equal(tracker.snapshot().meshes.size,1,'topology removal retires a partition');
   assert(tracker.snapshot().meshes.has(mesh));assert.equal(mesh.lastChangedTime,100,'changed source connectivity publishes shape and timestamp');
@@ -415,7 +421,7 @@ test('mesh publication retains the published baseline and isolates writable arra
 
 test('mesh interfaces provide branded readonly setlike descriptors and conversion',()=>{
   const room=new Group();room.add(rectangle(-2,-2,2,2));
-  const session=fixtureSession({_device:{arScene:{room}},enabledFeatures:['mesh-detection'],ended:false});
+  const session=fixtureSession({_device:fixtureDevice(room),enabledFeatures:['mesh-detection'],ended:false});
   const tracker=new EnvironmentTracker(session);tracker.update(1);const set=tracker.snapshot().meshes,mesh=[...set][0];
   assert.throws(()=>new XRMesh(session),TypeError);assert.throws(()=>new XRMeshSet([]),TypeError);
   const registry=interfaceBrands.meshAllocations;
@@ -472,7 +478,7 @@ test('mesh interfaces provide branded readonly setlike descriptors and conversio
 });
 
 // Reconstruct independently from source buffers and published indices; never
-// use roomSurfaces to generate expected points, normals, areas or coverage.
+// use RoomFrame to generate expected points, normals, areas or coverage.
 function measureMeshes(room: Group) {
   room.updateWorldMatrix(true,true);
   const source:Vector3[][]=[];let degenerate=0;
@@ -484,7 +490,7 @@ function measureMeshes(room: Group) {
       if(points[1].clone().sub(points[0]).cross(points[2].clone().sub(points[0])).lengthSq()<1e-12){degenerate++;continue;}source.push(points);
     }
   });
-  const session=fixtureSession({_device:{arScene:{room}},enabledFeatures:['mesh-detection'],ended:false});
+  const session=fixtureSession({_device:fixtureDevice(room),enabledFeatures:['mesh-detection'],ended:false});
   const tracker=new EnvironmentTracker(session);tracker.update(1);const meshes=[...tracker.snapshot().meshes];
   assert.equal(meshes.length,source.length);
   let maxError=0,maxNormalError=0,area=0,sourceArea=0;
@@ -516,4 +522,28 @@ test('packaged hall mesh coverage independently matches source triangles',async(
   const {scene}=await loader.parseAsync(buffer.buffer.slice(buffer.byteOffset,buffer.byteOffset+buffer.byteLength),'');
   const report=measureMeshes(scene);await mkdir('test-results',{recursive:true});await writeFile('test-results/mesh-room.json',JSON.stringify(report,null,2));
   console.log('independent mesh coverage',JSON.stringify(report));
+});
+
+test('sessions sharing one room revision own independent detections and snapshots', () => {
+  const room = new Group();
+  room.add(rectangle(-1, -1, 1, 1));
+  const device = {roomFrame: new RoomFrame(room)};
+  const tracker = () => new EnvironmentTracker(fixtureSession({
+    _device: device, enabledFeatures: ['plane-detection', 'mesh-detection'], ended: false
+  }));
+  const first = tracker(), other = tracker();
+  first.update(10); other.update(20);
+  const snapshot = first.snapshot(), plane = [...snapshot.planes][0], mesh = [...snapshot.meshes][0];
+  const peer = other.snapshot();
+  assert(!peer.planes.has(plane) && !peer.meshes.has(mesh));
+  assert.equal(plane.lastChangedTime, 10);
+  assert.equal(mesh.lastChangedTime, 10);
+  assert.equal([...peer.planes][0].lastChangedTime, 20);
+  assert.equal([...peer.meshes][0].lastChangedTime, 20);
+  first.clear();
+  assert.equal(plane.planeSpace._update(), null);
+  assert.equal(mesh.meshSpace._update(), null);
+  assert(snapshot.planes.has(plane) && snapshot.meshes.has(mesh));
+  assert([...peer.planes][0].planeSpace._update());
+  assert([...peer.meshes][0].meshSpace._update());
 });

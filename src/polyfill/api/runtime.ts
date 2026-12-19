@@ -674,7 +674,7 @@ class XRFrame extends FrameBase {
   getDepthInformation(view: XRView) {
     this._assertActive(true); this.session._require('depth-sensing');
     if (viewState(view).frame !== this) invalidState('View belongs to a different frame.');
-    if (!this.session.depthActive || !this.session._device.arScene?.room) return null;
+    if (!this.session.depthActive || !this.session._device.roomFrame) return null;
     return new XRCPUDepthInformation(this, view);
   }
   getHitTestResults(source: XRHitTestSource) { frameState(this); hitSourceState(source); this._assertActive(); if (!this.hitResults.has(source)) invalidState('Hit test source was not active for this frame.'); return this.hitResults.get(source)!.slice(); }

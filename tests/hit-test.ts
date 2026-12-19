@@ -137,7 +137,7 @@ export async function hitTestCases(mode: SessionMode) {
     const offsetSource = await session.requestHitTestSource({space: viewer, offsetRay: new w.XRRay({x: 0.25}, {y: -0.1})});
     const referenceOffsetSource = await session.requestHitTestSource({space: shifted, offsetRay: new w.XRRay({x: -1, y: -0.4, z: -3})});
     const miss = await session.requestHitTestSource({space: reference, offsetRay: new w.XRRay({x: 1e4, y: 1e4, z: 1e4})});
-    const deadline = Date.now() + 20000; while (!session._device.arScene?.room) { if (Date.now() > deadline) throw new Error('room timeout'); await new Promise(r => setTimeout(r, 20)); }
+    const deadline = Date.now() + 20000; while (!session._device.room.hall) { if (Date.now() > deadline) throw new Error('room timeout'); await new Promise(r => setTimeout(r, 20)); }
     const first = await frame(session, f => {
       const hits = f.getHitTestResults(source), plain = f.getHitTestResults(defaults), meshes = f.getHitTestResults(mesh);
       check(hits.length > 0 && hits.length === plain.length && f.getHitTestResults(inherited).length === plain.length, 'default plane and retained iterable snapshots');
@@ -150,7 +150,7 @@ export async function hitTestCases(mode: SessionMode) {
       const worldPoints = matrices.map((m: number[]) => [0, 1, 2].map(i => referenceWorld[i] * m[12] + referenceWorld[4+i] * m[13] + referenceWorld[8+i] * m[14] + referenceWorld[12+i]));
       const distances = worldPoints.map((p: number[]) => Math.hypot(...p.map((v, i) => v - origin[i])));
       check(distances.every((d: number, i: number) => !i || d >= distances[i - 1] - 1e-5), 'persistent nearest-first results');
-      const original = session._device.arScene.getHitTestResults(origin, [-base[8], -base[9], -base[10]])[0];
+      const original = session._device.room.raycastSource(origin, [-base[8], -base[9], -base[10]])[0];
       check(original && Math.hypot(...worldPoints[0].map((v: number, i: number) => v - original.point.toArray()[i])) < 1e-4, `plane point matches independent source mesh raycast: ${JSON.stringify({plane:worldPoints[0],mesh:original?.point.toArray()})}`);
       check(original.normal.toArray().every((v: number, i: number) => Math.abs(v - matrices[0][4 + i]) < 1e-4), 'pose Y aligns with actual surface normal without twist assumption');
       const shiftedPose = hits[0].getPose(shifted).transform.matrix;
@@ -159,7 +159,7 @@ export async function hitTestCases(mode: SessionMode) {
         const r = sub._offsetRay, b = sub._space._update();
         const o = [0, 1, 2].map(i => b[i] * r.origin.x + b[4 + i] * r.origin.y + b[8 + i] * r.origin.z + b[12 + i]);
         const d = [0, 1, 2].map(i => b[i] * r.direction.x + b[4 + i] * r.direction.y + b[8 + i] * r.direction.z);
-        const expected = session._device.arScene.getHitTestResults(o, d)[0]?.point.toArray(), actual = f.getHitTestResults(sub)[0]?.getPose(reference).transform.position;
+        const expected = session._device.room.raycastSource(o, d)[0]?.point.toArray(), actual = f.getHitTestResults(sub)[0]?.getPose(reference).transform.position;
         const actualWorld = actual && [0,1,2].map(i => referenceWorld[i]*actual.x+referenceWorld[4+i]*actual.y+referenceWorld[8+i]*actual.z+referenceWorld[12+i]);
         check(expected && actualWorld && Math.hypot(...actualWorld.map((v: number,i:number)=>v-expected[i])) < 1e-4, 'source-space and ray offsets match independent mesh intersection');
       }
@@ -204,7 +204,7 @@ export async function hitTestCases(mode: SessionMode) {
     await rejects(session.requestHitTestSourceForTransientInput({profile: 'x'}), 'InvalidStateError', 'ended transient enabled state');
     throws(() => source.cancel(), 'InvalidStateError', 'shutdown deactivates source');
     const restarted = await request({requiredFeatures: ['hit-test']}); sessions.push(restarted); await layer(restarted);
-    while (!restarted._device.arScene?.room) { if (Date.now() > deadline + 20000) throw new Error('restart room timeout'); await new Promise(r => setTimeout(r, 20)); }
+    while (!restarted._device.room.hall) { if (Date.now() > deadline + 20000) throw new Error('restart room timeout'); await new Promise(r => setTimeout(r, 20)); }
     const fresh = await restarted.requestHitTestSource({space: await restarted.requestReferenceSpace('viewer')});
     await frame(restarted, f => { check(f.getHitTestResults(fresh).length > 0, 'restart computes fresh hits'); throws(() => f.getHitTestResults(source), 'InvalidStateError', 'old source absent from restarted session'); });
     await restarted.end();

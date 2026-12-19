@@ -4,7 +4,7 @@ import {test} from 'node:test';
 import {Box3, Mesh, MeshBasicMaterial, Triangle, Vector3} from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {HALL_PLAY_AREA} from '../src/polyfill/virtual-play-area';
-import {roomMeshes} from '../src/polyfill/api/environment';
+import {roomMeshes} from '../src/polyfill/api/room-surfaces';
 
 // Clip projected floor triangles to the authored rectangle. Their total area
 // must cover its 4 m²; a vertical prism checks for walls/obstacles above it.

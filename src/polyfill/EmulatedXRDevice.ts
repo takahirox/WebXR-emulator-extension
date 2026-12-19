@@ -18,6 +18,7 @@ import {eyeViewport, tabletCoordinates, tabletRay, viewerMatrices} from './math/
 import {sampleController, sampleFrame} from './simulation/frame';
 import {SessionInput} from './simulation/input';
 import ARScene from './ARScene';
+import {VirtualRoom, type RoomFrame} from './VirtualRoom';
 import DOMOverlay from './DOMOverlay';
 
 const DEFAULT_MODES: SessionMode[] = ['inline'];
@@ -52,6 +53,8 @@ export default class EmulatedXRDevice extends XRDevice {
   resolution: {width: number; height: number};
   deviceSize: DeviceSize;
   arScene: ARScene | null;
+  room = new VirtualRoom();
+  roomFrame: RoomFrame | null = null;
   private immersiveSession?: Session;
   hitTestSources: XRHitTestSource[];
   hitTestResults: Map<XRHitTestSource, mat4[]>;
@@ -177,7 +180,7 @@ export default class EmulatedXRDevice extends XRDevice {
     }
     if (mode === 'immersive-ar') {
       if (!this.arScene) {
-        this.arScene = new ARScene(this.deviceSize, this.handheld, this.global);
+        this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
         this._requestVirtualRoomAsset();
         this.arScene!.onCameraPoseUpdate = (positionArray, quaternionArray) => {
           this._updatePose(positionArray, quaternionArray);
@@ -267,6 +270,7 @@ export default class EmulatedXRDevice extends XRDevice {
     const frame = sampleFrame(time, mode, viewer, this.scale,
       {...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight});
     session.frame = frame;
+    if (session.ar) this.roomFrame = this.room.frame(time);
     if (frame.matrices) session.matrices = frame.matrices;
     if (!session.immersive) return [];
     if (session.ar && this.arScene) {
@@ -346,6 +350,7 @@ export default class EmulatedXRDevice extends XRDevice {
     if (session.immersive) {
       if (session.baseLayer) this._removeBaseLayerCanvasFromDiv(sessionId);
       if (session.ar && this.arScene) {
+        this.roomFrame = null;
         this.arScene.eject();
         this.arScene.releaseCanvas();
       }
@@ -466,7 +471,6 @@ export default class EmulatedXRDevice extends XRDevice {
 
     // Do hit test next
     hitTestResults.clear();
-    const geometry = hitTestSources.length ? this.arScene!.getHitTestGeometry() : null;
     for (const source of hitTestSources as (XRHitTestSource | XRTransientInputHitTestSource)[]) {
       if (sessionId !== source._session._id) {
         continue;
@@ -493,8 +497,7 @@ export default class EmulatedXRDevice extends XRDevice {
       vec3.transformMat4(origin, origin, baseMatrix);
       vec3.transformQuat(direction, direction, mat4.getRotation(quat.create(), baseMatrix));
 
-      // Do hit test in AR scene and stores the result matrices
-      const arHitTestResults = this.arScene!.getHitTestResults(origin, direction, source._entityTypes, geometry!);
+      const arHitTestResults = this.roomFrame?.hitTest(origin, direction, source._entityTypes) ?? [];
       const results = [];
       for (const result of arHitTestResults) {
         const normal = result.normal;
@@ -646,6 +649,8 @@ export default class EmulatedXRDevice extends XRDevice {
       this.resolution = config.resolution || DEFAULT_RESOLUTION;
       this.deviceSize = config.size || DEFAULT_DEVICE_SIZE;
       if (wasHandheld !== this.handheld && this.arScene) {
+        this.room.dispose();
+        this.room = new VirtualRoom();
         this.arScene.dispose();
         this.arScene = null;
       }
@@ -684,7 +689,7 @@ export default class EmulatedXRDevice extends XRDevice {
 
     this.global.addEventListener('webxr-virtual-room-response', event => {
       const virtualRoomAssetBuffer = event.detail.buffer;
-      this.arScene?.loadVirtualRoomAsset(virtualRoomAssetBuffer);
+      if (this.arScene) this.room.load(virtualRoomAssetBuffer);
     });
   }
 };

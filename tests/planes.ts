@@ -98,8 +98,8 @@ export async function planeCases(mode: SessionMode) {
       for(const realm of [w,other]) {check(Object.getOwnPropertyDescriptor(realm.XRPlaneSet.prototype,'size')!.get!.call(empty)===0,'borrowed cross-realm size');throws(()=>realm.XRPlaneSet.prototype.forEach.call(empty,42),'TypeError','empty callback conversion');}
     });
     const deadline=Date.now()+20000;
-    while(!session._device.arScene?.room) {if(Date.now()>deadline)throw new Error('room timeout');await new Promise(r=>setTimeout(r,30));}
-    room=session._device.arScene.room;
+    while(!session._device.room.hall) {if(Date.now()>deadline)throw new Error('room timeout');await new Promise(r=>setTimeout(r,30));}
+    room=session._device.room.hall;
     const hit=await session.requestHitTestSource({space:await session.requestReferenceSpace('viewer')});
     const first=await frame(session,(f,t)=>{
       const set=f.detectedPlanes,planes=[...set],plane=planes.find((p:any)=>p.orientation==='horizontal');
@@ -178,14 +178,14 @@ export async function planeCases(mode: SessionMode) {
     const provider=first.space.matrixProvider;first.space.matrixProvider=()=>null;
     await frame(session,f=>{check(f.detectedPlanes.has(first.plane) && f.getPose(first.space,reference)===null,'tracked membership with unavailable pose');});first.space.matrixProvider=provider;
     const peer=sessions.find(s=>s!==session),foreign=await peer.requestReferenceSpace('viewer');
-    session._device.arScene.room=null;
+    session._device.room.hall=null;
     await frame(session,f=>{
       check(f.detectedPlanes.size===0 && f.getPose(first.space,reference)===null,'WPT removal/incomplete world: empty and null old pose');
       throws(()=>f.getPose(first.space,foreign),'InvalidStateError','foreign base rejected before null tracking');
       check(first.set.has(first.plane),'old frame membership snapshot');attackRegistry(f.detectedPlanes);
       throws(()=>f.detectedPlanes.forEach(null),'TypeError','empty removal callback validated');
     });
-    session._device.arScene.room=room;
+    session._device.room.hall=room;
     const fresh=await frame(session,f=>{check(f.detectedPlanes.size>0 && !f.detectedPlanes.has(first.plane),'WPT reacquisition fresh identity/nonmember false');return [...f.detectedPlanes][0];});
     const anchor=await frame(session,f=>f.createAnchor(new w.XRRigidTransform(),fresh.planeSpace));
     await frame(session,f=>{const p=f.getPose(anchor.anchorSpace,fresh.planeSpace).transform.position;check(Math.hypot(p.x,p.y,p.z)<1e-4,'anchor placement at measured plane origin');});
@@ -197,7 +197,7 @@ export async function planeCases(mode: SessionMode) {
     const childSession=await request({requiredFeatures:['plane-detection','mesh-detection']},other);sessions.push(childSession);
     const childLayer=await layer(childSession,other),childReference=await childSession.requestReferenceSpace('local');
     const childDeadline=Date.now()+20000;
-    while(!childSession._device.arScene?.room) {if(Date.now()>childDeadline)throw new Error('child room timeout');await new Promise(r=>setTimeout(r,30));}
+    while(!childSession._device.room.hall) {if(Date.now()>childDeadline)throw new Error('child room timeout');await new Promise(r=>setTimeout(r,30));}
     const childFirst=await frame(childSession,f=>{
       const set=f.detectedPlanes,planes=[...set];
       check(planes.length===first.set.size && f.detectedMeshes.size>0,'populated child AR planes and interoperable meshes');
@@ -236,12 +236,12 @@ export async function planeCases(mode: SessionMode) {
     check(childLayer._presentationCanvas===null || !childLayer._presentationCanvas.isConnected,'child shutdown releases presentation');
     const restart=await request({requiredFeatures:['plane-detection']});sessions.push(restart);await layer(restart);
     const restartDeadline=Date.now()+20000;
-    while(!restart._device.arScene?.room) {if(Date.now()>restartDeadline)throw new Error('restart room timeout');await new Promise(r=>setTimeout(r,30));}
+    while(!restart._device.room.hall) {if(Date.now()>restartDeadline)throw new Error('restart room timeout');await new Promise(r=>setTimeout(r,30));}
     await frame(restart,f=>{check(f.detectedPlanes.size===first.set.size && !f.detectedPlanes.has(first.plane) && !f.detectedPlanes.has(childFirst.plane),'restart receives fresh complete plane tracking');attackRegistry(f.detectedPlanes,[...f.detectedPlanes][0]);});
     await restart.end();
     const disabled=await request({});sessions.push(disabled);await layer(disabled);
     await frame(disabled,f=>check(f.detectedPlanes.size===0,'AR unenabled active collection empty'));
     await rejects(disabled.initiateRoomCapture(),'NotSupportedError','AR unenabled capture');await disabled.end();await rejects(disabled.initiateRoomCapture(),'InvalidStateError','AR ended unenabled precedence');
     return {mode,assertions:passed.length,passed,measurements};
-  } finally {if(session?._device.arScene && room)session._device.arScene.room=room;for(const s of sessions)if(!s.ended)await s.end();child.remove();}
+  } finally {if(session?._device.arScene && room)session._device.room.hall=room;for(const s of sessions)if(!s.ended)await s.end();child.remove();}
 }
