@@ -36,8 +36,8 @@ export async function checkProfileSwitchProbe(probe: Awaited<ReturnType<typeof s
 }
 
 /** Adapted WPT identity/recreation/disconnection assertions; see the capability inventory. */
-export async function runInputLifecycle(page: Page, mode: SessionMode, handheld: boolean) {
-  return page.evaluate(async ({mode, handheld}) => {
+export async function runInputLifecycle(page: Page, mode: SessionMode, handheld: boolean, pointerId?: number) {
+  return page.evaluate(async ({mode, handheld, pointerId}) => {
     const w = window as unknown as TestWindow;
     const passed: string[] = [];
     function check(value: unknown, label: string): asserts value { if (!value) throw new Error(label); passed.push(label); }
@@ -236,20 +236,23 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
         check(screen, 'touch fixture locates real simulated screen');
         const point = camera.position.clone().set(0, 0, 0); screen.localToWorld(point).project(camera);
         const rect = renderer.domElement.getBoundingClientRect();
-        renderer.domElement.dispatchEvent(new MouseEvent(pressed ? 'mousedown' : 'mouseup', {button: 2, clientX: rect.x + (point.x + 1) * rect.width / 2, clientY: rect.y + (1 - point.y) * rect.height / 2}));
+        renderer.domElement.dispatchEvent(new PointerEvent(pressed ? 'pointerdown' : 'pointerup', {pointerId, button: 2, clientX: rect.x + (point.x + 1) * rect.width / 2, clientY: rect.y + (1 - point.y) * rect.height / 2}));
       }
       try {
         await next(() => check(session.inputSources.length === 0, 'Android idle input is empty'));
         // Allow the phone scene to finish its desktop projection update.
         await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        const canvas = session._device.arScene!.renderer.domElement;
+        check(pointerId !== undefined, 'phone gestures use the browser mouse pointer ID');
         let previous: Runtime.XRInputSource | undefined;
         for (let gesture = 0; gesture < 2; gesture++) {
           order.length = 0; events.length = 0; actionPoses.length = 0; touch(true);
           const source = await next(() => session.inputSources[0]);
           const saved = metadata(source, ['generic-touchscreen'], `touch ${gesture}`);
           check(source !== previous && source.handedness === 'none' && source.targetRayMode === 'screen' && source.gamepad === null && source.gripSpace === null && source.hand === null, 'touch identity and nullability');
+          canvas.dispatchEvent(new PointerEvent('pointercancel', {pointerId: pointerId + 1}));
           await next(frame => {
-            check(session.inputSources[0] === source && source.profiles === saved.profiles && source.targetRaySpace === saved.targetRaySpace, 'held touch preserves metadata identity');
+            check(session.inputSources[0] === source && source.profiles === saved.profiles && source.targetRaySpace === saved.targetRaySpace, 'cancelling another pointer preserves the held touch and its metadata');
             if (previous) check(frame.getPose(previous.targetRaySpace, reference) === null, 'later gesture cannot reactivate a retired touch space');
           });
           touch(false);
@@ -272,9 +275,8 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
             'each queued tap owns exactly one fresh identity');
           check(actionPoses.length === 6 && actionPoses.every(Boolean), 'short taps retain poses until removal');
         });
-        const canvas = session._device.arScene!.renderer.domElement;
         for (const name of ['lostpointercapture', 'pointercancel', 'blur']) {
-          const cancel = () => name === 'blur' ? window.dispatchEvent(new Event('blur')) : canvas.dispatchEvent(new PointerEvent(name));
+          const cancel = () => name === 'blur' ? window.dispatchEvent(new Event('blur')) : canvas.dispatchEvent(new PointerEvent(name, {pointerId}));
           reset();
           touch(true); cancel(); touch(false);
           await next(() => check(!order.length && !session.inputSources.length, name + ' discards an unexposed contact'));
@@ -309,5 +311,5 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
       } finally { await test.close(); await concurrent.close(); }
     }
     return {mode, handheld, assertions: passed.length, passed};
-  }, {mode, handheld});
+  }, {mode, handheld, pointerId});
 }

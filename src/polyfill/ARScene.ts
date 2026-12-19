@@ -53,7 +53,7 @@ export default class ARScene {
   private resetControls = () => {};
   private cleanup: (() => void)[] = [];
   private readonly appTexture = {value: dummyCanvasTexture};
-  isTouched: boolean;
+  private touchPointerId: number | null = null;
   onCameraPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
   onTabletPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
   onTouch: ((position: number[]) => void) | null;
@@ -61,8 +61,6 @@ export default class ARScene {
 
   constructor(deviceSize: DeviceSize, private handheld = true, private realm: Window = window) {
 
-    // for mouse click on the tablet screen
-    this.isTouched = false;
     this.onCameraPoseUpdate = null;
     this.onTabletPoseUpdate = null;
     this.onTouch = null; // callback fired when mouse clicks the tablet screen
@@ -208,14 +206,35 @@ export default class ARScene {
       return raycaster.intersectObjects(targetObjects, false);
     };
 
-    // TransformControls captures the pointer even for the legacy right click.
-    // Complete a normal pointerup before its implicit lostpointercapture.
-    const cancel = () => this.cancelTouch();
-    renderer.domElement.addEventListener('pointercancel', cancel);
-    renderer.domElement.addEventListener('lostpointercapture', cancel);
+    // TransformControls can capture multiple pointers on the same canvas.
+    const startTouch = (event: PointerEvent) => {
+      if (!this.handheld || event.button !== 2 || this.touchPointerId !== null) return;
+      const [hit] = raycast(event);
+      if (hit?.object !== screen) return;
+      this.touchPointerId = event.pointerId;
+      cameraControls.enabled = false;
+      this.onTouch?.(hit.point.toArray());
+    };
+    const cancelPointer = (event: PointerEvent) => {
+      if (event.pointerId === this.touchPointerId) this.cancelTouch();
+    };
+    renderer.domElement.addEventListener('pointerdown', startTouch);
+    renderer.domElement.addEventListener('pointercancel', cancelPointer);
+    renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
     renderer.domElement.addEventListener('pointerup', event => {
-      if (event.button === 2) this.finishTouch();
+      // Complete a normal release before its implicit lostpointercapture.
+      if (event.pointerId === this.touchPointerId && event.button === 2) this.finishTouch();
     });
+    renderer.domElement.addEventListener('pointermove', event => {
+      // With another button held, right-button changes arrive as pointermove.
+      if (event.button === 2 && (event.buttons & 2)) return startTouch(event);
+      if (event.pointerId !== this.touchPointerId) return;
+      if (event.button === 2) return this.finishTouch();
+      const [hit] = raycast(event);
+      if (hit?.object !== screen) return this.finishTouch();
+      this.onTouch?.(hit.point.toArray());
+    });
+    const cancel = () => this.cancelTouch();
     window.addEventListener('blur', cancel);
     this.cleanup.push(() => window.removeEventListener('blur', cancel));
 
@@ -226,19 +245,6 @@ export default class ARScene {
         mouseDownTime = null;
         if (!transformControls.dragging && raycast(event).length > 0) {
           mouseDownTime = performance.now();
-        }
-      } else if (event.button === 2) {
-        // right click for input event 
-        if (this.isTouched) {
-          return;
-        }
-        const results = raycast(event);
-        if (results.length > 0 && results[0].object === screen) {
-          this.isTouched = true;
-          cameraControls.enabled = false;
-          if (this.onTouch) {
-            this.onTouch(results[0].point.toArray());
-          }
         }
       }
       event.preventDefault();
@@ -275,25 +281,12 @@ export default class ARScene {
             transformControls.setMode('rotate');
             break;
         }
-      } else if (event.button === 2) {
-        this.finishTouch();
       }
       event.preventDefault();
     }, false);
 
     renderer.domElement.addEventListener('mousemove', event => {
       event.preventDefault();
-      if (!this.isTouched) {
-        return;
-      }
-      const results = raycast(event);
-      if (results.length === 0 || results[0].object !== screen) {
-        this.finishTouch();
-        return;
-      }
-      if (this.onTouch) {
-        this.onTouch(results[0].point.toArray());
-      }
     }, false);
 
     // animation frame
@@ -412,8 +405,12 @@ export default class ARScene {
   }
 
   private finishTouch(cancelled = false) {
-    if (!this.isTouched) return;
-    this.isTouched = false;
+    const pointerId = this.touchPointerId;
+    if (pointerId === null) return;
+    // Clear ownership before releasing capture so lostpointercapture is harmless.
+    this.touchPointerId = null;
+    const canvas = this.renderer.domElement;
+    if (cancelled && canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
     this.resetControls();
     this.onRelease?.(cancelled);
   }
@@ -422,10 +419,10 @@ export default class ARScene {
 
   eject() {
     this.onTouch = this.onRelease = null;
+    this.cancelTouch();
     this.domOverlay?.dispose(); this.domOverlay = null;
     const element = this.renderer.domElement;
     element.remove();
-    this.isTouched = false;
     this.resetControls();
     this.released();
   }

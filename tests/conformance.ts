@@ -20,7 +20,7 @@ type TestWindow = typeof Runtime & typeof Geometry & typeof Sensing & typeof Env
 };
 
 /** Focused spec assertions against the actual unpacked extension, not a mocked device. */
-export async function runConformance(page: Page, mode: SessionMode, handheld: boolean) {
+export async function runConformance(page: Page, mode: SessionMode, handheld: boolean, pointerId?: number) {
   // tsx preserves nested function names via this helper; Playwright serializes
   // the callback without its Node module scope. It is a harness-only identity.
   await page.evaluate('globalThis.__name = value => value');
@@ -30,10 +30,10 @@ export async function runConformance(page: Page, mode: SessionMode, handheld: bo
   const renderState = await runRenderState(page, mode, handheld);
   const boundedFloor = await runBoundedFloor(page, mode, handheld);
   const events = await runEvents(page, mode, handheld);
-  const inputLifecycle = await runInputLifecycle(page, mode, handheld);
+  const inputLifecycle = await runInputLifecycle(page, mode, handheld, pointerId);
   const bulkFrame = await runBulkFrame(page, mode, handheld);
   const popupBulkFrame = await runPopupBulkFrame(page, mode, handheld);
-  const result = await page.evaluate(async ({mode, handheld}) => {
+  const result = await page.evaluate(async ({mode, handheld, pointerId}) => {
     const xr = window as unknown as TestWindow;
     const passed: string[] = [];
     function check(condition: unknown, label: string): asserts condition { if (!condition) throw new Error(label); passed.push(label); }
@@ -1068,7 +1068,7 @@ export async function runConformance(page: Page, mode: SessionMode, handheld: bo
           const rect = renderer.domElement.getBoundingClientRect();
           const clientX = rect.x + (point.x + 1) * rect.width / 2, clientY = rect.y + (1 - point.y) * rect.height / 2;
           check(document.elementFromPoint(clientX, clientY) === renderer.domElement, 'phone input screen is the topmost desktop target');
-          renderer.domElement.dispatchEvent(new MouseEvent(pressed ? 'mousedown' : 'mouseup', {button: 2, clientX, clientY}));
+          renderer.domElement.dispatchEvent(new PointerEvent(pressed ? 'pointerdown' : 'pointerup', {pointerId, button: 2, clientX, clientY}));
         } else window.dispatchEvent(new CustomEvent('webxr-input-button', {detail: {objectName: 'rightController', buttonIndex, pressed}}));
       };
       let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -1099,6 +1099,6 @@ export async function runConformance(page: Page, mode: SessionMode, handheld: bo
       }
     }
     return {mode, handheld, threeClients, assertions: new Set(passed).size, passed: [...new Set(passed)]};
-  }, {mode, handheld});
+  }, {mode, handheld, pointerId});
   return {...result, fixedFoveation, webglLayer, events, boundedFloor, renderState, sessionRequest, inputLifecycle, bulkFrame, popupBulkFrame};
 }
