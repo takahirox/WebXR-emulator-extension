@@ -1,4 +1,5 @@
-import {mat4, vec3} from 'gl-matrix';
+import {mat4} from 'gl-matrix';
+import {rayProjection, unprojectRay} from '../math/views';
 import {XRSpace, XRPose, XRRigidTransform, XRView, initializeViewGeometry, installViewGeometry, projectionData, enumerableMembers, invalidState, unsupported} from './geometry';
 import type {XRSession, XRFrame} from './runtime';
 import {interfaceBrands} from './interface-brand';
@@ -127,15 +128,14 @@ export class XRCPUDepthInformation extends XRDepthInformation {
   private samples: Float32Array | Uint16Array;
   constructor(frame: XRFrame, view: XRView) {
     super(frame, view); this.samples = this.rawValueToMeters === 1 ? new Float32Array(this.width * this.height) : new Uint16Array(this.width * this.height);
-    const origin = mat4.getTranslation(vec3.create(), view._worldMatrix);
-    const inverseProjection = mat4.invert(mat4.create(), projectionData(view))!;
-    const local = vec3.create(); const world = vec3.create();
+    const projection = rayProjection(projectionData(view), view._worldMatrix);
+    if (!projection) return; // Unknown depth for a singular projection.
     for (let y = 0; y < this.height; y++) for (let x = 0; x < this.width; x++) {
-      vec3.transformMat4(local, [(x + 0.5) / this.width * 2 - 1, 1 - (y + 0.5) / this.height * 2, 0], inverseProjection);
-      vec3.transformMat4(world, local, view._worldMatrix); vec3.subtract(world, world, origin); vec3.normalize(world, world);
-      const hit = frame.session._device.arScene!.getHitTestResults(origin, world)[0];
+      const ray = unprojectRay(projection, (x + 0.5) / this.width, (y + 0.5) / this.height);
+      if (!ray) continue;
+      const hit = frame.session._device.arScene!.getHitTestResults(projection.origin, ray.direction)[0];
       if (hit) {
-        const depth = hit.distance * (-local[2] / vec3.length(local));
+        const depth = hit.distance * ray.depthScale;
         // Millimeters in 16 bits; zero means unknown, including out-of-range.
         const raw = Math.round(depth / this.rawValueToMeters);
         this.samples[y * this.width + x] = this.rawValueToMeters === 1 ? depth : raw > 0 && raw <= 65535 ? raw : 0;

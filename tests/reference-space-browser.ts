@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright';
-import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {cp, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
@@ -49,7 +49,7 @@ const report: any = {issue: haptics ? 63 : hands ? 61 : meshes || meshApplicatio
 ] : poses ? ['Genuine separately injected iframe and popup constructors, getters and borrowed operations; real inline animation frames in all three realms.', 'Inspect _device, _session, callbacks.size and _presentationCanvas for ownership, calibration/presentation, cleanup and controlled input-button events.', 'Construct explicit unavailable/estimated XRSpace providers; mark _emulatedPosition only for the estimated-provider case. Temporarily remove/restore one gamepad slot synchronously for existing joint tracking loss; toggle/restore one existing input slot for source retirement/reacquisition. Await real AR room readiness. Firefox WebDriver activates the actual main/popup windows for realm inline frames, without modifying visibility. No GL, timers or animation callbacks replaced.'] : transforms ? ['Real injected iframe/popup realms; application-visible matrix transfers, pose queries and WebGL triangle pixels.', 'Inspect _session ownership, callbacks.size and the real layer _presentationCanvas for presented pixels/captures; no adapter, GL or timer replacements.'] : [
   'Inspect session pendingReferenceRequests sizes for release; access _device/_id only for targeted races.',
   'Temporarily replace adapter transform method with controlled Promises; restore in finally.',
-  'Capture real timer callbacks through calling-task microtasks; restore timers, shut down, then replay cancelled callbacks.',
+  'Wrap the temporary package bootstrap to observe the timer captured during installation. Replay cancelled callbacks after shutdown.',
   'Proxy transform matrix counts numeric allocation reads; count timer calls from late adapter continuations.',
   'Call real device endSession; inline additionally emits its presentation-end notification because it has no presentation.',
 ]};
@@ -91,8 +91,38 @@ async function observeHaptics(evaluate: (script: string) => Promise<any>, panel:
   }
   await evaluate(`window.hapticPanelAck=${JSON.stringify(stage.name)};return true`);
 }
+// The runtime binds the session realm's timer at document_start, before page
+// scripts can observe it. Wrap only the test copy's synchronous bootstrap.
+// The original timer still schedules every task and returns its actual handle.
+async function observeReferenceTimers(root: string, destination: string) {
+  for (const entry of ['manifest.json', 'dist', 'polyfill', 'src', 'assets', 'icons', 'licenses']) {
+    await cp(path.join(root, entry), path.join(destination, entry), {recursive: true});
+  }
+  const bootstrap = path.join(destination, 'dist/extension/main-world.js');
+  const script = await readFile(bootstrap, 'utf8');
+  await writeFile(bootstrap, `{
+    const timer = window.setTimeout;
+    window.setTimeout = function(...args) {
+      window.observeReferenceTimer?.(...args);
+      return Reflect.apply(timer, this, args);
+    };
+    try {
+      ${script}
+    } finally {
+      window.setTimeout = timer;
+    }
+  }`);
+}
+
+let timerFixture: string | undefined;
 let close: (() => Promise<void>) | undefined;
 try {
+  let extensionRoot = browser === 'firefox' ? 'build/firefox' : process.cwd();
+  if (selection === 'reference-space') {
+    timerFixture = await mkdtemp(path.join(tmpdir(), 'webxr-reference-timers-'));
+    await observeReferenceTimers(extensionRoot, timerFixture);
+    extensionRoot = timerFixture;
+  }
   const scenarios = [
     ['Meta Quest 3', 'immersive-vr', 'immersive-vr'],
     ['Meta Quest 3', 'immersive-ar', 'immersive-ar'],
@@ -104,7 +134,7 @@ try {
   const expression = `const __name=value=>value;window.referenceSpaceOutcome={state:'running'};
     (${cases.toString()})(arguments[0]).then(value=>{window.referenceSpaceOutcome={state:'passed',value}},error=>{window.referenceSpaceOutcome={state:'failed',failure:String(error),stack:error.stack}});return true;`;
   if (browser === 'firefox') {
-    const firefox = await launchFirefox(); close = () => firefox.close();
+    const firefox = await launchFirefox(extensionRoot); close = () => firefox.close();
     report.versions = firefox.versions;
     if (applications) await firefox.bidi('script.addPreloadScript', {functionDeclaration: await readFile('tests/firefox-scenes.js','utf8')});
     await firefox.navigate(origin + '/csp'); await firefox.openPanel();
@@ -179,7 +209,7 @@ try {
     const context = await chromium.launchPersistentContext(profile, {
       ...(process.env.WEBXR_CHROMIUM_EXECUTABLE ? {executablePath: process.env.WEBXR_CHROMIUM_EXECUTABLE} : {channel: 'chromium'}),
       headless: false, ignoreDefaultArgs: ['--disable-extensions'],
-      args: [`--disable-extensions-except=${process.cwd()}`, `--load-extension=${process.cwd()}`, '--auto-open-devtools-for-tabs', '--enable-unsafe-swiftshader'],
+      args: [`--disable-extensions-except=${extensionRoot}`, `--load-extension=${extensionRoot}`, '--auto-open-devtools-for-tabs', '--enable-unsafe-swiftshader'],
     }).catch(async error => { await rm(profile, {recursive: true, force: true}); throw error; });
     const targets: Awaited<ReturnType<typeof attachTarget>>[] = [];
     close = async () => { for (const target of targets) await target.detach().catch(() => {}); await context.close(); await rm(profile, {recursive: true, force: true}); };
@@ -272,10 +302,11 @@ try {
 } catch (error) { report.status = 'failed'; report.failures.push(String(error)); throw error; }
 finally {
   await close?.(); server.close();
+  if (timerFixture) await rm(timerFixture, {recursive: true, force: true});
   report.completedAt = new Date().toISOString();
   report.servedSources=[...provenance.values()];
   report.provenance = {};
-  for (const file of ['tests/haptics.ts', 'tests/haptics-clock.ts', 'src/polyfill/api/haptics.ts', 'src/app/panel.ts', 'src/types/contracts.ts', 'src/polyfill/api/hand-allocation.ts', 'tests/hands.ts', 'src/polyfill/api/bulk-input.ts', 'src/polyfill/api/session-init.ts', 'src/polyfill/api/runtime.ts', 'src/polyfill/api/interface-brand.ts', 'src/polyfill/api/hit-test-allocation.ts', 'src/polyfill/api/geometry.ts', 'src/polyfill/api/XRRay.ts', 'src/polyfill/api/XRHitTestResult.ts', 'src/polyfill/api/layers.ts', 'src/polyfill/CustomWebXRPolyfill.ts', 'tests/firefox-upstream.ts', 'src/polyfill/DOMOverlay.ts', 'src/polyfill/EmulatedXRDevice.ts', 'package-lock.json', 'package.json', 'src/polyfill/api/layer-allocation.ts', 'tests/environment.ts', 'tests/rigid-transform.ts', 'tests/reference-space.ts', 'tests/pose-view.ts', 'src/polyfill/api/environment.ts', 'src/polyfill/api/plane-regions.ts', 'src/polyfill/api/plane-allocation.ts', 'tests/meshes.ts', 'tests/mesh-applications.ts', 'src/polyfill/api/mesh-allocation.ts', 'src/polyfill/api/room-surfaces.ts', 'tests/planes.ts', 'tests/plane-applications.ts', 'tests/hit-test.ts', 'tests/hit-test-applications.ts', 'tests/hit-test-sample-observer.js', 'src/polyfill/api/hit-test-options.ts', 'src/polyfill/api/hit-test-geometry.ts', 'src/polyfill/api/XRHitTestSource.ts', 'src/polyfill/api/XRTransientInputHitTestSource.ts', 'src/polyfill/api/XRTransientInputHitTestResult.ts', 'src/polyfill/ARScene.ts', 'src/polyfill/api/sensing.ts', 'tests/reference-space-browser.ts', 'polyfill/webxr-polyfill.js', 'build/firefox/polyfill/webxr-polyfill.js']) {
+  for (const file of ['tests/haptics.ts', 'tests/haptics-clock.ts', 'src/polyfill/api/haptics.ts', 'src/app/panel.ts', 'src/types/contracts.ts', 'src/polyfill/api/hand-allocation.ts', 'tests/hands.ts', 'src/polyfill/api/bulk-input.ts', 'src/polyfill/api/session-init.ts', 'src/polyfill/api/runtime.ts', 'src/polyfill/api/interface-brand.ts', 'src/polyfill/api/hit-test-allocation.ts', 'src/polyfill/api/geometry.ts', 'src/polyfill/math/transforms.ts', 'src/polyfill/math/views.ts', 'src/polyfill/api/XRRay.ts', 'src/polyfill/api/XRHitTestResult.ts', 'src/polyfill/api/layers.ts', 'src/polyfill/CustomWebXRPolyfill.ts', 'tests/firefox-upstream.ts', 'src/polyfill/DOMOverlay.ts', 'src/polyfill/EmulatedXRDevice.ts', 'package-lock.json', 'package.json', 'src/polyfill/api/layer-allocation.ts', 'tests/environment.ts', 'tests/rigid-transform.ts', 'tests/reference-space.ts', 'tests/pose-view.ts', 'src/polyfill/api/environment.ts', 'src/polyfill/api/plane-regions.ts', 'src/polyfill/api/plane-allocation.ts', 'tests/meshes.ts', 'tests/mesh-applications.ts', 'src/polyfill/api/mesh-allocation.ts', 'src/polyfill/api/room-surfaces.ts', 'tests/planes.ts', 'tests/plane-applications.ts', 'tests/hit-test.ts', 'tests/hit-test-applications.ts', 'tests/hit-test-sample-observer.js', 'src/polyfill/api/hit-test-options.ts', 'src/polyfill/api/hit-test-geometry.ts', 'src/polyfill/api/XRHitTestSource.ts', 'src/polyfill/api/XRTransientInputHitTestSource.ts', 'src/polyfill/api/XRTransientInputHitTestResult.ts', 'src/polyfill/ARScene.ts', 'src/polyfill/api/sensing.ts', 'tests/reference-space-browser.ts', 'polyfill/webxr-polyfill.js', 'build/firefox/polyfill/webxr-polyfill.js']) {
     report.provenance[file] = createHash('sha256').update(await readFile(file)).digest('hex');
   }
   await writeFile(filename, JSON.stringify(report, null, 2));

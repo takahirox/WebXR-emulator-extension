@@ -1,6 +1,7 @@
 import {XRFramebuffer, convertWebGLLayerOptions} from '../xr-framebuffer';
 import {compositorOperation} from '../opaque-framebuffer';
 import {mat4} from 'gl-matrix';
+import {eyeViewport, quadProjection} from '../math/views';
 import {XRSpace, XRRigidTransform, transformMatrix, transformObjects, XRView, XRViewport, viewState, projectionData, geometryAllocation, enumerableMembers, sessionObjects, frameObjects, compatibleContexts, invalidState, unsupported} from './geometry';
 import type {XRSession, XRFrame} from './runtime';
 import type {BaseLayer} from '../../types/polyfill';
@@ -281,8 +282,8 @@ export class XRWebGLBinding {
   }
   private allocateViewSubImage(layer: XRProjectionLayer, view: XRView) {
     this.check(layer, view._frame);
-    const stereo = view.eye !== 'none'; const half = Math.floor(layer._width / 2);
-    const viewport = new XRViewport(view.eye === 'right' ? half : 0, 0, stereo ? (view.eye === 'right' ? layer._width - half : half) : layer._width, layer._height, geometryAllocation);
+    const {x, y, width, height} = eyeViewport(view.eye, layer._width, layer._height);
+    const viewport = new XRViewport(x, y, width, height, geometryAllocation);
     layer._needsRedraw = false;
     return new XRWebGLSubImage(viewport, layer._color, layer._depth, layer._width, layer._height);
   }
@@ -335,17 +336,14 @@ export class XRWebGLBinding {
             if (layer instanceof XRProjectionLayer) {
               gl.disable(gl.CULL_FACE);
               if (view.eye !== 'none') {
-                const left = Math.floor(layer._width / 2) / layer._width;
+                const left = eyeViewport('left', layer._width, layer._height).width / layer._width;
                 const right = view.eye === 'right' && !layer.forceMonoPresentation;
                 uv = [right ? left : 0, right ? 1 - left : left];
               }
             } else if (layer instanceof XRQuadLayer) {
               gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
               const world = frame._world(layer.space); if (!world) continue;
-              matrix = mat4.multiply(matrix, world, transformMatrix(layer.transform));
-              mat4.scale(matrix, matrix, [layer.width / 2, layer.height / 2, 1]);
-              mat4.multiply(matrix, mat4.invert(mat4.create(), view._worldMatrix)!, matrix);
-              mat4.multiply(matrix, projectionData(view), matrix);
+              matrix = quadProjection(projectionData(view), view._worldMatrix, world, transformMatrix(layer.transform), layer.width, layer.height);
             }
             gl.uniform2f(gl.getUniformLocation(this.program!, 'alphaOptions'), layer.opacity, layer.blendTextureSourceAlpha ? 1 : 0);
             gl.uniformMatrix4fv(gl.getUniformLocation(this.program!, 'matrix'), false, matrix as Float32Array);
