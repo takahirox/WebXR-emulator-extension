@@ -41,6 +41,9 @@ export async function serveFirefoxFixtures() {
       response.setHeader('Content-Type', 'application/javascript'); response.end(await readFile('tests/hit-test-sample-observer.js'));
     } else if (pathname === '/transform-sloppy.js') {
       response.setHeader('Content-Type', 'application/javascript'); response.end('window.assignTransformSloppy = function(t, name, value) { t[name] = value; };');
+    } else if (pathname === '/three.core.js') {
+      response.setHeader('Content-Type', 'application/javascript');
+      response.end(await readFile('node_modules/three/build/three.core.js'));
     } else if (pathname === '/fixture.js') {
       response.setHeader('Content-Type', 'application/javascript'); response.end(fixture);
     } else if (pathname === '/favicon.ico') { response.statusCode = 204; response.end(); }
