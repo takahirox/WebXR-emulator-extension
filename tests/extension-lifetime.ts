@@ -39,6 +39,14 @@ try {
           const first = await w.navigator.xr.requestSession('immersive-ar');
           w.oldId = w.projection.sessionId;
           await first.end();
+          // GLTFLoader can parse a mesh primitive with no vertices.
+          const json = new TextEncoder().encode(JSON.stringify({
+            asset: {version: '2.0'}, scene: 0, scenes: [{nodes: [0]}],
+            nodes: [{mesh: 0}], meshes: [{primitives: [{attributes: {}}]}]
+          }));
+          const emptyRoom = new ArrayBuffer(20 + Math.ceil(json.length / 4) * 4);
+          new Uint32Array(emptyRoom, 0, 5).set([0x46546c67, 2, emptyRoom.byteLength, emptyRoom.byteLength - 20, 0x4e4f534a]);
+          new Uint8Array(emptyRoom, 20).fill(0x20).set(json);
           // Replay synchronously during the next request, before the genuine
           // response can resolve. Observe the buffer passed to the loader.
           window.addEventListener('webxr-virtual-room-request', event => {
@@ -55,6 +63,7 @@ try {
             respond({byteLength: 1});
             respond(new ArrayBuffer(1));
             respond(corrupt);
+            respond(emptyRoom);
             // Race another bad reply against the genuine asynchronous parse.
             window.addEventListener('webxr-virtual-room-response', () => respond(corrupt), {once: true});
           }, {once: true});
@@ -63,7 +72,9 @@ try {
           w.lateLoads = 0;
           room.load = function(buffer: ArrayBuffer, ...args: unknown[]) {
             if (buffer === w.lateRoom?.buffer) w.lateLoads++;
-            return load.call(this, buffer, ...args);
+            const result = load.call(this, buffer, ...args);
+            if (buffer === emptyRoom) w.emptyRoomResult = result;
+            return result;
           };
         });
         await page.waitForFunction(() => (window as any).lateRoom);
@@ -100,6 +111,8 @@ try {
         assert.equal(result.accepted.device.position[0], 0.01);
         assert.equal(result.accepted.observer.position[0], 0);
         assert.deepEqual(result.reset, [0, 1.6, -0.2]);
+        assert.equal(await page.evaluate(() => (window as any).emptyRoomResult), false,
+          'a parseable mesh without geometry leaves the room request pending');
         await page.waitForFunction(() => (window as any).smoke.state.hits > 0);
         assert.deepEqual(pageErrors, [], 'malformed room responses do not throw');
       }

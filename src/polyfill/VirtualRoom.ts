@@ -100,6 +100,13 @@ export class RoomFrame {
   }
 }
 
+// A parsed Mesh may have no positions, invalid indices or only degenerate
+// triangles. Only a surface the room can actually sense satisfies startup.
+function hasUsableSurface(hall: Object3D) {
+  return new RoomFrame(hall).meshes.some(surface =>
+    Array.from(surface.matrix).every(Number.isFinite) && surface.vertices.every(Number.isFinite));
+}
+
 function releaseHall(hall: Object3D) {
   hall.removeFromParent();
   const resources = new Set<{dispose(): void}>();
@@ -186,7 +193,7 @@ export class VirtualRoom {
       return false;
     }
     if (!gltf.scene) return false;
-    if (generation !== this.generation || (mode === 'initial' && !roomMeshes(gltf.scene).length)) {
+    if (generation !== this.generation || (mode === 'initial' && !hasUsableSurface(gltf.scene))) {
       releaseHall(gltf.scene);
       return false;
     }
