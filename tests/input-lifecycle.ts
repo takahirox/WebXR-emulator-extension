@@ -107,6 +107,22 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
           check(gamepad.axes.join(',') === '0,0,0.25,-0.5' && gamepad.buttons[0].pressed && gamepad.buttons[0].touched && gamepad.buttons[0].value === 1 && !gamepad.buttons[2].pressed && !gamepad.buttons[2].touched && gamepad.buttons[2].value === 0, 'live digital buttons and placeholder slots');
           check(Object.isFrozen(gamepad.axes) && Object.isFrozen(gamepad.buttons) && !Reflect.set(gamepad.axes, '2', 1) && !Reflect.set(gamepad.buttons[0], 'pressed', false), 'sampled axes and buttons reject mutation');
         });
+        // A release in the start handler belongs to the next sample. It
+        // must not be swallowed by committing the live button array.
+        device._updateInputButtonPressed(false, 0, 0);
+        await next(() => {});
+        const edges: string[] = [];
+        session.addEventListener('selectstart', () => {
+          edges.push('start');
+          device._updateInputButtonPressed(false, 0, 0);
+        }, {once: true});
+        session.addEventListener('select', () => edges.push('complete'), {once: true});
+        session.addEventListener('selectend', () => edges.push('end'), {once: true});
+        device._updateInputButtonPressed(true, 0, 0);
+        await next(() => check(edges.join() === 'start' && gamepad.buttons[0].pressed, 'reentrant button write preserves sampled press'));
+        await next(() => check(edges.join() === 'start,complete,end' && !gamepad.buttons[0].pressed, 'next frame delivers reentrant release once'));
+        device._updateInputButtonPressed(true, 0, 0);
+        await next(() => {});
         const transitions: [string, () => void][] = [
           ['handedness', () => { hand = 'left'; }], ['target ray mode', () => { ray = 'gaze'; }],
           ['profile contents', () => { profiles[1] = 'fixture-fallback'; }], ['profile order', () => { profiles.reverse(); }],
@@ -195,7 +211,12 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
         await hands.close();
       }
     } else {
+      const concurrent = await setup('inline');
+      concurrent.session.updateRenderState({inlineVerticalFieldOfView: 1});
+      const inlineProjection = await concurrent.next(frame => frame.getViewerPose(concurrent.reference)!.views[0].projectionMatrix[5]);
       const test = await setup(mode), {session, next, reference} = test;
+      let inlineCalls = 0;
+      concurrent.session.requestAnimationFrame(() => { inlineCalls++; });
       const order: string[] = [], events: Runtime.XRInputSource[] = [];
       const actionPoses: boolean[] = [];
       let actionFrame: Runtime.XRFrame;
@@ -240,7 +261,52 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
           });
           previous = source;
         }
-      } finally { await test.close(); }
+
+        const reset = () => { order.length = events.length = actionPoses.length = 0; };
+        reset();
+        touch(true); touch(false); touch(true); touch(false);
+        await next(() => {
+          const tap = 'added,selectstart,select,selectend,removed';
+          check(order.join() === tap + ',' + tap && session.inputSources.length === 0, 'two short taps delivered before the callback');
+          check(events[0] !== events[5] && events.every((input, index) => input === events[index < 5 ? 0 : 5]),
+            'each queued tap owns exactly one fresh identity');
+          check(actionPoses.length === 6 && actionPoses.every(Boolean), 'short taps retain poses until removal');
+        });
+        const canvas = session._device.arScene!.renderer.domElement;
+        for (const name of ['lostpointercapture', 'pointercancel', 'blur']) {
+          const cancel = () => name === 'blur' ? window.dispatchEvent(new Event('blur')) : canvas.dispatchEvent(new PointerEvent(name));
+          reset();
+          touch(true); cancel(); touch(false);
+          await next(() => check(!order.length && !session.inputSources.length, name + ' discards an unexposed contact'));
+          touch(true);
+          const source = await next(() => session.inputSources[0]);
+          cancel(); cancel(); touch(false);
+          await next(frame => {
+            check(order.join() === 'added,selectstart,selectend,removed' && events.every(item => item === source),
+              name + ' ends only the exposed contact without selection');
+            check(actionPoses.every(Boolean) && !session.inputSources.length && !frame.getPose(source.targetRaySpace, reference),
+              name + ' releases the last pose after selectend');
+          });
+        }
+        const device = session._device, local = await session.requestReferenceSpace('local');
+        const viewerX = () => next(frame => frame.getViewerPose(local)!.transform.position.x);
+        const observer = [...device.position], phone = [...device.gamepads[1].pose.position];
+        try {
+          const before = await viewerX();
+          device._updatePose([observer[0] + 1, ...observer.slice(1)], device.quaternion);
+          check(await viewerX() === before, 'moving the observer leaves the phone viewer fixed');
+          device._updateInputPose([phone[0] + 0.25, ...phone.slice(1)], device.gamepads[1].pose.orientation, 1);
+          check(Math.abs(await viewerX() - before - 0.25) < 1e-5, 'moving the phone changes the viewer');
+          check(inlineCalls === 0 && concurrent.session.inputSources.length === 0 &&
+            device.getProjectionMatrix('none', concurrent.session._id)[5] === inlineProjection,
+            'immersive samples leave the suspended inline session and its projection alone');
+        } finally {
+          device._updatePose(observer, device.quaternion);
+          device._updateInputPose(phone, device.gamepads[1].pose.orientation, 1);
+        }
+        await session.end();
+        await concurrent.next(() => check(inlineCalls === 1 && !concurrent.session.inputSources.length, 'inline resumes with no leaked actions'));
+      } finally { await test.close(); await concurrent.close(); }
     }
     return {mode, handheld, assertions: passed.length, passed};
   }, {mode, handheld});

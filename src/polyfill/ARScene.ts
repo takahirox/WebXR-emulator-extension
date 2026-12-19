@@ -57,7 +57,7 @@ export default class ARScene {
   onCameraPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
   onTabletPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
   onTouch: ((position: number[]) => void) | null;
-  onRelease: (() => void) | null;
+  onRelease: ((cancelled?: boolean) => void) | null;
 
   constructor(deviceSize: DeviceSize, private handheld = true, private realm: Window = window) {
 
@@ -208,6 +208,17 @@ export default class ARScene {
       return raycaster.intersectObjects(targetObjects, false);
     };
 
+    // TransformControls captures the pointer even for the legacy right click.
+    // Complete a normal pointerup before its implicit lostpointercapture.
+    const cancel = () => this.cancelTouch();
+    renderer.domElement.addEventListener('pointercancel', cancel);
+    renderer.domElement.addEventListener('lostpointercapture', cancel);
+    renderer.domElement.addEventListener('pointerup', event => {
+      if (event.button === 2) this.finishTouch();
+    });
+    window.addEventListener('blur', cancel);
+    this.cleanup.push(() => window.removeEventListener('blur', cancel));
+
     renderer.domElement.addEventListener('mousedown', event => {
       if (!this.handheld) return;
       if (event.button === 0) {
@@ -265,15 +276,7 @@ export default class ARScene {
             break;
         }
       } else if (event.button === 2) {
-        // right click for input event
-        cameraControls.enabled = true;
-        if (!this.isTouched) {
-          return;
-        }
-        this.isTouched = false;
-        if (this.onRelease) {
-          this.onRelease();
-        }
+        this.finishTouch();
       }
       event.preventDefault();
     }, false);
@@ -285,10 +288,7 @@ export default class ARScene {
       }
       const results = raycast(event);
       if (results.length === 0 || results[0].object !== screen) {
-        this.isTouched = false;
-        if (this.onRelease) {
-          this.onRelease();
-        }
+        this.finishTouch();
         return;
       }
       if (this.onTouch) {
@@ -411,7 +411,17 @@ export default class ARScene {
     }
   }
 
+  private finishTouch(cancelled = false) {
+    if (!this.isTouched) return;
+    this.isTouched = false;
+    this.resetControls();
+    this.onRelease?.(cancelled);
+  }
+
+  cancelTouch() { this.finishTouch(true); }
+
   eject() {
+    this.onTouch = this.onRelease = null;
     this.domOverlay?.dispose(); this.domOverlay = null;
     const element = this.renderer.domElement;
     element.remove();
