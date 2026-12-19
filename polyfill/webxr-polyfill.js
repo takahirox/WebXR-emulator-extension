@@ -26567,12 +26567,15 @@ void main() {
           this.hidden = hidden;
           if (!hidden)
               return;
+          this.cancelContacts();
+          this.buttons = [];
+          this.cancelHeld = true;
+      }
+      cancelContacts() {
           this.current = undefined;
           this.contacts = this.contacts.filter(contact => contact.exposed);
           for (const contact of this.contacts)
               contact.end = 'cancel';
-          this.buttons = [];
-          this.cancelHeld = true;
       }
       button(slot, action, pressed) {
           if (!this.hidden)
@@ -30484,6 +30487,8 @@ void main() {
               const [hit] = raycast(event);
               if ((hit === null || hit === void 0 ? void 0 : hit.object) !== screen)
                   return;
+              if (!document.pointerLockElement)
+                  canvas.setPointerCapture(event.pointerId);
               this.touchPointerId = event.pointerId;
               cameraControls.enabled = false;
               (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
@@ -30512,7 +30517,7 @@ void main() {
                   return this.finishTouch();
               (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
           });
-          const cancel = () => this.cancelTouch();
+          const cancel = () => this.finishTouch('blur');
           window.addEventListener('blur', cancel);
           this.cleanup.push(() => window.removeEventListener('blur', cancel));
           renderer.domElement.addEventListener('mousedown', event => {
@@ -30660,19 +30665,21 @@ void main() {
               document.addEventListener('DOMContentLoaded', appendCanvas);
           }
       }
-      finishTouch(cancelled = false) {
+      finishTouch(reason = 'release') {
           var _a;
           const pointerId = this.touchPointerId;
-          if (pointerId === null)
+          if (pointerId === null && reason !== 'blur')
               return;
-          this.touchPointerId = null;
-          const canvas = this.renderer.domElement;
-          if (cancelled && canvas.hasPointerCapture(pointerId))
-              canvas.releasePointerCapture(pointerId);
-          this.resetControls();
-          (_a = this.onRelease) === null || _a === void 0 ? void 0 : _a.call(this, cancelled);
+          if (pointerId !== null) {
+              this.touchPointerId = null;
+              const canvas = this.renderer.domElement;
+              if (reason !== 'release' && canvas.hasPointerCapture(pointerId))
+                  canvas.releasePointerCapture(pointerId);
+              this.resetControls();
+          }
+          (_a = this.onRelease) === null || _a === void 0 ? void 0 : _a.call(this, reason);
       }
-      cancelTouch() { this.finishTouch(true); }
+      cancelTouch() { this.finishTouch('cancel'); }
       eject() {
           var _a;
           this.onTouch = this.onRelease = null;
@@ -31034,9 +31041,12 @@ void main() {
                       scene.updatePointerTransform(pointer.position, pointer.orientation);
                       this._notifyInputPoseUpdate(0);
                   };
-                  scene.onRelease = (cancelled = false) => {
+                  scene.onRelease = reason => {
                       session.touching = false;
-                      session.input.release(cancelled);
+                      if (reason === 'blur')
+                          session.input.cancelContacts();
+                      else
+                          session.input.release(reason === 'cancel');
                   };
               }
               this.arScene.inject(this.div);

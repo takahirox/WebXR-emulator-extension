@@ -37,6 +37,7 @@ const DEFAULT_POINTER_POSITION = [0, 1.6, -0.15];
 const dummyCanvasTexture = new CanvasTexture<HTMLCanvasElement | OffscreenCanvas>(document.createElement('canvas'));
 dummyCanvasTexture.colorSpace = SRGBColorSpace;
 const raycaster = new Raycaster();
+type TouchEnd = 'release' | 'cancel' | 'blur';
 
 export default class ARScene {
   renderer!: WebGLRenderer;
@@ -57,7 +58,7 @@ export default class ARScene {
   onCameraPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
   onTabletPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
   onTouch: ((position: number[]) => void) | null;
-  onRelease: ((cancelled?: boolean) => void) | null;
+  onRelease: ((reason?: TouchEnd) => void) | null;
 
   constructor(deviceSize: DeviceSize, private handheld = true, private realm: Window = window) {
 
@@ -206,11 +207,12 @@ export default class ARScene {
       return raycaster.intersectObjects(targetObjects, false);
     };
 
-    // TransformControls can capture multiple pointers on the same canvas.
     const startTouch = (event: PointerEvent) => {
       if (!this.handheld || event.button !== 2 || this.touchPointerId !== null) return;
       const [hit] = raycast(event);
       if (hit?.object !== screen) return;
+      // The phone must receive an outside release even with TransformControls disabled.
+      if (!document.pointerLockElement) canvas.setPointerCapture(event.pointerId);
       this.touchPointerId = event.pointerId;
       cameraControls.enabled = false;
       this.onTouch?.(hit.point.toArray());
@@ -234,7 +236,7 @@ export default class ARScene {
       if (hit?.object !== screen) return this.finishTouch();
       this.onTouch?.(hit.point.toArray());
     });
-    const cancel = () => this.cancelTouch();
+    const cancel = () => this.finishTouch('blur');
     window.addEventListener('blur', cancel);
     this.cleanup.push(() => window.removeEventListener('blur', cancel));
 
@@ -404,18 +406,21 @@ export default class ARScene {
     }
   }
 
-  private finishTouch(cancelled = false) {
+  private finishTouch(reason: TouchEnd = 'release') {
     const pointerId = this.touchPointerId;
-    if (pointerId === null) return;
-    // Clear ownership before releasing capture so lostpointercapture is harmless.
-    this.touchPointerId = null;
-    const canvas = this.renderer.domElement;
-    if (cancelled && canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
-    this.resetControls();
-    this.onRelease?.(cancelled);
+    // Blur also cancels releases queued since the last frame, after pointerup.
+    if (pointerId === null && reason !== 'blur') return;
+    if (pointerId !== null) {
+      // Clear ownership before releasing capture so lostpointercapture is harmless.
+      this.touchPointerId = null;
+      const canvas = this.renderer.domElement;
+      if (reason !== 'release' && canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
+      this.resetControls();
+    }
+    this.onRelease?.(reason);
   }
 
-  cancelTouch() { this.finishTouch(true); }
+  cancelTouch() { this.finishTouch('cancel'); }
 
   eject() {
     this.onTouch = this.onRelease = null;

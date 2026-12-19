@@ -535,6 +535,30 @@ try {
     assert.deepEqual(await page.evaluate(offset => (window as unknown as SmokeWindow).smoke.state.eventOrder.slice(offset), offset),
       ['added', 'selectstart', 'selectend', 'removed'], reason + ' ends the contact once without selection');
   }
+  const setPhoneGizmo = (enabled: boolean) => page.evaluate(enabled => {
+    const {scene} = (window as unknown as import('./browser-types').PanelProbeWindow).panelProbe!;
+    for (const child of scene.children) {
+      const controls = (child as import('three').Object3D & {controls?: import('three/addons/controls/TransformControls.js').TransformControls}).controls;
+      if (controls?.getHelper() !== child) continue;
+      controls.enabled = child.visible = enabled;
+      return;
+    }
+    throw new Error('Missing phone gizmo');
+  }, enabled);
+  await setPhoneGizmo(false);
+  const offset = await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.eventOrder.length);
+  await cdp.send('Input.dispatchMouseEvent', {type: 'mousePressed', ...phonePoint, button: 'right', buttons: 2, clickCount: 1});
+  await nextPhoneFrame();
+  assert(await capture.evaluate(read => read().mouseCaptured), 'phone captures independently of the gizmo');
+  // Release outside without an intervening move that could end the contact early.
+  await cdp.send('Input.dispatchMouseEvent', {type: 'mouseReleased', x: -10, y: phonePoint.y, button: 'right', clickCount: 1});
+  await nextPhoneFrame();
+  assert.deepEqual(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.inputModes), []);
+  await page.mouse.move(phonePoint.x, phonePoint.y);
+  await nextPhoneFrame();
+  assert.deepEqual(await page.evaluate(offset => (window as unknown as SmokeWindow).smoke.state.eventOrder.slice(offset), offset),
+    ['added', 'selectstart', 'select', 'selectend', 'removed'], 'outside release completes once before re-entry');
+  await setPhoneGizmo(true);
   await capture.dispose();
   await page.screenshot({path: path.join(root, 'test-results/ar.png')});
   console.log('Checking AR screen color, orientation, and alpha compositing');
@@ -636,7 +660,7 @@ try {
   await deviceChangeProbe.dispose();
   assert.deepEqual(deviceChange, {valid: true, order: ['listener', 'property']}, 'real devicechange reaches both styles once within native dispatch');
   console.log('Checking Android AR API conformance');
-  // TransformControls calls setPointerCapture, so scripted button edges need a live pointer ID.
+  // The phone canvas captures the pointer, so scripted button edges need a live pointer ID.
   conformance.push(await runConformance(page, 'immersive-ar', true, mouseId));
   await checkProfileSwitchProbe(profileSwitchProbe);
   await profileSwitchProbe.dispose();

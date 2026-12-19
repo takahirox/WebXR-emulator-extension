@@ -204,9 +204,10 @@ export default class EmulatedXRDevice extends XRDevice {
           scene.updatePointerTransform(pointer.position, pointer.orientation);
           this._notifyInputPoseUpdate(0);
         };
-        scene.onRelease = (cancelled = false) => {
+        scene.onRelease = reason => {
           session.touching = false;
-          session.input.release(cancelled);
+          if (reason === 'blur') session.input.cancelContacts();
+          else session.input.release(reason === 'cancel');
         };
       }
       this.arScene!.inject(this.div);
