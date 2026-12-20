@@ -28490,6 +28490,11 @@ void main() {
               (_b = (_a = this.ar).onRelease) === null || _b === void 0 ? void 0 : _b.call(_a, cancel);
       }
       cancel() { this.finish(true); }
+      cancelTouch() {
+          var _a;
+          if (((_a = this.gesture) === null || _a === void 0 ? void 0 : _a.kind) === 'touch' || this.keyboardTouch)
+              this.finish(true);
+      }
       key(event) {
           const down = event.type === 'keydown', code = event.code;
           this.slow = event.shiftKey;
@@ -32029,7 +32034,7 @@ void main() {
           }
       }
       onFrameStart(sessionId, time, renderState) {
-          var _a, _b, _c, _d, _e;
+          var _a;
           const session = this.sessions.get(sessionId);
           const layer = session.baseLayer;
           if (session.ar)
@@ -32053,17 +32058,20 @@ void main() {
                   this.arScene.applicationAspects = [left.aspect, right.aspect];
           }
           if (this.handheld) {
+              const view = session.submitted === undefined ?
+                  rayProjection(frame.projections.none.matrix, session.matrices.world) : session.submitted;
+              if (!view)
+                  this.cancelScreenContacts(session);
               const { steps, commit } = session.input.sampleContacts();
-              session.commit = commit;
+              session.commit = () => {
+                  commit();
+                  if (!view)
+                      this.cancelScreenContacts(session);
+              };
               const batches = [];
-              const world = (_c = (_b = session.submitted) === null || _b === void 0 ? void 0 : _b.world) !== null && _c !== void 0 ? _c : session.matrices.world;
-              const projection = (_e = (_d = session.submitted) === null || _d === void 0 ? void 0 : _d.projection) !== null && _e !== void 0 ? _e : frame.projections.none.matrix;
-              const inverse = steps.length && invert(create$3(), projection);
               let screen = session.screen;
               for (const { id, x, y, actions, retire, expose, cancelled } of steps) {
-                  if (!inverse)
-                      continue;
-                  const ray = tabletRay(world, inverse, x, y);
+                  const ray = view ? tabletRay(view.world, view.inverse, x, y) : screen.ray;
                   const raw = screen !== null && screen !== void 0 ? screen : { handedness: 'none', targetRayMode: 'screen',
                       profiles: ['generic-touchscreen'], gamepad: null, ray };
                   raw.ray = ray;
@@ -32106,6 +32114,11 @@ void main() {
           if (this.handheld)
               this._hitTest(sessionId, this.hitTestSourcesForTransientInput, this.hitTestResultsForTransientInput);
       }
+      cancelScreenContacts(session) {
+          var _a, _b;
+          (_b = (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.controls) === null || _b === void 0 ? void 0 : _b.cancelTouch();
+          session.input.cancelContacts();
+      }
       presentAR(sessionId, submitted, projectionView) {
           var _a, _b, _c, _d, _e;
           const session = this.sessions.get(sessionId);
@@ -32113,8 +32126,8 @@ void main() {
               return;
           const world = (_a = projectionView === null || projectionView === void 0 ? void 0 : projectionView.world) !== null && _a !== void 0 ? _a : session.matrices.world;
           const projection = (_b = projectionView === null || projectionView === void 0 ? void 0 : projectionView.projection) !== null && _b !== void 0 ? _b : (_d = (_c = session.frame) === null || _c === void 0 ? void 0 : _c.projections.none) === null || _d === void 0 ? void 0 : _d.matrix;
-          if (submitted && projection)
-              session.submitted = { world, projection };
+          if (this.handheld && submitted && projection)
+              session.submitted = rayProjection(projection, world);
           (_e = this.arScene) === null || _e === void 0 ? void 0 : _e.present(submitted, world, projection);
       }
       onFrameEnd(sessionId) {
@@ -33277,12 +33290,13 @@ void main() {
                   var _a, _b;
                   if (this.ended)
                       return;
+                  this._checkPresentationLoss(!!this.pendingRenderState && !!this.presentation);
+                  if (this.ended)
+                      return;
                   this.frameHandle = this._device.requestAnimationFrame(this.tick);
                   if (this.visibility === 'hidden' || this.immersiveSuppressed)
                       return;
                   if (this.pendingRenderState) {
-                      if (this.presentation)
-                          this._checkPresentationLoss();
                       const previous = this.presentation;
                       const state = this.pendingRenderState;
                       this.activeRenderState = new XRRenderState({ ...state,
@@ -33575,11 +33589,17 @@ void main() {
               var _a, _b, _c, _d;
               return (_d = (_a = state.baseLayer) !== null && _a !== void 0 ? _a : (_c = (_b = state.layers) === null || _b === void 0 ? void 0 : _b[0]) === null || _c === void 0 ? void 0 : _c._binding._presentation) !== null && _d !== void 0 ? _d : null;
           }
-          _checkPresentationLoss() {
-              var _a, _b;
-              if (this._mode !== 'immersive-ar')
+          _checkPresentationLoss(checkLayer = true) {
+              var _a, _b, _c;
+              if (this.ended || this._mode !== 'immersive-ar')
                   return;
-              const layer = (_a = this.presentation) !== null && _a !== void 0 ? _a : this.presentationFor((_b = this.pendingRenderState) !== null && _b !== void 0 ? _b : this.renderState);
+              if ((_a = this._device.arScene) === null || _a === void 0 ? void 0 : _a.renderer.getContext().isContextLost()) {
+                  void this.end();
+                  return;
+              }
+              if (!checkLayer)
+                  return;
+              const layer = (_b = this.presentation) !== null && _b !== void 0 ? _b : this.presentationFor((_c = this.pendingRenderState) !== null && _c !== void 0 ? _c : this.renderState);
               if (layer && this._webglLayers.has(layer) && layer.context.isContextLost())
                   this._onLayerLost(layer);
           }

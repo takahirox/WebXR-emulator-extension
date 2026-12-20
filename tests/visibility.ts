@@ -293,7 +293,27 @@ export async function visibilityCases(mode: SessionMode) {
         check(endEvents === 1 && disposals === 1 && !restart.session.inputSources.length &&
           restart.session._device.arScene.renderer !== renderer, 'single shutdown and fresh restart ' + label);
       }
-      await restart.session.end();
+      const renderer = restart.session._device.arScene.renderer;
+      const dispose = renderer.dispose;
+      let disposals = 0, endEvents = 0, intercepted = false;
+      renderer.dispose = function() { disposals++; return dispose.call(this); };
+      restart.session.addEventListener('end', () => endEvents++);
+      await nativeVisibility('hidden');
+      // Listen on the canvas itself so capture still works if the lifetime
+      // check detaches it before the queued loss event reaches the page.
+      renderer.domElement.addEventListener('webglcontextlost', (event: Event) => {
+        event.preventDefault(); event.stopImmediatePropagation();
+        intercepted = true;
+      }, {once: true, capture: true});
+      renderer.getContext().getExtension('WEBGL_lose_context').loseContext();
+      await waitFor(() => intercepted, 'intercept hidden preview loss');
+      await waitFor(() => endEvents === 1, 'shutdown after intercepted hidden preview loss');
+      check(document.hidden && restart.session.ended && !renderer.domElement.isConnected &&
+        !restart.session._device.arScene && !restart.session._webglLayers.size &&
+        !attached.has(restart.session.visibilityListener) && !restart.gl.isContextLost(),
+        'hidden preview loss releases the presentation and preserves application GL');
+      await nativeVisibility('visible');
+      check(endEvents === 1 && disposals === 1, 'hidden preview loss ends and disposes once');
       canvas.remove(); restart.canvas.remove();
     }
     check(attached.size === 0, 'all session document listeners released');

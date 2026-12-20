@@ -221,6 +221,10 @@ export default class HandheldControls {
 
   cancel() { this.finish(true); }
 
+  cancelTouch() {
+    if (this.gesture?.kind === 'touch' || this.keyboardTouch) this.finish(true);
+  }
+
   private key(event: KeyboardEvent) {
     const down = event.type === 'keydown', code = event.code;
     this.slow = event.shiftKey;
