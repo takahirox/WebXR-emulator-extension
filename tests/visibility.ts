@@ -228,6 +228,45 @@ export async function visibilityCases(mode: SessionMode) {
       for (const r of records) { await r.session.end(); check(!attached.has(r.session.visibilityListener), `${r.name} document listener removed`); }
       for (const r of [...records, ended, ...(immersive ? [immersive] : [])]) r.canvas.remove();
     }
+    if (mode === 'immersive-ar' && owned[0]._device.handheld) {
+      const active = await create(mode, 'loss', [0, 0, 1]);
+      const {session, canvas, gl} = active;
+      draw(active, 0);
+      await waitFor(() => active.calls.length === 1, 'first active layer');
+      const preview = session._device.arScene.renderer.domElement;
+      let ends = 0;
+      session.addEventListener('end', () => ends++);
+
+      const replacement = document.createElement('canvas');
+      const next = replacement.getContext('webgl')!;
+      await next.makeXRCompatible();
+      const layer = new w.XRWebGLLayer(session, next);
+      canvas.addEventListener('webglcontextlost', () => session.updateRenderState({baseLayer: layer}), {once: true});
+      gl.getExtension('WEBGL_lose_context')!.loseContext();
+      await waitFor(() => session.renderState.baseLayer === layer, 'replacement submitted in loss handler');
+      check(!ends && preview.isConnected, 'replacement keeps the same AR presentation');
+
+      await nativeVisibility('hidden');
+      const loss = next.getExtension('WEBGL_lose_context')!;
+      let lost = false, restored = false;
+      replacement.addEventListener('webglcontextlost', event => { event.preventDefault(); lost = true; }, {once: true});
+      replacement.addEventListener('webglcontextrestored', () => { restored = true; }, {once: true});
+      loss.loseContext();
+      await waitFor(() => lost, 'hidden app context loss');
+      loss.restoreContext();
+      await waitFor(() => restored && ends === 1, 'hidden context restoration and AR shutdown');
+      check(document.hidden && !next.isContextLost() && session.ended && !preview.isConnected &&
+        !session._device.arScene && !session._webglLayers.size && !attached.has(session.visibilityListener),
+        'hidden loss releases presentation and listeners despite app context restoration');
+      await nativeVisibility('visible');
+      const restart = await create(mode, 'restart', [0, 1, 0]);
+      draw(restart, 0);
+      await waitFor(() => restart.calls.length === 1, 'render after hidden loss');
+      check(ends === 1 && !restart.session.inputSources.length && restart.session._device.arScene.renderer.domElement !== preview,
+        'loss ends once and restart has a fresh presentation and inputs');
+      await restart.session.end();
+      canvas.remove(); restart.canvas.remove();
+    }
     check(attached.size === 0, 'all session document listeners released');
     return {mode, assertions: passed.length, passed, observations};
   } finally {

@@ -9,11 +9,11 @@ function WebXRPolyfillInjection() {
   const owners = new WeakMap();
   const projections = new WeakMap();
   const targets = new WeakMap();
-  function trackProjection(gl, texture) {
+  function trackProjection(gl, texture, width, height) {
       let textures = projections.get(gl);
       if (!textures)
           projections.set(gl, textures = new Map());
-      const writes = { dirty: false };
+      const writes = { dirty: false, width, height };
       textures.set(texture, writes);
       return writes;
   }
@@ -74,8 +74,15 @@ function WebXRPolyfillInjection() {
               return;
           if (name === 'clear' && !(args[0] & gl.COLOR_BUFFER_BIT))
               return;
-          if (name === 'blitFramebuffer' && !(args[8] & gl.COLOR_BUFFER_BIT))
+          const blit = name === 'blitFramebuffer';
+          if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3]))
               return;
+          if (name.startsWith('draw')) {
+              const arrays = name.startsWith('drawArrays');
+              const count = arrays ? args[2] : name === 'drawRangeElements' ? args[3] : args[1];
+              if (count === 0 || (name.includes('Instanced') && args[arrays ? 3 : 4] === 0))
+                  return;
+          }
           for (const [index, target] of colors) {
               if (target.dirty)
                   continue;
@@ -83,7 +90,23 @@ function WebXRPolyfillInjection() {
                   continue;
               if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE)
                   continue;
-              if (name !== 'blitFramebuffer' && !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean))
+              if (!blit && (nativeGetParameter.call(gl, gl.RASTERIZER_DISCARD) || !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean)))
+                  continue;
+              let left = 0, bottom = 0, right = target.width, top = target.height;
+              if (blit) {
+                  left = Math.max(left, Math.min(args[4], args[6]));
+                  right = Math.min(right, Math.max(args[4], args[6]));
+                  bottom = Math.max(bottom, Math.min(args[5], args[7]));
+                  top = Math.min(top, Math.max(args[5], args[7]));
+              }
+              if (nativeGetParameter.call(gl, gl.SCISSOR_TEST)) {
+                  const [x, y, width, height] = nativeGetParameter.call(gl, gl.SCISSOR_BOX);
+                  left = Math.max(left, x);
+                  right = Math.min(right, x + width);
+                  bottom = Math.max(bottom, y);
+                  top = Math.min(top, y + height);
+              }
+              if (left >= right || bottom >= top)
                   continue;
               target.dirty = true;
           }
@@ -1066,7 +1089,11 @@ function WebXRPolyfillInjection() {
               super();
               this._session = _session;
               this.context = context;
-              this.lost = () => this._dispose();
+              this.lost = () => {
+                  const layer = this;
+                  layer._dispose();
+                  this._session._onLayerLost(layer);
+              };
               if (!sessions.has(_session))
                   throw new TypeError('Expected XRSession.');
               try {
@@ -2483,7 +2510,7 @@ function WebXRPolyfillInjection() {
           const layer = new XRProjectionLayer(this, { ...init, layout: this._session._device.handheld ? 'mono' : 'stereo-left-right' });
           this.initialize(layer);
           if (this._session._device.handheld)
-              projectionImages.set(layer._color, { writes: trackProjection(this._gl2(), layer._color) });
+              projectionImages.set(layer._color, { writes: trackProjection(this._gl2(), layer._color, layer._width, layer._height) });
           return layer;
       }
       createQuadLayer(init) {
@@ -2605,9 +2632,25 @@ function WebXRPolyfillInjection() {
       }
       _compose(frame, layers) {
           const gl = this._gl2();
+          const pose = frame.getViewerPose(this._session._viewer);
           let submitted;
+          if (this._session._device.handheld)
+              for (const layer of layers) {
+                  if (layer._destroyed)
+                      continue;
+                  const image = projectionImages.get(layer._color);
+                  if (!image)
+                      continue;
+                  if (image.writes.dirty || layer._lastClearFrame === frame) {
+                      const world = this._session._device.getBasePoseMatrix(this._session._id);
+                      image.view = { world, projection: projectionData(pose.views[0]) };
+                      image.writes.dirty = false;
+                  }
+                  submitted !== null && submitted !== void 0 ? submitted : (submitted = image.view);
+              }
           webglStorage.get(this._presentation).dirty = true;
           this.preserve(() => {
+              var _a;
               this.setupProgram();
               gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._presentation.framebuffer);
               const drawBuffer = gl.getParameter(gl.DRAW_BUFFER0);
@@ -2627,7 +2670,6 @@ function WebXRPolyfillInjection() {
                   gl.activeTexture(gl.TEXTURE0);
                   gl.bindSampler(0, null);
                   gl.uniform1i(gl.getUniformLocation(this.program, 'image'), 0);
-                  const pose = frame.getViewerPose(this._session._viewer);
                   for (const layer of layers) {
                       if (layer._destroyed)
                           continue;
@@ -2638,15 +2680,6 @@ function WebXRPolyfillInjection() {
                           let matrix = create$3();
                           let uv = [0, 1];
                           if (layer instanceof XRProjectionLayer) {
-                              const image = projectionImages.get(layer._color);
-                              if (image) {
-                                  if (image.writes.dirty || layer._lastClearFrame === frame) {
-                                      const world = this._session._device.getBasePoseMatrix(this._session._id);
-                                      image.view = { world, projection: projectionData(view) };
-                                      image.writes.dirty = false;
-                                  }
-                                  submitted !== null && submitted !== void 0 ? submitted : (submitted = image.view);
-                              }
                               gl.disable(gl.CULL_FACE);
                               if (view.eye !== 'none') {
                                   const left = eyeViewport('left', layer._width, layer._height).width / layer._width;
@@ -2661,7 +2694,9 @@ function WebXRPolyfillInjection() {
                               const world = frame._world(layer.space);
                               if (!world)
                                   continue;
-                              matrix = quadProjection(projectionData(view), view._worldMatrix, world, transformMatrix(layer.transform), layer.width, layer.height);
+                              const viewerRelative = layer.space instanceof XRReferenceSpace && layer.space._type === 'viewer';
+                              const camera = submitted && !viewerRelative ? submitted.world : view._worldMatrix;
+                              matrix = quadProjection((_a = submitted === null || submitted === void 0 ? void 0 : submitted.projection) !== null && _a !== void 0 ? _a : projectionData(view), camera, world, transformMatrix(layer.transform), layer.width, layer.height);
                           }
                           gl.uniform2f(gl.getUniformLocation(this.program, 'alphaOptions'), layer.opacity, layer.blendTextureSourceAlpha ? 1 : 0);
                           gl.uniformMatrix4fv(gl.getUniformLocation(this.program, 'matrix'), false, matrix);
@@ -32938,7 +32973,7 @@ void main() {
               this._hitSources = new Set();
               this._transientSources = new Set();
               this.tick = (time) => {
-                  var _a, _b, _c, _d, _e, _f;
+                  var _a, _b;
                   if (this.ended)
                       return;
                   this.frameHandle = this._device.requestAnimationFrame(this.tick);
@@ -32953,23 +32988,24 @@ void main() {
                           inlineVerticalFieldOfView: state.inlineVerticalFieldOfView === null ? null : Math.max(minimumInlineFov, Math.min(maximumInlineFov, state.inlineVerticalFieldOfView)),
                       });
                       this.pendingRenderState = null;
-                      this.presentation = (_d = (_a = this.renderState.baseLayer) !== null && _a !== void 0 ? _a : (_c = (_b = this.renderState.layers) === null || _b === void 0 ? void 0 : _b[0]) === null || _c === void 0 ? void 0 : _c._binding._presentation) !== null && _d !== void 0 ? _d : null;
+                      this.presentation = this.presentationFor(this.renderState);
                       if (this.presentation && this.presentation !== previous) {
                           this.presentationChanged = true;
                           this._device.onBaseLayerSet(this._id, this.presentation);
                       }
                   }
                   if (!this.presentation) {
-                      (_e = this.overlay) === null || _e === void 0 ? void 0 : _e.update();
+                      (_a = this.overlay) === null || _a === void 0 ? void 0 : _a.update();
                       return;
                   }
-                  if (this.presentation.context.isContextLost()) {
-                      if (this._mode === 'immersive-ar')
-                          void this.end();
+                  if (this._mode === 'immersive-ar' && !this._webglLayers.has(this.presentation)) {
+                      void this.end();
                       return;
                   }
+                  if (this.presentation.context.isContextLost())
+                      return;
                   const steps = this._device.onFrameStart(this._id, time, { depthNear: this.renderState.depthNear,
-                      depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_f = this.renderState.inlineVerticalFieldOfView) !== null && _f !== void 0 ? _f : Math.PI / 2 });
+                      depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_b = this.renderState.inlineVerticalFieldOfView) !== null && _b !== void 0 ? _b : Math.PI / 2 });
                   if (this.ended)
                       return;
                   this._viewer._update();
@@ -33228,6 +33264,20 @@ void main() {
               if (!((_b = state.layers) === null || _b === void 0 ? void 0 : _b.includes(layer)))
                   return;
               this.pendingRenderState = new XRRenderState({ ...state, layers: state.layers.filter(entry => entry !== layer) });
+          }
+          presentationFor(state) {
+              var _a, _b, _c, _d;
+              return (_d = (_a = state.baseLayer) !== null && _a !== void 0 ? _a : (_c = (_b = state.layers) === null || _b === void 0 ? void 0 : _b[0]) === null || _c === void 0 ? void 0 : _c._binding._presentation) !== null && _d !== void 0 ? _d : null;
+          }
+          _onLayerLost(layer) {
+              var _a;
+              if (this._mode !== 'immersive-ar' || this.presentationFor((_a = this.pendingRenderState) !== null && _a !== void 0 ? _a : this.renderState) !== layer)
+                  return;
+              setTimeout(() => {
+                  var _a;
+                  if (!this.ended && this.presentationFor((_a = this.pendingRenderState) !== null && _a !== void 0 ? _a : this.renderState) === layer)
+                      void this.end();
+              }, 0);
           }
           requestAnimationFrame(callback) { if (typeof callback !== 'function')
               throw new TypeError('Expected callback.'); if (this.ended)

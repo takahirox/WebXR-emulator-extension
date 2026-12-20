@@ -9,7 +9,11 @@ export function createLayerAllocations(sessions: WeakSet<object>) {
   const gl1Attributes = typeof WebGLRenderingContext === 'undefined' ? null : WebGLRenderingContext.prototype.getContextAttributes;
   const gl2Attributes = typeof WebGL2RenderingContext === 'undefined' ? null : WebGL2RenderingContext.prototype.getContextAttributes;
   class WebGLLayerAllocation extends EventTarget {
-    readonly lost = () => (this as unknown as XRWebGLLayer)._dispose();
+    readonly lost = () => {
+      const layer = this as unknown as XRWebGLLayer;
+      layer._dispose();
+      this._session._onLayerLost(layer);
+    };
     constructor(readonly _session: XRSession, readonly context: WebGLRenderingContext | WebGL2RenderingContext, storage: XRFramebuffer | null) {
       super();
       if (!sessions.has(_session)) throw new TypeError('Expected XRSession.');

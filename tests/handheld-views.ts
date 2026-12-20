@@ -34,7 +34,8 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
   const observe = (event: any) => { if (event.detail.isWebGLRenderer) renderers.add(event.detail); };
   w.__THREE_DEVTOOLS__.addEventListener('observe', observe);
   const s = await w.navigator.xr.requestSession('immersive-ar', overlay ?
-    {requiredFeatures: ['dom-overlay', 'local-floor'], domOverlay: {root}} : {requiredFeatures: ['hit-test', 'local-floor', 'anchors']});
+    {requiredFeatures: ['dom-overlay', 'local-floor'], domOverlay: {root}} :
+    {requiredFeatures: ['hit-test', 'local-floor', 'anchors', ...(projection ? ['layers'] : [])]});
   const ar = s._device.arScene, renderer = ar.renderer, canvas = renderer.domElement;
   const context = renderer.getContext();
   const binding = projection && new w.XRWebGLBinding(s, gl);
@@ -42,6 +43,8 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
     new w.XRWebGLLayer(s, gl, {framebufferScaleFactor: 0.5, antialias: false});
   let framebuffer: WebGLFramebuffer | null = null;
   const viewer = await s.requestReferenceSpace('viewer'), local = await s.requestReferenceSpace('local-floor');
+  const quad = binding && binding.createQuadLayer({space: local, width: 0.06, height: 0.06,
+    viewPixelWidth: 8, viewPixelHeight: 8, clearOnAccess: false});
   const transient = !overlay && await s.requestHitTestSourceForTransientInput({profile: 'generic-touchscreen', entityTypes: ['mesh']});
   const command = (command: unknown) => window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {sessionId: s._id, command}}));
   const point = (u: number, v: number) => {
@@ -138,12 +141,30 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.colorMask(false, false, false, false);
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.colorMask(true, true, true, true);
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(0, 0, 0, 960);
+        gl.clearColor(1, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.scissor(image.colorTextureWidth, 0, 1, 1);
+        gl.clearBufferfv(gl.COLOR, 0, [1, 0, 1, 1]);
+        gl.disable(gl.SCISSOR_TEST);
       }
     }
     if (t.draw) {
       if (t.freeze) {
         t.frozenViewer = local.getOffsetReferenceSpace(pose.transform);
         t.frozenProjection = t.projection;
+        if (quad) {
+          // Put an opaque blue quad over the green marker, half a metre
+          // from the submitted camera. Its space stays fixed as the phone moves.
+          quad.space = t.frozenViewer;
+          quad.transform = new w.XRRigidTransform({x: 0.25 / t.projection[0], y: -0.25 / t.projection[5], z: -0.5});
+          const image = binding.getSubImage(quad, f);
+          const target = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image.colorTexture, 0);
+          gl.clearColor(0, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.deleteFramebuffer(target);
+        }
         t.draw = t.freeze = false;
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer ?? layer.framebuffer);
@@ -160,7 +181,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
     }
     s.requestAnimationFrame(frame);
   };
-  s.updateRenderState(binding ? {layers: [layer]} : {baseLayer: layer});
+  s.updateRenderState(binding ? {layers: [layer, quad]} : {baseLayer: layer});
   s.requestAnimationFrame(frame);
   const deadline = Date.now() + 15000;
   do {
@@ -231,9 +252,9 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   assert.deepEqual(await trace(), []);
   const initial = await run('return t.pose');
   assert.deepEqual(pattern[5], [0, 255, 0, 255]);
-  const checkPick = async (mode: string) => {
+  const checkPick = async (mode: string, quad = false) => {
     await view(mode);
-    assert.deepEqual(await run('return (await t.pixels())[5]'), [0, 255, 0, 255], mode + ' marker');
+    assert.deepEqual(await run('return (await t.pixels())[5]'), quad ? [0, 0, 255, 255] : [0, 255, 0, 255], mode + ' marker');
     const point = await run('t.pick=null;return t.point(0.75,0.75)');
     await mouse('move', point);
     const button = mode === 'scene' ? 2 : 0;
@@ -255,21 +276,22 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   assert.deepEqual(await trace(), [], 'screen inside the observer near plane cannot receive a touch');
   await run("t.command({kind:'reset',target:'observer'})");
   await checkPick('scene');
-  const checkFrozenImage = async () => {
+  const checkFrozenImage = async (quad = false) => {
     const frozen = await run('t.pattern=t.freeze=true;await t.next();return t.pose');
-    await run(`t.command({kind:'pose',target:'device',pose:{position:[0.02,1.6,-0.2],quaternion:[0,0,0,1]}});
+    await run(`t.command({kind:'pose',target:'device',pose:{position:[0.1,1.6,-0.2],quaternion:[0,0,0,1]}});
       t.s.updateRenderState({depthNear:0.2})`);
     for (const name of ['scene', 'device']) {
       if (name === 'device') await run('t.reuse=true');
-      await checkPick(name);
+      await checkPick(name, quad);
       assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), frozen, 'picks use the unchanged submission');
-      assert(await run(`return Math.abs(t.pose[12]-0.02)<1e-6 && t.stable() &&
+      assert(await run(`return Math.abs(t.pose[12]-0.1)<1e-6 && t.stable() &&
         t.projection[14]!==t.frozenProjection[14] &&
         t.frozenProjection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])`));
     }
     await run('t.draw=true;t.frozenViewer=t.frozenProjection=null;await t.next()');
     assert(await run(`return t.pose.every((v,i)=>v===t.ar.tabletCamera.matrix.elements[i]) &&
       t.projection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])`), 'drawing again updates the submission');
+    if (quad) await checkPick('device');
   };
   await checkFrozenImage();
   await run("t.command({kind:'reset',target:'device'})");
@@ -356,7 +378,7 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   await start(null, true);
   assert(await run('return t.s.inputSources.length===0 && t.ar.controls.deviceTool==="touch"'));
   await run("t.command({kind:'scene-tool',tool:'disabled'})");
-  await checkFrozenImage();
+  await checkFrozenImage(true);
   assert(await run(`return new Promise(resolve => {
     t.s.addEventListener('end', () => resolve(!t.canvas.isConnected && !t.gl.isContextLost() && t.disposed===1));
     t.ar.renderer.getContext().getExtension('WEBGL_lose_context').loseContext();

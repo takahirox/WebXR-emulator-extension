@@ -2,7 +2,7 @@ import {XRFramebuffer, convertWebGLLayerOptions} from '../xr-framebuffer';
 import {compositorOperation, releaseProjection, trackProjection} from '../opaque-framebuffer';
 import {mat4} from 'gl-matrix';
 import {eyeViewport, quadProjection} from '../math/views';
-import {XRSpace, XRRigidTransform, transformMatrix, transformObjects, XRView, XRViewport, viewState, projectionData, geometryAllocation, enumerableMembers, sessionObjects, frameObjects, compatibleContexts, invalidState, unsupported} from './geometry';
+import {XRReferenceSpace, XRSpace, XRRigidTransform, transformMatrix, transformObjects, XRView, XRViewport, viewState, projectionData, geometryAllocation, enumerableMembers, sessionObjects, frameObjects, compatibleContexts, invalidState, unsupported} from './geometry';
 import type {XRSession, XRFrame} from './runtime';
 import type {BaseLayer} from '../../types/polyfill';
 import type {XRLightProbe} from './sensing';
@@ -237,7 +237,7 @@ export class XRWebGLBinding {
     if (init.scaleFactor !== undefined && (!Number.isFinite(init.scaleFactor) || init.scaleFactor <= 0)) throw new TypeError('scaleFactor must be positive.');
     const layer = new XRProjectionLayer(this, {...init, layout: this._session._device.handheld ? 'mono' : 'stereo-left-right'});
     this.initialize(layer);
-    if (this._session._device.handheld) projectionImages.set(layer._color, {writes: trackProjection(this._gl2(), layer._color)});
+    if (this._session._device.handheld) projectionImages.set(layer._color, {writes: trackProjection(this._gl2(), layer._color, layer._width, layer._height)});
     return layer;
   }
   createQuadLayer(init: LayerInit & {space: XRSpace}) {
@@ -320,7 +320,21 @@ export class XRWebGLBinding {
   }
   _compose(frame: XRFrame, layers: readonly XRCompositionLayer[]) {
     const gl = this._gl2();
+    const pose = frame.getViewerPose(this._session._viewer)!;
+    // Resolve the handheld camera before drawing, even for quads underneath
+    // the projection. Recomposition alone does not submit a new color image.
     let submitted: SubmittedView | undefined;
+    if (this._session._device.handheld) for (const layer of layers) {
+      if (layer._destroyed) continue;
+      const image = projectionImages.get(layer._color);
+      if (!image) continue;
+      if (image.writes.dirty || layer._lastClearFrame === frame) {
+        const world = this._session._device.getBasePoseMatrix(this._session._id);
+        image.view = {world, projection: projectionData(pose.views[0])};
+        image.writes.dirty = false;
+      }
+      submitted ??= image.view;
+    }
     webglStorage.get(this._presentation)!.dirty = true;
     this.preserve(() => {
       this.setupProgram(); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._presentation.framebuffer);
@@ -332,7 +346,6 @@ export class XRWebGLBinding {
         for (const cap of [gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE]) gl.disable(cap);
         gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.activeTexture(gl.TEXTURE0); gl.bindSampler(0, null); gl.uniform1i(gl.getUniformLocation(this.program!, 'image'), 0);
-        const pose = frame.getViewerPose(this._session._viewer)!;
         for (const layer of layers) {
           if (layer._destroyed) continue;
           gl.bindTexture(gl.TEXTURE_2D, layer._color);
@@ -341,17 +354,6 @@ export class XRWebGLBinding {
             gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
             let matrix = mat4.create(); let uv = [0, 1];
             if (layer instanceof XRProjectionLayer) {
-              // Recomposition (including quad changes) writes the output every
-              // frame, but only a new color image changes the projection pose.
-              const image = projectionImages.get(layer._color);
-              if (image) {
-                if (image.writes.dirty || layer._lastClearFrame === frame) {
-                  const world = this._session._device.getBasePoseMatrix(this._session._id);
-                  image.view = {world, projection: projectionData(view)};
-                  image.writes.dirty = false;
-                }
-                submitted ??= image.view;
-              }
               gl.disable(gl.CULL_FACE);
               if (view.eye !== 'none') {
                 const left = eyeViewport('left', layer._width, layer._height).width / layer._width;
@@ -361,7 +363,11 @@ export class XRWebGLBinding {
             } else if (layer instanceof XRQuadLayer) {
               gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
               const world = frame._world(layer.space); if (!world) continue;
-              matrix = quadProjection(projectionData(view), view._worldMatrix, world, transformMatrix(layer.transform), layer.width, layer.height);
+              // Viewer spaces already include the live viewer transform, so
+              // cancel it to keep viewer-relative quads attached to the screen.
+              const viewerRelative = layer.space instanceof XRReferenceSpace && layer.space._type === 'viewer';
+              const camera = submitted && !viewerRelative ? submitted.world : view._worldMatrix;
+              matrix = quadProjection(submitted?.projection ?? projectionData(view), camera, world, transformMatrix(layer.transform), layer.width, layer.height);
             }
             gl.uniform2f(gl.getUniformLocation(this.program!, 'alphaOptions'), layer.opacity, layer.blendTextureSourceAlpha ? 1 : 0);
             gl.uniformMatrix4fv(gl.getUniformLocation(this.program!, 'matrix'), false, matrix as Float32Array);

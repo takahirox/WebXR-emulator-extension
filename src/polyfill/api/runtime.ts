@@ -421,6 +421,17 @@ class XRSession extends SessionBase {
     if (!state.layers?.includes(layer)) return;
     this.pendingRenderState = new XRRenderState({...state, layers: state.layers.filter(entry => entry !== layer)});
   }
+  private presentationFor(state: XRRenderState) {
+    return state.baseLayer ?? state.layers?.[0]?._binding._presentation ?? null;
+  }
+  _onLayerLost(layer: XRWebGLLayer) {
+    if (this._mode !== 'immersive-ar' || this.presentationFor(this.pendingRenderState ?? this.renderState) !== layer) return;
+    // Let all loss listeners submit a replacement. A hidden tab may restore
+    // the context before another frame, but the disposed layer stays invalid.
+    setTimeout(() => {
+      if (!this.ended && this.presentationFor(this.pendingRenderState ?? this.renderState) === layer) void this.end();
+    }, 0);
+  }
   requestAnimationFrame(callback: Callback) { if (typeof callback !== 'function') throw new TypeError('Expected callback.'); if (this.ended) return 0; const id = ++this.nextCallback; this.callbacks.set(id, callback); return id; }
   cancelAnimationFrame(id: number) { this.callbacks.delete(id); this.currentCallbacks?.delete(id); }
   async end() {
@@ -516,18 +527,18 @@ class XRSession extends SessionBase {
         inlineVerticalFieldOfView: state.inlineVerticalFieldOfView === null ? null : Math.max(minimumInlineFov, Math.min(maximumInlineFov, state.inlineVerticalFieldOfView)),
       });
       this.pendingRenderState = null;
-      this.presentation = this.renderState.baseLayer ?? this.renderState.layers?.[0]?._binding._presentation ?? null;
+      this.presentation = this.presentationFor(this.renderState);
       if (this.presentation && this.presentation !== previous) { this.presentationChanged = true; this._device.onBaseLayerSet(this._id, this.presentation); }
     }
     if (!this.presentation) {
       this.overlay?.update();
       return;
     }
-    if (this.presentation.context.isContextLost()) {
-      // A replacement submitted in the loss callback has already taken effect.
-      if (this._mode === 'immersive-ar') void this.end();
+    if (this._mode === 'immersive-ar' && !this._webglLayers.has(this.presentation)) {
+      void this.end();
       return;
     }
+    if (this.presentation.context.isContextLost()) return;
     const steps = this._device.onFrameStart(this._id, time, {depthNear: this.renderState.depthNear,
       depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
     if (this.ended) return;

@@ -3,13 +3,13 @@ export interface OpaqueFramebuffer { active: boolean; alive: boolean; dirty: boo
 const owners = new WeakMap<WebGLFramebuffer, OpaqueFramebuffer>();
 // Projection textures are written through ordinary app framebuffers. Track the
 // attachment without giving those framebuffers opaque XR access restrictions.
-type ColorWrites = {dirty: boolean};
+type ColorWrites = {dirty: boolean; width: number; height: number};
 const projections = new WeakMap<GL, Map<WebGLTexture, ColorWrites>>();
 const targets = new WeakMap<WebGLFramebuffer, Map<number, ColorWrites>>();
-export function trackProjection(gl: GL, texture: WebGLTexture) {
+export function trackProjection(gl: GL, texture: WebGLTexture, width: number, height: number) {
   let textures = projections.get(gl);
   if (!textures) projections.set(gl, textures = new Map());
-  const writes = {dirty: false};
+  const writes = {dirty: false, width, height};
   textures.set(texture, writes);
   return writes;
 }
@@ -52,12 +52,33 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     const colors = targets.get(framebuffer);
     if (!colors || !(gl instanceof WebGL2RenderingContext)) return;
     if (name === 'clear' && !(args[0] & gl.COLOR_BUFFER_BIT)) return;
-    if (name === 'blitFramebuffer' && !(args[8] & gl.COLOR_BUFFER_BIT)) return;
+    const blit = name === 'blitFramebuffer';
+    if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3])) return;
+    if (name.startsWith('draw')) {
+      const arrays = name.startsWith('drawArrays');
+      const count = arrays ? args[2] : name === 'drawRangeElements' ? args[3] : args[1];
+      if (count === 0 || (name.includes('Instanced') && args[arrays ? 3 : 4] === 0)) return;
+    }
     for (const [index, target] of colors) {
       if (target.dirty) continue;
       if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
       if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE) continue;
-      if (name !== 'blitFramebuffer' && !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean)) continue;
+      if (!blit && (nativeGetParameter.call(gl, gl.RASTERIZER_DISCARD) || !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean))) continue;
+      // The scissor clips clears and blits as well as draws. An empty
+      // intersection leaves the old pixels and their camera intact.
+      let left = 0, bottom = 0, right = target.width, top = target.height;
+      if (blit) {
+        left = Math.max(left, Math.min(args[4], args[6]));
+        right = Math.min(right, Math.max(args[4], args[6]));
+        bottom = Math.max(bottom, Math.min(args[5], args[7]));
+        top = Math.min(top, Math.max(args[5], args[7]));
+      }
+      if (nativeGetParameter.call(gl, gl.SCISSOR_TEST)) {
+        const [x, y, width, height] = nativeGetParameter.call(gl, gl.SCISSOR_BOX);
+        left = Math.max(left, x); right = Math.min(right, x + width);
+        bottom = Math.max(bottom, y); top = Math.min(top, y + height);
+      }
+      if (left >= right || bottom >= top) continue;
       target.dirty = true;
     }
   };
