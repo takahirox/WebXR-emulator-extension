@@ -89,7 +89,6 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
       const effects = state.diagnostics?.haptics;
       if (effects || !state.mode) clearHaptics(frameId, state.sessionId);
       for (const effect of effects ?? []) updateHaptics(effect, frameId, effect.remaining);
-      if (frameId === 0 && sessions.idleProfile) reconcileProfile?.();
       // Wait for the document's validated profile before sending any legacy
       // transforms. A sibling with a different profile keeps its own defaults.
       const handheld = state.mode ? state.handheld : state.profile?.handheld;

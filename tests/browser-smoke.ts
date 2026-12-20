@@ -955,6 +955,52 @@ try {
   await setSharedStereo(true);
   await changeProfile('Generic Android Phone (ARCore)');
   await settingsTab.close();
+  const delayDiscovery = () => panel.evaluate(() => {
+    // Delay only discovery triggered by iframe startup. The original query
+    // and its replies still go through the installed extension.
+    const send = chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage = ((...args: unknown[]) => {
+      if ((args[0] as {message?: {action: string}})?.message?.action !== 'webxr-session-query') {
+        return Reflect.apply(send, chrome.runtime, args);
+      }
+      chrome.runtime.sendMessage = send;
+      setTimeout(() => Reflect.apply(send, chrome.runtime, args), 600);
+    }) as typeof send;
+  });
+  console.log('Checking the idle Quest profile after a selected Android iframe exits or disappears');
+  await page.evaluate(() => (window as unknown as SmokeWindow).smoke.stop());
+  await idleProfile('Meta Quest 3');
+  for (const exit of ['panel', 'rediscovery']) {
+    const [phone] = await Promise.all([
+      page.waitForEvent('framenavigated', frame => frame.url() === frameURLs[0]),
+      addFrames([frameURLs[0]])
+    ]);
+    await phone.waitForFunction(() => !!(window as unknown as SmokeWindow).smoke);
+    await phone.evaluate(() => (window as unknown as SmokeWindow).smoke.start('immersive-ar'));
+    await eventually(() => panel.evaluate(() =>
+      document.querySelector<HTMLSelectElement>('#deviceSelect')?.value === 'Generic Android Phone (ARCore)' &&
+      document.querySelector('#touchTool')?.matches(':enabled:checked')), Boolean, 'selected Android iframe');
+    if (exit === 'panel') {
+      await panel.evaluate(() => document.querySelector<HTMLButtonElement>('#exitButton')!.click());
+      await phone.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.ended);
+    } else {
+      // A sibling triggers rediscovery. Remove the selected frame before
+      // the query reaches it so the panel must fall back to the top page.
+      await delayDiscovery();
+      await addFrames([frameURLs[0]]);
+      await eventually(() => panel.evaluate(() => document.querySelector('#sessionStatus')?.textContent),
+        text => text === 'Reconnecting…', 'rediscovering the missing phone');
+    }
+    await page.evaluate(() => document.querySelectorAll('iframe').forEach(frame => frame.remove()));
+    await idleProfile('Meta Quest 3');
+    assert(await panel.evaluate(() => document.querySelector('#questModeLabel')!.getClientRects().length &&
+      document.querySelector<HTMLSelectElement>('#questModeSelect')!.value === 'immersive-vr' &&
+      document.querySelector<HTMLElement>('#handheld')!.hidden && document.querySelector('#rightSelectButton')!.matches(':disabled')));
+    assert.deepEqual(await supportedModes(), [true, true, false]);
+    assert.equal(await panel.evaluate(async () =>
+      JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string).deviceKey),
+      'Generic Android Phone (ARCore)', 'restoring Quest preserves the shared Android preference');
+  }
   await page.reload();
   await idleProfile('Generic Android Phone (ARCore)');
   assert.equal(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.synchronousXR), true);
@@ -998,17 +1044,8 @@ try {
     input.focus();
     input.value = '1.234';
     input.dispatchEvent(new Event('input'));
-    // Delay only discovery triggered by iframe startup. The original query
-    // and its replies still go through the installed extension.
-    const send = chrome.runtime.sendMessage;
-    chrome.runtime.sendMessage = ((...args: unknown[]) => {
-      if ((args[0] as {message?: {action: string}})?.message?.action !== 'webxr-session-query') {
-        return Reflect.apply(send, chrome.runtime, args);
-      }
-      chrome.runtime.sendMessage = send;
-      setTimeout(() => Reflect.apply(send, chrome.runtime, args), 600);
-    }) as typeof send;
   });
+  await delayDiscovery();
   const [phoneSibling] = await Promise.all([
     page.waitForEvent('framenavigated', frame => frame.url() === frameURLs[0]),
     addFrames([frameURLs[0]])

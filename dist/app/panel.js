@@ -28640,7 +28640,7 @@ void main() {
 	    const { x, y, z } = new Euler().setFromQuaternion(new Quaternion().fromArray(pose.quaternion));
 	    return [...Array.from(pose.position), x, y, z];
 	}
-	function sessionControls(tabId, setButtons, onSession) {
+	function sessionControls(tabId, setButtons, onProfileChange) {
 	    const frames = element('frameSelect');
 	    const target = element('poseTarget');
 	    const inspector = element('inspector');
@@ -28657,7 +28657,7 @@ void main() {
 	        return input;
 	    });
 	    let draft = false;
-	    let displayedSession = '';
+	    let displayed;
 	    const sessions = new SessionBridge(tabId, update);
 	    function update() {
 	        var _a, _b, _c, _d;
@@ -28676,18 +28676,18 @@ void main() {
 	            return;
 	        }
 	        const ids = sessions.activeFrames;
-	        const identity = live ? sessions.frameId + '/' + sessions.documentId + '/' + live.sessionId : '';
-	        if (identity !== displayedSession) {
+	        const identity = live ? sessions.frameId + '/' + sessions.documentId + '/' + live.sessionId : sessions.idleProfile;
+	        if (identity !== displayed) {
 	            const focused = document.activeElement;
 	            if (focused instanceof HTMLInputElement && axes.includes(focused))
 	                focused.blur();
 	            draft = false;
 	            target.value = 'device';
-	            displayedSession = identity;
-	            if (live) {
+	            displayed = identity;
+	            if (live)
 	                configure(live.handheld, live.mode === 'immersive-ar');
-	                onSession();
-	            }
+	            if (identity)
+	                onProfileChange();
 	        }
 	        const choose = ids.length > 0 && sessions.frameId === undefined;
 	        const options = ids.map(String);
@@ -28876,8 +28876,6 @@ void main() {
 	                clearHaptics(frameId, state.sessionId);
 	            for (const effect of effects !== null && effects !== void 0 ? effects : [])
 	                updateHaptics(effect, frameId, effect.remaining);
-	            if (frameId === 0 && sessions.idleProfile)
-	                reconcileProfile === null || reconcileProfile === void 0 ? void 0 : reconcileProfile();
 	            const handheld = state.mode ? state.handheld : (_b = state.profile) === null || _b === void 0 ? void 0 : _b.handheld;
 	            if (pendingPoses.delete(frameId) && handheld === states.handheld)
 	                notifyPoses(frameId);

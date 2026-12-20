@@ -17,7 +17,7 @@ function components(pose: Pose) {
   return [...Array.from(pose.position), x, y, z];
 }
 
-export function sessionControls(tabId: number, setButtons: (buttons: number) => void, onSession: () => void) {
+export function sessionControls(tabId: number, setButtons: (buttons: number) => void, onProfileChange: () => void) {
   const frames = element<HTMLSelectElement>('frameSelect');
   const target = element<HTMLSelectElement>('poseTarget');
   const inspector = element<HTMLDetailsElement>('inspector');
@@ -34,7 +34,7 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
     return input;
   });
   let draft = false;
-  let displayedSession = '';
+  let displayed: string | SessionBridge['idleProfile'];
   const sessions = new SessionBridge(tabId, update);
 
   function update() {
@@ -54,17 +54,17 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
       return;
     }
     const ids = sessions.activeFrames;
-    const identity = live ? sessions.frameId + '/' + sessions.documentId + '/' + live.sessionId : '';
-    if (identity !== displayedSession) {
+    // A live session keeps its editor across updates. When it disappears,
+    // the top-level idle snapshot may already have arrived during discovery.
+    const identity = live ? sessions.frameId + '/' + sessions.documentId + '/' + live.sessionId : sessions.idleProfile;
+    if (identity !== displayed) {
       const focused = document.activeElement;
       if (focused instanceof HTMLInputElement && axes.includes(focused)) focused.blur();
       draft = false;
       target.value = 'device';
-      displayedSession = identity;
-      if (live) {
-        configure(live.handheld, live.mode === 'immersive-ar');
-        onSession();
-      }
+      displayed = identity;
+      if (live) configure(live.handheld, live.mode === 'immersive-ar');
+      if (identity) onProfileChange();
     }
     const choose = ids.length > 0 && sessions.frameId === undefined;
     const options = ids.map(String);
