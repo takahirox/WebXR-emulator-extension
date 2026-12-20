@@ -85,12 +85,14 @@ export default class HandheldControls {
   }
 
   setView(view: View, tool = this.deviceTool) {
-    if (view === this.view && tool === this.deviceTool) return;
-    this.cancel();
-    this.view = view;
-    this.deviceTool = tool;
-    this.sync();
-    this.ar.domOverlay?.update();
+    if (view !== this.view || tool !== this.deviceTool) {
+      this.cancel();
+      this.view = view;
+      this.deviceTool = tool;
+      this.sync();
+      this.ar.domOverlay?.update();
+    }
+    // The bridge acknowledges even an unchanged command with a fresh state.
     this.ar.onControlsUpdate?.();
   }
 

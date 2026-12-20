@@ -5,6 +5,15 @@ type Size = {width: number; height: number};
 export type SubmittedView = {world: mat4; projection: mat4};
 export interface OpaqueFramebuffer extends Size { active: boolean; alive: boolean; dirty: boolean }
 const owners = new WeakMap<WebGLFramebuffer, OpaqueFramebuffer>();
+const indexedBuffers = new WeakMap<GL, OES_draw_buffers_indexed>();
+
+// The compositor only writes buffer zero. A global colorMask would overwrite
+// the application's independent masks on all other draw buffers.
+export function compositorColorMask(gl: GL, r: boolean, g: boolean, b: boolean, a: boolean) {
+  const indexed = indexedBuffers.get(gl);
+  if (indexed) indexed.colorMaskiOES(0, r, g, b, a);
+  else gl.colorMask(r, g, b, a);
+}
 
 // A single draw may target several projection attachments. Keep its query
 // until every attachment has consumed or superseded the result.
@@ -233,7 +242,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     const blit = name === 'blitFramebuffer';
     if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3])) return;
     const source = blit ? readSize(gl) : undefined;
-    let transfers: ColorWrites[] | undefined;
+    let writes: ColorWrites[] | undefined;
     const draw = name.startsWith('draw') || name.startsWith('multiDraw');
     const triangles = draw &&
       (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
@@ -250,7 +259,12 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
           nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK) return;
       if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
       if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE) continue;
-      if (!blit && (nativeGetParameter.call(gl, gl.RASTERIZER_DISCARD) || !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean))) continue;
+      if (!blit) {
+        if (nativeGetParameter.call(gl, gl.RASTERIZER_DISCARD)) return;
+        const mask = indexedBuffers.has(gl) ? gl.getIndexedParameter(gl.COLOR_WRITEMASK, index) :
+          nativeGetParameter.call(gl, gl.COLOR_WRITEMASK);
+        if (!mask.some(Boolean)) continue;
+      }
       // Only draws use the viewport. The scissor clips all three operations.
       // An empty intersection leaves the old pixels and their camera intact.
       let left = 0, bottom = 0, right = target.width, top = target.height;
@@ -270,9 +284,10 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         bottom = Math.max(bottom, y); top = Math.min(top, y + height);
       }
       if (left >= right || bottom >= top) continue;
-      if (source && samplesSource(args[0], args[2], args[4], args[6], left, right, source.width) &&
-          samplesSource(args[1], args[3], args[5], args[7], bottom, top, source.height)) {
-        (transfers ??= []).push(target);
+      if (name.startsWith('clear') || (source &&
+          samplesSource(args[0], args[2], args[4], args[6], left, right, source.width) &&
+          samplesSource(args[1], args[3], args[5], args[7], bottom, top, source.height))) {
+        (writes ??= []).push(target);
         continue;
       }
       // Never nest an occlusion query inside one owned by the application.
@@ -281,14 +296,13 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         const query = gl.createQuery();
         if (query) coverage = {query, users: 0};
       }
-      if (draw || blit) target.beforeWrite(coverage);
-      else target.dirty = true;
+      target.beforeWrite(coverage);
     }
-    if (transfers) {
-      // A covered blit submits even identical colors, unless WebGL rejects
-      // the transfer. Preserve earlier errors for the application's getError.
+    if (writes) {
+      // Covered clears and blits submit even identical colors, but only when
+      // WebGL accepts the operation. Preserve earlier errors for getError.
       return onSuccess(gl, () => {
-        for (const target of transfers) target.dirty = true;
+        for (const target of writes) target.dirty = true;
       });
     }
     if (coverage) {
@@ -399,6 +413,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     const extension = getExtension.call(this, name);
     if (extension && !patched.has(extension)) {
       patched.add(extension);
+      if (extension.colorMaskiOES) indexedBuffers.set(this, extension);
       for (const key of new Set([...Object.getOwnPropertyNames(extension), ...Object.getOwnPropertyNames(Object.getPrototypeOf(extension))])) {
         const attachment = /^framebufferTexture/.test(key);
         if (!attachment && !/^(drawArrays|drawElements|multiDraw)/.test(key)) continue;

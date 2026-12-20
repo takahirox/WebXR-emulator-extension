@@ -7,6 +7,14 @@ function WebXRPolyfillInjection() {
 })(this, (function () { 'use strict';
 
   const owners = new WeakMap();
+  const indexedBuffers = new WeakMap();
+  function compositorColorMask(gl, r, g, b, a) {
+      const indexed = indexedBuffers.get(gl);
+      if (indexed)
+          indexed.colorMaskiOES(0, r, g, b, a);
+      else
+          gl.colorMask(r, g, b, a);
+  }
   class ColorWrites {
       constructor(gl, texture, width, height) {
           this.gl = gl;
@@ -243,7 +251,7 @@ function WebXRPolyfillInjection() {
           if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3]))
               return;
           const source = blit ? readSize(gl) : undefined;
-          let transfers;
+          let writes;
           const draw = name.startsWith('draw') || name.startsWith('multiDraw');
           const triangles = draw &&
               (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
@@ -265,8 +273,14 @@ function WebXRPolyfillInjection() {
                   continue;
               if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE)
                   continue;
-              if (!blit && (nativeGetParameter.call(gl, gl.RASTERIZER_DISCARD) || !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean)))
-                  continue;
+              if (!blit) {
+                  if (nativeGetParameter.call(gl, gl.RASTERIZER_DISCARD))
+                      return;
+                  const mask = indexedBuffers.has(gl) ? gl.getIndexedParameter(gl.COLOR_WRITEMASK, index) :
+                      nativeGetParameter.call(gl, gl.COLOR_WRITEMASK);
+                  if (!mask.some(Boolean))
+                      continue;
+              }
               let left = 0, bottom = 0, right = target.width, top = target.height;
               if (blit) {
                   left = Math.max(left, Math.min(args[4], args[6]));
@@ -290,9 +304,10 @@ function WebXRPolyfillInjection() {
               }
               if (left >= right || bottom >= top)
                   continue;
-              if (source && samplesSource(args[0], args[2], args[4], args[6], left, right, source.width) &&
-                  samplesSource(args[1], args[3], args[5], args[7], bottom, top, source.height)) {
-                  (transfers !== null && transfers !== void 0 ? transfers : (transfers = [])).push(target);
+              if (name.startsWith('clear') || (source &&
+                  samplesSource(args[0], args[2], args[4], args[6], left, right, source.width) &&
+                  samplesSource(args[1], args[3], args[5], args[7], bottom, top, source.height))) {
+                  (writes !== null && writes !== void 0 ? writes : (writes = [])).push(target);
                   continue;
               }
               if (draw && !coverage && !gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) &&
@@ -301,14 +316,11 @@ function WebXRPolyfillInjection() {
                   if (query)
                       coverage = { query, users: 0 };
               }
-              if (draw || blit)
-                  target.beforeWrite(coverage);
-              else
-                  target.dirty = true;
+              target.beforeWrite(coverage);
           }
-          if (transfers) {
+          if (writes) {
               return onSuccess(gl, () => {
-                  for (const target of transfers)
+                  for (const target of writes)
                       target.dirty = true;
               });
           }
@@ -440,6 +452,8 @@ function WebXRPolyfillInjection() {
           const extension = getExtension.call(this, name);
           if (extension && !patched.has(extension)) {
               patched.add(extension);
+              if (extension.colorMaskiOES)
+                  indexedBuffers.set(this, extension);
               for (const key of new Set([...Object.getOwnPropertyNames(extension), ...Object.getOwnPropertyNames(Object.getPrototypeOf(extension))])) {
                   const attachment = /^framebufferTexture/.test(key);
                   if (!attachment && !/^(drawArrays|drawElements|multiDraw)/.test(key))
@@ -2248,7 +2262,7 @@ function WebXRPolyfillInjection() {
               gl.bindFramebuffer(gl2 ? gl2.DRAW_FRAMEBUFFER : gl.FRAMEBUFFER, draw);
               gl.bindRenderbuffer(gl.RENDERBUFFER, renderbuffer);
               gl.bindTexture(gl.TEXTURE_2D, texture);
-              gl.colorMask(mask[0], mask[1], mask[2], mask[3]);
+              compositorColorMask(gl, mask[0], mask[1], mask[2], mask[3]);
               gl.depthMask(depthMask);
               gl.stencilMaskSeparate(gl.FRONT, front);
               gl.stencilMaskSeparate(gl.BACK, back);
@@ -2373,7 +2387,7 @@ function WebXRPolyfillInjection() {
                   gl.disable(gl.RASTERIZER_DISCARD);
                   gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
               }
-              gl.colorMask(true, true, true, true);
+              compositorColorMask(gl, true, true, true, true);
               gl.depthMask(true);
               gl.stencilMaskSeparate(gl.FRONT, 0xffffffff);
               gl.stencilMaskSeparate(gl.BACK, 0xffffffff);
@@ -2887,7 +2901,7 @@ function WebXRPolyfillInjection() {
               gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
               gl.disable(gl.RASTERIZER_DISCARD);
               gl.disable(gl.SCISSOR_TEST);
-              gl.colorMask(true, true, true, true);
+              compositorColorMask(gl, true, true, true, true);
               gl.depthMask(true);
               gl.clearColor(0, 0, 0, 0);
               gl.clearDepth(1);
@@ -2931,7 +2945,7 @@ function WebXRPolyfillInjection() {
                   gl.disable(gl.DEPTH_TEST);
                   gl.disable(gl.SCISSOR_TEST);
                   gl.disable(gl.CULL_FACE);
-                  gl.colorMask(true, true, true, true);
+                  compositorColorMask(gl, true, true, true, true);
                   for (const cap of [gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE])
                       gl.disable(cap);
                   gl.enable(gl.BLEND);
@@ -3043,7 +3057,7 @@ function WebXRPolyfillInjection() {
               const scissor = saved.get(gl.SCISSOR_BOX);
               gl.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
               const mask = saved.get(gl.COLOR_WRITEMASK);
-              gl.colorMask(mask[0], mask[1], mask[2], mask[3]);
+              compositorColorMask(gl, mask[0], mask[1], mask[2], mask[3]);
               gl.depthMask(saved.get(gl.DEPTH_WRITEMASK));
               const color = saved.get(gl.COLOR_CLEAR_VALUE);
               gl.clearColor(color[0], color[1], color[2], color[3]);
@@ -28317,13 +28331,13 @@ void main() {
       }
       setView(view, tool = this.deviceTool) {
           var _a, _b, _c;
-          if (view === this.view && tool === this.deviceTool)
-              return;
-          this.cancel();
-          this.view = view;
-          this.deviceTool = tool;
-          this.sync();
-          (_a = this.ar.domOverlay) === null || _a === void 0 ? void 0 : _a.update();
+          if (view !== this.view || tool !== this.deviceTool) {
+              this.cancel();
+              this.view = view;
+              this.deviceTool = tool;
+              this.sync();
+              (_a = this.ar.domOverlay) === null || _a === void 0 ? void 0 : _a.update();
+          }
           (_c = (_b = this.ar).onControlsUpdate) === null || _c === void 0 ? void 0 : _c.call(_b);
       }
       setSceneTool(tool) {
