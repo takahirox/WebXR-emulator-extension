@@ -28387,8 +28387,18 @@ void main() {
 	    const { sessionId, mode, handheld } = value;
 	    if (!isIndex(sessionId))
 	        return;
-	    if (mode === null)
-	        return { sessionId, mode };
+	    if (mode === null) {
+	        const profile = value.profile;
+	        if (profile === undefined)
+	            return { sessionId, mode };
+	        if (!record(profile))
+	            return;
+	        const { handheld, mode: configuredMode, stereoEffect } = profile;
+	        if (typeof handheld !== 'boolean' || typeof stereoEffect !== 'boolean' ||
+	            (configuredMode !== 'immersive-ar' && (handheld || configuredMode !== 'immersive-vr')))
+	            return;
+	        return { sessionId, mode, profile: { handheld, mode: configuredMode, stereoEffect } };
+	    }
 	    if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr'))
 	        return;
 	    const raw = value.diagnostics;
@@ -28400,8 +28410,8 @@ void main() {
 	    if (!device)
 	        return;
 	    if (handheld === false) {
-	        const inputs = value.controllers;
-	        if (!Array.isArray(inputs))
+	        const inputs = value.controllers, stereoEffect = value.stereoEffect;
+	        if (!Array.isArray(inputs) || typeof stereoEffect !== 'boolean')
 	            return;
 	        const count = inputs.length;
 	        if (!isIndex(count) || count > 2)
@@ -28413,7 +28423,7 @@ void main() {
 	                return;
 	            controllers.push(pose);
 	        }
-	        return { ...info, sessionId, mode, handheld, device, controllers };
+	        return { ...info, sessionId, mode, handheld, stereoEffect, device, controllers };
 	    }
 	    const { view, deviceTool, sceneTool } = value;
 	    const observer = readPose(value.observer);
@@ -28475,8 +28485,18 @@ void main() {
 	        return [...this.frames].filter(([, frame]) => frame.state.mode).map(([id]) => id);
 	    }
 	    get frameId() { return this.selected; }
+	    get documentId() { var _a; return this.selected === undefined ? undefined : (_a = this.frames.get(this.selected)) === null || _a === void 0 ? void 0 : _a.documentId; }
+	    get rediscovering() { return this.preferred !== undefined; }
+	    get idleProfile() {
+	        var _a;
+	        if (this.rediscovering || this.selected !== undefined)
+	            return;
+	        const top = (_a = this.frames.get(0)) === null || _a === void 0 ? void 0 : _a.state;
+	        return (top === null || top === void 0 ? void 0 : top.mode) === null ? top.profile : undefined;
+	    }
 	    get connected() { return this.frames.size > 0; }
 	    disconnect() {
+	        clearTimeout(this.discoveryTimer);
 	        this.frames.clear();
 	        this.selected = undefined;
 	        this.preferred = undefined;
@@ -28485,11 +28505,20 @@ void main() {
 	    }
 	    refresh() {
 	        var _a;
+	        clearTimeout(this.discoveryTimer);
 	        this.frames.clear();
 	        this.preferred = (_a = this.selected) !== null && _a !== void 0 ? _a : this.preferred;
 	        this.selected = undefined;
 	        this.requestId = bridgeId();
-	        this.changed();
+	        if (this.rediscovering) {
+	            this.discoveryTimer = setTimeout(() => {
+	                this.preferred = undefined;
+	                this.selected = this.activeFrames[0];
+	                this.changed();
+	            }, 1000);
+	        }
+	        else
+	            this.changed();
 	        sendRuntimeMessage({ source: 'panel', message: {
 	                action: 'webxr-session-query', tabId: this.tabId, requestId: this.requestId
 	            } });
@@ -28503,10 +28532,15 @@ void main() {
 	        if (previous && (previous.documentId !== message.documentId || !advances(previous, message)))
 	            return;
 	        this.frames.set(frameId, message);
-	        if (state.mode && ((this.selected === undefined && !(previous === null || previous === void 0 ? void 0 : previous.state.mode)) || this.preferred === frameId))
-	            this.selected = frameId;
-	        if (this.preferred === frameId)
+	        if (this.preferred !== undefined) {
+	            if (this.preferred !== frameId)
+	                return false;
+	            clearTimeout(this.discoveryTimer);
 	            this.preferred = undefined;
+	            this.selected = frameId;
+	        }
+	        else if (state.mode && this.selected === undefined && !(previous === null || previous === void 0 ? void 0 : previous.state.mode))
+	            this.selected = frameId;
 	        const selected = this.selected === frameId;
 	        if (selected && !state.mode)
 	            this.selected = undefined;
@@ -28517,6 +28551,7 @@ void main() {
 	        var _a;
 	        if (!((_a = this.frames.get(frameId)) === null || _a === void 0 ? void 0 : _a.state.mode))
 	            return false;
+	        clearTimeout(this.discoveryTimer);
 	        this.preferred = undefined;
 	        this.selected = frameId;
 	        this.changed();
@@ -28586,11 +28621,16 @@ void main() {
 	    const sessions = new SessionBridge(tabId, update);
 	    function update() {
 	        var _a, _b, _c, _d;
+	        if (sessions.rediscovering)
+	            return;
 	        const live = sessions.current;
 	        const phone = (_a = live === null || live === void 0 ? void 0 : live.handheld) !== null && _a !== void 0 ? _a : false;
 	        const ids = sessions.activeFrames;
-	        const identity = live ? sessions.frameId + '/' + live.sessionId : '';
+	        const identity = live ? sessions.frameId + '/' + sessions.documentId + '/' + live.sessionId : '';
 	        if (identity !== displayedSession) {
+	            const focused = document.activeElement;
+	            if (focused instanceof HTMLInputElement && axes.includes(focused))
+	                focused.blur();
 	            draft = false;
 	            target.value = 'device';
 	            displayedSession = identity;
@@ -28751,6 +28791,7 @@ void main() {
 	}
 	let reconcileProfile;
 	const { sessions, configure } = sessionControls(tabId, syncButtons, () => reconcileProfile === null || reconcileProfile === void 0 ? void 0 : reconcileProfile());
+	const pendingPoses = new Set();
 	const panelPoses = new WeakMap();
 	function rememberPose(node, startup) {
 	    const displayed = { position: node.position.clone(), quaternion: node.quaternion.clone() };
@@ -28758,13 +28799,14 @@ void main() {
 	}
 	chrome.devtools.network.onNavigated.addListener(() => {
 	    clearHaptics();
+	    pendingPoses.clear();
 	    clearRestoredPoses();
 	    sessions.disconnect();
 	    sessions.refresh();
 	});
 	window.addEventListener('pagehide', () => sessions.disconnect());
 	chrome.runtime.onMessage.addListener((envelope, sender) => {
-	    var _a, _b;
+	    var _a, _b, _c;
 	    if (!fromBackground(sender) || (envelope === null || envelope === void 0 ? void 0 : envelope.source) !== 'background')
 	        return;
 	    const message = envelope.message;
@@ -28776,30 +28818,39 @@ void main() {
 	        return;
 	    switch (message.action) {
 	        case 'device-session-state': {
-	            if (!sessions.receive(message))
+	            const selected = sessions.receive(message);
+	            if (selected === undefined || !isIndex(message.frameId))
 	                break;
-	            const session = `${message.frameId}:${message.documentId}:${message.state.sessionId}`;
-	            if (!message.state.mode || session !== restoredSession)
+	            const { frameId, state } = message;
+	            if (frameId === 0 && sessions.idleProfile)
+	                reconcileProfile === null || reconcileProfile === void 0 ? void 0 : reconcileProfile();
+	            const handheld = state.mode ? state.handheld : (_a = state.profile) === null || _a === void 0 ? void 0 : _a.handheld;
+	            if (pendingPoses.delete(frameId) && handheld === states.handheld)
+	                notifyPoses(frameId);
+	            if (!selected)
+	                break;
+	            const session = `${frameId}:${message.documentId}:${state.sessionId}`;
+	            if (!state.mode || session !== restoredSession)
 	                clearRestoredPoses();
-	            if (restoringPanel && message.state.mode) {
+	            if (restoringPanel && state.mode) {
 	                restoredSession = session;
 	                restoreSessionPoses();
 	            }
 	            break;
 	        }
 	        case 'device-haptics':
-	            updateHaptics(message, (_a = message.frameId) !== null && _a !== void 0 ? _a : 0);
+	            updateHaptics(message, (_b = message.frameId) !== null && _b !== void 0 ? _b : 0);
 	            break;
 	        case 'device-enter-immersive':
 	            if (!isIndex(message.frameId))
 	                return;
 	            restoringPanel = false;
-	            notifyPoses(message.frameId);
+	            pendingPoses.add(message.frameId);
 	            break;
 	        case 'webxr-startup':
-	            clearHaptics((_b = message.frameId) !== null && _b !== void 0 ? _b : 0);
-	            if (!sessions.current && isIndex(message.frameId))
-	                notifyPoses(message.frameId);
+	            clearHaptics((_c = message.frameId) !== null && _c !== void 0 ? _c : 0);
+	            if (!sessions.current && !sessions.rediscovering && isIndex(message.frameId))
+	                pendingPoses.add(message.frameId);
 	            sessions.refresh();
 	            break;
 	        case 'device-pose':
@@ -29488,20 +29539,27 @@ void main() {
 	        overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
 	        stereoCheckbox.checked = manager.stereoEffect;
 	        reconcileProfile = () => {
-	            const live = sessions.current;
+	            var _a;
+	            const profile = (_a = sessions.current) !== null && _a !== void 0 ? _a : sessions.idleProfile;
 	            const previousKey = manager.deviceKey;
-	            if (live) {
-	                const formFactor = live.handheld ? 'handheld' : 'headset';
+	            if (profile) {
+	                const formFactor = profile.handheld ? 'handheld' : 'headset';
 	                const key = deviceKeys.find(key => devices[key].formFactor === formFactor);
 	                if (key)
 	                    manager.updateDeviceKey(key);
-	                if (!live.handheld)
-	                    manager.updateQuestMode(live.mode);
+	                if (!profile.handheld)
+	                    manager.updateQuestMode(profile.mode);
+	                if ('stereoEffect' in profile)
+	                    manager.updateStereoEffect(profile.stereoEffect);
 	            }
 	            deviceSelect.value = manager.deviceKey;
 	            questModeSelect.value = manager.questMode;
+	            stereoCheckbox.checked = manager.stereoEffect;
 	            if (!assetGeneration || previousKey !== manager.deviceKey) {
 	                updateAssetNodes(manager.deviceDefinition);
+	            }
+	            else {
+	                configure(manager.deviceDefinition.formFactor === 'handheld', manager.emulationMode === 'immersive-ar');
 	            }
 	        };
 	        reconcileProfile();

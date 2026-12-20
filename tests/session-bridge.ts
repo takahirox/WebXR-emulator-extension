@@ -46,8 +46,18 @@ test('diagnostics copy bounded primitive snapshots and discard page routing clai
   }
 });
 
+test('discovery validates the idle profile and headset stereo setting', () => {
+  const idle = {sessionId: 0, mode: null};
+  const profile = {handheld: true, mode: 'immersive-ar', stereoEffect: false};
+  assert.deepEqual(readState({...idle, profile: {...profile, frameId: 7}}), {...idle, profile});
+  for (const bad of [{handheld: 1}, {mode: 'immersive-vr'}, {stereoEffect: 'true'}]) {
+    assert.equal(readState({...idle, profile: {...profile, ...bad}}), undefined);
+  }
+});
+
 test('headset status snapshots at most two validated controller poses in slot order', () => {
-  const headset = {sessionId: 1, mode: 'immersive-vr', handheld: false, device: pose};
+  const headset = {sessionId: 1, mode: 'immersive-vr', handheld: false, stereoEffect: true, device: pose};
+  assert.equal(readState({...headset, stereoEffect: 1, controllers: []}), undefined);
   const right = {...pose, position: [0.75, 1.5, -1]}, left = {...pose, position: [-0.625, 1.5, -1]};
   const controllers = [right, left];
   controllers[Symbol.iterator] = () => { throw Error('unexpected iterator'); };
@@ -116,6 +126,34 @@ test('panel targets a selected live frame, rejects stale replies and disables co
   panel.disconnect();
   panel.receive(fresh);
   assert(!panel.send(command));
+});
+
+test('rediscovery waits for the selected document and retires a missing frame', t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const displayed: (string | undefined)[] = [];
+  const panel = new SessionBridge(11, () => displayed.push(panel.documentId));
+  function discover() {
+    panel.refresh();
+    const query = messages[messages.length - 1].message;
+    assert(query.action === 'webxr-session-query');
+    return {...status, requestId: query.requestId};
+  }
+  panel.receive(discover());
+  const next = discover();
+  const sibling = {...next, frameId: 5, documentId: bridgeId()};
+  panel.receive(sibling);
+  assert(!panel.send(command));
+  assert.deepEqual(displayed, [undefined, status.documentId]);
+  panel.receive(next);
+  assert.deepEqual(displayed, [undefined, status.documentId, status.documentId]);
+  const missing = discover();
+  panel.receive({...sibling, requestId: missing.requestId});
+  t.mock.timers.tick(1000);
+  assert.equal(panel.documentId, sibling.documentId);
+  discover();
+  t.mock.timers.tick(1000);
+  assert.equal(panel.connected, false);
+  assert.equal(displayed[displayed.length - 1], undefined);
 });
 
 test('stateless router stamps browser identity and restricts panel actions to the packaged sender', async () => {

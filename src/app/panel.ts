@@ -51,6 +51,7 @@ function updateHaptics(message: HapticState, frameId: number) {
 }
 let reconcileProfile: (() => void) | undefined;
 const {sessions, configure} = sessionControls(tabId, syncButtons, () => reconcileProfile?.());
+const pendingPoses = new Set<number>();
 type Transform = Pick<THREE.Object3D, 'position' | 'quaternion'>;
 // A restored node displays one frame's pose. Keep its previous transform for
 // startup handshakes until a legacy edit or reset replaces the shared pose.
@@ -61,6 +62,7 @@ function rememberPose(node: THREE.Object3D, startup?: Transform) {
 }
 chrome.devtools.network.onNavigated.addListener(() => {
   clearHaptics();
+  pendingPoses.clear();
   clearRestoredPoses();
   sessions.disconnect();
   sessions.refresh();
@@ -79,10 +81,18 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
   if (!isDeviceMessage(message) || message.tabId !== tabId) return;
   switch (message.action) {
     case 'device-session-state': {
-      if (!sessions.receive(message)) break;
-      const session = `${message.frameId}:${message.documentId}:${message.state.sessionId}`;
-      if (!message.state.mode || session !== restoredSession) clearRestoredPoses();
-      if (restoringPanel && message.state.mode) {
+      const selected = sessions.receive(message);
+      if (selected === undefined || !isIndex(message.frameId)) break;
+      const {frameId, state} = message;
+      if (frameId === 0 && sessions.idleProfile) reconcileProfile?.();
+      // Wait for the document's validated profile before sending any legacy
+      // transforms. A sibling with a different profile keeps its own defaults.
+      const handheld = state.mode ? state.handheld : state.profile?.handheld;
+      if (pendingPoses.delete(frameId) && handheld === states.handheld) notifyPoses(frameId);
+      if (!selected) break;
+      const session = `${frameId}:${message.documentId}:${state.sessionId}`;
+      if (!state.mode || session !== restoredSession) clearRestoredPoses();
+      if (restoringPanel && state.mode) {
         restoredSession = session;
         restoreSessionPoses();
       }
@@ -95,11 +105,11 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
       if (!isIndex(message.frameId)) return;
       restoringPanel = false;
       // Only the entering frame needs the legacy three-pose handshake.
-      notifyPoses(message.frameId);
+      pendingPoses.add(message.frameId);
       break;
     case 'webxr-startup':
       clearHaptics(message.frameId ?? 0);
-      if (!sessions.current && isIndex(message.frameId)) notifyPoses(message.frameId);
+      if (!sessions.current && !sessions.rediscovering && isIndex(message.frameId)) pendingPoses.add(message.frameId);
       sessions.refresh();
       break;
     case 'device-pose':
@@ -941,18 +951,22 @@ ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
     // Storage is shared across tabs. Reconcile this panel's local selection
     // in either discovery order, without persisting it or reconfiguring the page.
     reconcileProfile = () => {
-      const live = sessions.current;
+      const profile = sessions.current ?? sessions.idleProfile;
       const previousKey = manager.deviceKey;
-      if (live) {
-        const formFactor = live.handheld ? 'handheld' : 'headset';
+      if (profile) {
+        const formFactor = profile.handheld ? 'handheld' : 'headset';
         const key = deviceKeys.find(key => devices[key].formFactor === formFactor);
         if (key) manager.updateDeviceKey(key);
-        if (!live.handheld) manager.updateQuestMode(live.mode);
+        if (!profile.handheld) manager.updateQuestMode(profile.mode);
+        if ('stereoEffect' in profile) manager.updateStereoEffect(profile.stereoEffect);
       }
       deviceSelect.value = manager.deviceKey;
       questModeSelect.value = manager.questMode;
+      stereoCheckbox.checked = manager.stereoEffect;
       if (!assetGeneration || previousKey !== manager.deviceKey) {
         updateAssetNodes(manager.deviceDefinition);
+      } else {
+        configure(manager.deviceDefinition.formFactor === 'handheld', manager.emulationMode === 'immersive-ar');
       }
     };
     reconcileProfile();

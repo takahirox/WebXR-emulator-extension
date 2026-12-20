@@ -8,6 +8,7 @@ export class SessionBridge {
   private requestId?: string;
   private selected?: number;
   private preferred?: number;
+  private discoveryTimer?: ReturnType<typeof setTimeout>;
   private frames = new Map<number, SessionStatus>();
 
   constructor(private tabId: number, private changed = () => {}) {}
@@ -17,9 +18,17 @@ export class SessionBridge {
   }
 
   get frameId() { return this.selected; }
+  get documentId() { return this.selected === undefined ? undefined : this.frames.get(this.selected)?.documentId; }
+  get rediscovering() { return this.preferred !== undefined; }
+  get idleProfile() {
+    if (this.rediscovering || this.selected !== undefined) return;
+    const top = this.frames.get(0)?.state;
+    return top?.mode === null ? top.profile : undefined;
+  }
   get connected() { return this.frames.size > 0; }
 
   disconnect() {
+    clearTimeout(this.discoveryTimer);
     this.frames.clear();
     this.selected = undefined;
     this.preferred = undefined;
@@ -28,11 +37,22 @@ export class SessionBridge {
   }
 
   refresh() {
+    clearTimeout(this.discoveryTimer);
     this.frames.clear();
     this.preferred = this.selected ?? this.preferred;
     this.selected = undefined;
     this.requestId = bridgeId();
-    this.changed();
+    // Retire the old routes immediately, but keep the editor mounted while
+    // the selected frame answers. Other frames can reply in either order.
+    if (this.rediscovering) {
+      // A removed frame may never reply. Fall back to a responding frame
+      // or clear the editor if the inspected document has disconnected.
+      this.discoveryTimer = setTimeout(() => {
+        this.preferred = undefined;
+        this.selected = this.activeFrames[0];
+        this.changed();
+      }, 1000);
+    } else this.changed();
     sendRuntimeMessage({source: 'panel', message: {
       action: 'webxr-session-query', tabId: this.tabId, requestId: this.requestId
     }});
@@ -45,10 +65,12 @@ export class SessionBridge {
     const previous = this.frames.get(frameId);
     if (previous && (previous.documentId !== message.documentId || !advances(previous, message))) return;
     this.frames.set(frameId, message);
-    // Restore a previous selection even if another frame answers first.
-    // Still accept live frames when the old document has disappeared.
-    if (state.mode && ((this.selected === undefined && !previous?.state.mode) || this.preferred === frameId)) this.selected = frameId;
-    if (this.preferred === frameId) this.preferred = undefined;
+    if (this.preferred !== undefined) {
+      if (this.preferred !== frameId) return false;
+      clearTimeout(this.discoveryTimer);
+      this.preferred = undefined;
+      this.selected = frameId;
+    } else if (state.mode && this.selected === undefined && !previous?.state.mode) this.selected = frameId;
     const selected = this.selected === frameId;
     if (selected && !state.mode) this.selected = undefined;
     this.changed();
@@ -58,6 +80,7 @@ export class SessionBridge {
 
   select(frameId: number) {
     if (!this.frames.get(frameId)?.state.mode) return false;
+    clearTimeout(this.discoveryTimer);
     this.preferred = undefined;
     this.selected = frameId;
     this.changed();

@@ -38,11 +38,14 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
   const sessions = new SessionBridge(tabId, update);
 
   function update() {
+    if (sessions.rediscovering) return;
     const live = sessions.current;
     const phone = live?.handheld ?? false;
     const ids = sessions.activeFrames;
-    const identity = live ? sessions.frameId + '/' + live.sessionId : '';
+    const identity = live ? sessions.frameId + '/' + sessions.documentId + '/' + live.sessionId : '';
     if (identity !== displayedSession) {
+      const focused = document.activeElement;
+      if (focused instanceof HTMLInputElement && axes.includes(focused)) focused.blur();
       draft = false;
       target.value = 'device';
       displayedSession = identity;
