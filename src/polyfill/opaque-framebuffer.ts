@@ -4,18 +4,79 @@ export interface OpaqueFramebuffer extends Size { active: boolean; alive: boolea
 const owners = new WeakMap<WebGLFramebuffer, OpaqueFramebuffer>();
 // Projection textures are written through ordinary app framebuffers. Track the
 // attachment without giving those framebuffers opaque XR access restrictions.
-type ColorWrites = Size & {dirty: boolean};
+class ColorWrites {
+  dirty = false;
+  pending = false;
+  private before?: Uint32Array;
+  private after?: Uint32Array;
+  private cached = false;
+  private framebuffer: WebGLFramebuffer | null = null;
+  constructor(private gl: WebGL2RenderingContext, private texture: WebGLTexture,
+              readonly width: number, readonly height: number) {}
+  dispose() { this.gl.deleteFramebuffer(this.framebuffer); }
+
+  // Read the projection itself, independently of the app's read attachment,
+  // pixel pack buffer and row layout. Keep the app's framebuffer untouched.
+  private read(pixels: Uint32Array) {
+    const gl = this.gl;
+    compositorOperation(() => {
+      const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+      const pack = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+      const layout = [gl.PACK_ALIGNMENT, gl.PACK_ROW_LENGTH, gl.PACK_SKIP_PIXELS, gl.PACK_SKIP_ROWS];
+      const saved = layout.map(key => gl.getParameter(key));
+      try {
+        if (!this.framebuffer) {
+          this.framebuffer = gl.createFramebuffer();
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.framebuffer);
+          gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texture, 0);
+        } else gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.framebuffer);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+        for (const key of layout) gl.pixelStorei(key, key === gl.PACK_ALIGNMENT ? 1 : 0);
+        gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(pixels.buffer));
+      } finally {
+        layout.forEach((key, i) => gl.pixelStorei(key, saved[i]));
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pack);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+      }
+    });
+  }
+
+  // A draw can pass the state checks yet produce no fragments. Query results
+  // aren't available in the same task, when composition needs the camera.
+  // Compare once per batch of draws, only until a definite write occurs.
+  beforeDraw() {
+    this.before ??= new Uint32Array(this.width * this.height);
+    if (!this.cached) this.read(this.before);
+    this.pending = true;
+  }
+  consume() {
+    const {dirty, pending} = this;
+    this.dirty = this.pending = false;
+    if (dirty) this.cached = false;
+    if (dirty || !pending) return dirty;
+    this.after ??= new Uint32Array(this.width * this.height);
+    this.read(this.after);
+    // Reuse this readback as the baseline for consecutive draw-only frames.
+    const before = this.before!, after = this.after;
+    this.before = after;
+    this.after = before;
+    this.cached = true;
+    for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) return true;
+    return false;
+  }
+}
 const projections = new WeakMap<GL, Map<WebGLTexture, ColorWrites>>();
-const targets = new WeakMap<WebGLFramebuffer, Map<number, ColorWrites>>();
-export function trackProjection(gl: GL, texture: WebGLTexture, width: number, height: number) {
+const targets = new WeakMap<WebGLFramebuffer, Map<number, WebGLTexture>>();
+export function trackProjection(gl: WebGL2RenderingContext, texture: WebGLTexture, width: number, height: number) {
   let textures = projections.get(gl);
   if (!textures) projections.set(gl, textures = new Map());
-  const writes = {dirty: false, width, height};
+  const writes = new ColorWrites(gl, texture, width, height);
   textures.set(texture, writes);
   return writes;
 }
 export function releaseProjection(gl: GL, texture: WebGLTexture) {
   const textures = projections.get(gl);
+  textures?.get(texture)?.dispose();
   if (textures?.delete(texture) && !textures.size) projections.delete(gl);
 }
 const errors = new WeakMap<GL, Set<number>>();
@@ -82,15 +143,17 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     const blit = name === 'blitFramebuffer';
     if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3])) return;
     const source = blit ? readSize(gl) : undefined;
-    const triangles = (name.startsWith('draw') || name.startsWith('multiDraw')) &&
+    const draw = name.startsWith('draw') || name.startsWith('multiDraw');
+    const triangles = draw &&
       (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
     if (name.startsWith('draw')) {
       const arrays = name.startsWith('drawArrays');
       const count = arrays ? args[2] : name === 'drawRangeElements' ? args[3] : args[1];
       if (count === 0 || (name.includes('Instanced') && args[arrays ? 3 : 4] === 0)) return;
     }
-    for (const [index, target] of colors) {
-      if (target.dirty) continue;
+    for (const [index, texture] of colors) {
+      const target = projections.get(gl)?.get(texture);
+      if (!target || target.dirty || (draw && target.pending)) continue;
       if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
           nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK) return;
       if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
@@ -117,7 +180,8 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
       if (left >= right || bottom >= top) continue;
       if (blit && (!overlapsBlitSource(args[0], args[2], args[4], args[6], left, right, source?.width) ||
                    !overlapsBlitSource(args[1], args[3], args[5], args[7], bottom, top, source?.height))) continue;
-      target.dirty = true;
+      if (draw) target.beforeDraw();
+      else target.dirty = true;
     }
   };
   const wrap = (name: string, guard: (gl: GL, args: any[]) => number | undefined, fallback?: unknown, writes = false) => {
@@ -140,7 +204,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         let colors = targets.get(framebuffer);
         if (target) {
           if (!colors) targets.set(framebuffer, colors = new Map());
-          colors.set(index, target);
+          colors.set(index, args[3]);
         } else colors?.delete(index);
       }
     }, name === 'getFramebufferAttachmentParameter' ? null : undefined);

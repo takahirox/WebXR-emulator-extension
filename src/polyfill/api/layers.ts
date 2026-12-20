@@ -265,6 +265,8 @@ export class XRWebGLBinding {
     this.allocate(layer);
     if (layer._needsClear || (layer._clearOnAccess && layer._lastClearFrame !== frame)) {
       this.clear(layer); layer._needsClear = false; layer._lastClearFrame = frame;
+      const image = projectionImages.get(layer._color);
+      if (image) image.writes.dirty = true;
     }
   }
   private allocate(layer: XRCompositionLayer) {
@@ -328,10 +330,9 @@ export class XRWebGLBinding {
       if (layer._destroyed) continue;
       const image = projectionImages.get(layer._color);
       if (!image) continue;
-      if (image.writes.dirty || layer._lastClearFrame === frame) {
+      if (image.writes.consume()) {
         const world = this._session._device.getBasePoseMatrix(this._session._id);
         image.view = {world, projection: projectionData(pose.views[0])};
-        image.writes.dirty = false;
       }
       // Layers draw back to front. Keep covered images current for reuse,
       // but pick through the frontmost nonzero-opacity submitted projection.
