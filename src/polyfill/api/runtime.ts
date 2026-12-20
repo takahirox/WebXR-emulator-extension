@@ -430,8 +430,15 @@ class XRSession extends SessionBase {
   private presentationFor(state: XRRenderState) {
     return state.baseLayer ?? state.layers?.[0]?._binding._presentation ?? null;
   }
-  _checkPresentationLoss() {
-    if (this._mode !== 'immersive-ar') return;
+  _checkPresentationLoss(checkLayer = true) {
+    if (this.ended || this._mode !== 'immersive-ar') return;
+    // The preview belongs to the session. Replacing an application layer
+    // cannot recover its renderer, even if the loss event was intercepted.
+    if (this._device.arScene?.renderer.getContext().isContextLost()) {
+      void this.end();
+      return;
+    }
+    if (!checkLayer) return;
     const layer = this.presentation ?? this.presentationFor(this.pendingRenderState ?? this.renderState);
     if (layer && this._webglLayers.has(layer) && layer.context.isContextLost()) this._onLayerLost(layer);
   }
@@ -534,11 +541,12 @@ class XRSession extends SessionBase {
   }
   private tick = (time: number) => {
     if (this.ended) return;
+    // Check the previous layer before a pending empty state can hide its loss.
+    this._checkPresentationLoss(!!this.pendingRenderState && !!this.presentation);
+    if (this.ended) return;
     this.frameHandle = this._device.requestAnimationFrame(this.tick);
     if (this.visibility === 'hidden' || this.immersiveSuppressed) return;
     if (this.pendingRenderState) {
-      // Check the previous layer before an empty state can hide its loss.
-      if (this.presentation) this._checkPresentationLoss();
       const previous = this.presentation;
       const state = this.pendingRenderState;
       this.activeRenderState = new XRRenderState({...state,

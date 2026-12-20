@@ -91,6 +91,9 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
   });
   for (const type of ['selectstart', 'select', 'selectend']) s.addEventListener(type, (event: any) => {
     t.identity &&= event.inputSource === source;
+    if (type === 'selectstart' || type === 'selectend') {
+      t[type] = [...event.frame.getPose(source.targetRaySpace, local).transform.matrix];
+    }
     trace.push(type);
   });
   t.released = [];
@@ -444,6 +447,22 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     assert(await run('return t.identity && t.tracked && t.stable()'));
   };
   await checkPick('device');
+  await mouse('down');
+  assert.deepEqual(await trace(), ['added', 'selectstart']);
+  // A zero far plane submits a singular projection. End the held contact
+  // with its last mapped ray, even though the pointer is still down.
+  assert(await run(`t.s.updateRenderState({depthFar:0});await t.next();await t.next();
+    return t.ar.tabletCamera.projectionMatrix.determinant()===0 && !t.s.inputSources.length && !t.ar.pointer.visible`));
+  assert.deepEqual(await trace(), ['selectend', 'removed']);
+  assert.deepEqual(await run('return t.selectend'), await run('return t.selectstart'));
+  await mouse('up');
+  await click(await run('return t.point(0.25,0.25)'));
+  await mouse('down');
+  await run('t.s.updateRenderState({depthFar:1000});await t.next();await t.next()');
+  await mouse('move', await run('return t.point(0.5,0.5)'));
+  await mouse('up');
+  assert.deepEqual(await trace(), [], 'unmappable taps and held pointers cannot replay on recovery');
+  assert(await run('return t.identity && !t.s.inputSources.length && t.stable()'));
   await view('scene');
   await run(`t.command({kind:'pose',target:'observer',pose:{position:[0,1.6,-0.1954],quaternion:[0,0,0,1]}});
     await t.next()`);
@@ -712,11 +731,16 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   assert.equal(await run('return t.gl.getError()'), 0, 'blended foreground');
   assert(await run(`const gl=t.gl, layers=t.s.renderState.layers;
     if (!gl.isTexture(t.image.colorTexture) || !gl.isTexture(t.image.depthStencilTexture)) return false;
+    const stopped=new Promise(resolve=>t.canvas.addEventListener('webglcontextlost',event=>{
+      event.preventDefault();event.stopImmediatePropagation();resolve();
+    },{capture:true,once:true}));
     t.ar.renderer.getContext().getExtension('WEBGL_lose_context').loseContext();
-    await t.ended;
+    await Promise.race([Promise.all([stopped,t.ended]),new Promise((_,reject)=>setTimeout(()=>reject(Error('Missed preview loss')),5000))]);
     return t.ends===1 && !t.canvas.isConnected && !gl.isContextLost() && t.disposed===1 &&
+      !t.s._device.arScene && !t.s._webglLayers.size && !t.s._webglBindings.size &&
       layers.every(layer=>layer._destroyed) && !gl.isTexture(t.image.colorTexture) && !gl.isTexture(t.image.depthStencilTexture)`),
     'stopping end propagation cannot retain composition layers or their textures');
+  assert.deepEqual(await run('return t.released.sort()'), ['app', 'screen', 'target']);
   assert.deepEqual(await run(`const gl=t.gl, pixel=new Uint8Array(4);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);
     gl.clearColor(1,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);

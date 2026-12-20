@@ -15,7 +15,8 @@ import {
   mat4
 } from 'gl-matrix';
 import {applyOffset} from './math/transforms';
-import {eyeViewport, tabletRay, viewerMatrices} from './math/views';
+import {eyeViewport, rayProjection, tabletRay, viewerMatrices} from './math/views';
+import type {SubmittedView} from './opaque-framebuffer';
 import {sampleController, sampleFrame, type PoseSample} from './simulation/frame';
 import {SessionInput} from './simulation/input';
 import ARScene from './ARScene';
@@ -293,17 +294,23 @@ export default class EmulatedXRDevice extends XRDevice {
     }
 
     if (this.handheld) {
+      // Only use the current frame before the first submission. A singular
+      // submitted view cannot map new taps, even during a recovery frame.
+      const view = session.submitted === undefined ?
+        rayProjection(frame.projections.none!.matrix, session.matrices.world) : session.submitted;
+      if (!view) this.cancelScreenContacts(session);
       const {steps, commit} = session.input.sampleContacts();
-      session.commit = commit;
+      session.commit = () => {
+        commit();
+        // Input and animation callbacks can queue more taps before presentation.
+        if (!view) this.cancelScreenContacts(session);
+      };
       const batches: InputStep[] = [];
-      // Both previews show the last submission even if the phone has moved.
-      const world = session.submitted?.world ?? session.matrices.world;
-      const projection = session.submitted?.projection ?? frame.projections.none!.matrix;
-      const inverse = steps.length && mat4.invert(mat4.create(), projection);
       let screen = session.screen;
       for (const {id, x, y, actions, retire, expose, cancelled} of steps) {
-        if (!inverse) continue;
-        const ray = tabletRay(world, inverse, x, y);
+        // Only exposed contacts survive cancellation. Keep their last valid
+        // ray through selectend and retire them via the usual delivery path.
+        const ray = view ? tabletRay(view.world, view.inverse, x, y) : screen!.ray;
         const raw = screen ?? {handedness: 'none', targetRayMode: 'screen',
           profiles: ['generic-touchscreen'], gamepad: null, ray};
         raw.ray = ray;
@@ -341,12 +348,17 @@ export default class EmulatedXRDevice extends XRDevice {
     if (this.handheld) this._hitTest(sessionId, this.hitTestSourcesForTransientInput, this.hitTestResultsForTransientInput);
   }
 
-  presentAR(sessionId: number, submitted: boolean, projectionView?: Session['submitted']) {
+  private cancelScreenContacts(session: Session) {
+    this.arScene?.controls?.cancelTouch();
+    session.input.cancelContacts();
+  }
+
+  presentAR(sessionId: number, submitted: boolean, projectionView?: SubmittedView) {
     const session = this.sessions.get(sessionId);
     if (!session?.ar || session.ended) return;
     const world = projectionView?.world ?? session.matrices.world;
     const projection = projectionView?.projection ?? session.frame?.projections.none?.matrix;
-    if (submitted && projection) session.submitted = {world, projection};
+    if (this.handheld && submitted && projection) session.submitted = rayProjection(projection, world);
     this.arScene?.present(submitted, world, projection);
   }
 
@@ -792,7 +804,7 @@ class Session {
   readonly input = new SessionInput();
   matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1])!;
   frame?: ReturnType<typeof sampleFrame>;
-  submitted?: {world: mat4; projection: mat4};
+  submitted?: ReturnType<typeof rayProjection>;
   controllers: ReturnType<typeof sampleController>[] = [];
   screen?: ScreenInput;
   commit?: () => void;
