@@ -388,7 +388,7 @@ export default class EmulatedXRDevice extends XRDevice {
     }
   }
 
-  endSession(sessionId: number) {
+  endSession(sessionId: number, reason?: 'profile-change') {
     const session = this.sessions.get(sessionId);
     if (!session || session.ended) return;
     session.ended = true;
@@ -411,7 +411,9 @@ export default class EmulatedXRDevice extends XRDevice {
       this.hitTestResultsForTransientInput.clear();
       this.dispatchEvent('@@webxr-polyfill/vr-present-end', sessionId);
       this._notifyLeaveImmersive();
-      this.publishSession();
+      // Keep the idle profile available when another frame takes over. During
+      // a device change, discovery will report the replacement profile instead.
+      this.publishSession(reason !== 'profile-change');
     }
     this.sessions.delete(sessionId);
   }
@@ -598,13 +600,11 @@ export default class EmulatedXRDevice extends XRDevice {
     this.notify('device-session-state', {revision: ++this.sessionRevision, state});
   }
 
-  private publishSession(discovery = false) {
+  private publishSession(includeDetails = false) {
     const session = this.immersiveSession;
     const overlay = {domOverlayPreview: this.domOverlayPreview, domOverlayPreviewFlat: this.domOverlayPreviewFlat};
     if (!session || session.ended) {
-      // A session can end midway through a profile change. Only report idle
-      // configuration in response to discovery, outside that transition.
-      const profile = discovery ? {...overlay, handheld: this.handheld, mode: this.emulationMode,
+      const profile = includeDetails ? {...overlay, handheld: this.handheld, mode: this.emulationMode,
         stereoEffect: this.stereoEffectEnabled} : undefined;
       this.notifySession({mode: null, sessionId: this.lastImmersiveId, profile});
       return;
@@ -624,7 +624,7 @@ export default class EmulatedXRDevice extends XRDevice {
         bits | (Number(pad.buttons[0].pressed) << (2 * slot)) | (Number(pad.buttons[1]?.pressed ?? false) << (2 * slot + 1)), 0)
     };
     if (!this.handheld) {
-      if (discovery) diagnostics.haptics = this.snapshotHaptics(sessionId);
+      if (includeDetails) diagnostics.haptics = this.snapshotHaptics(sessionId);
       this.notifySession({...overlay, sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
         handheld: false, stereoEffect: this.stereoEffectEnabled, device: camera,
         controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose))});
@@ -757,7 +757,7 @@ export default class EmulatedXRDevice extends XRDevice {
 
       // Finish presentation before replacing its views, canvas, and input sources.
       for (const session of this.sessions.values()) {
-        if (session.immersive && !session.ended) this.endSession(session.id);
+        if (session.immersive && !session.ended) this.endSession(session.id, 'profile-change');
       }
       this.modes = config.modes || DEFAULT_MODES;
       this.features = config.features || [];

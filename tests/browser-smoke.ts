@@ -984,12 +984,23 @@ try {
   console.log('Checking the idle Quest profile after a selected Android iframe exits or disappears');
   await page.evaluate(() => (window as unknown as SmokeWindow).smoke.stop());
   await idleProfile('Meta Quest 3');
+  await observeStatuses();
   for (const exit of ['panel', 'rediscovery']) {
     const [phone] = await Promise.all([
       page.waitForEvent('framenavigated', frame => frame.url() === frameURLs[0]),
       addFrames([frameURLs[0]])
     ]);
     await phone.waitForFunction(() => !!(window as unknown as SmokeWindow).smoke);
+    if (exit === 'panel') {
+      // Finish iframe discovery first so it cannot refresh the top profile after VR ends.
+      await eventually(readStatuses, replies => replies.some(({frameId, state}) =>
+        frameId !== 0 && !state.mode && state.profile?.handheld), 'idle Android iframe');
+      await page.evaluate(() => (window as unknown as SmokeWindow).smoke.start('immersive-vr'));
+      await eventually(() => panel.evaluate(() => document.querySelector('#sessionStatus')?.textContent),
+        value => value === 'immersive-vr', 'top-level Quest VR with existing Android iframe');
+      await page.evaluate(() => (window as unknown as SmokeWindow).smoke.stop());
+      await idleProfile('Meta Quest 3');
+    }
     await phone.evaluate(() => (window as unknown as SmokeWindow).smoke.start('immersive-ar'));
     await eventually(() => panel.evaluate(() =>
       document.querySelector<HTMLSelectElement>('#deviceSelect')?.value === 'Generic Android Phone (ARCore)' &&
