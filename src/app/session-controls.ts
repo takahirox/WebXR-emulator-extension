@@ -17,7 +17,7 @@ function components(pose: Pose) {
   return [...Array.from(pose.position), x, y, z];
 }
 
-export function sessionControls(tabId: number, setButtons: (buttons: number) => void) {
+export function sessionControls(tabId: number, setButtons: (buttons: number) => void, onSession: () => void) {
   const frames = element<HTMLSelectElement>('frameSelect');
   const target = element<HTMLSelectElement>('poseTarget');
   const inspector = element<HTMLDetailsElement>('inspector');
@@ -33,20 +33,23 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
     element('axes').append(label);
     return input;
   });
-  let phone = false;
   let draft = false;
   let displayedSession = '';
   const sessions = new SessionBridge(tabId, update);
 
   function update() {
-    const state = sessions.current;
-    const live = state?.handheld === phone ? state : undefined;
+    const live = sessions.current;
+    const phone = live?.handheld ?? false;
     const ids = sessions.activeFrames;
     const identity = live ? sessions.frameId + '/' + live.sessionId : '';
     if (identity !== displayedSession) {
       draft = false;
       target.value = 'device';
       displayedSession = identity;
+      if (live) {
+        configure(live.handheld, live.mode === 'immersive-ar');
+        onSession();
+      }
     }
     const choose = ids.length > 0 && sessions.frameId === undefined;
     const options = ids.map(String);
@@ -56,7 +59,7 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
     }
     frames.value = String(sessions.frameId ?? '');
     element('frameLabel').hidden = !choose && ids.length < 2;
-    element<HTMLButtonElement>('exitButton').disabled = !state;
+    element<HTMLButtonElement>('exitButton').disabled = !live;
     element<HTMLButtonElement>('inspect').disabled = !live;
     element<HTMLFieldSetElement>('trackedInputs').disabled = !live || phone;
     element<HTMLFieldSetElement>('handheld').disabled = !live || !phone;
@@ -67,7 +70,7 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
     const scene = handheld?.view === 'scene';
     const move = handheld?.deviceTool === 'move';
     const description = scene ? 'Scene · ' + handheld.sceneTool : 'Device · ' + (move ? 'Move device' : 'Touch');
-    show('sessionStatus', state ? state.mode + (handheld ? ' · ' + description : '') :
+    show('sessionStatus', live ? live.mode + (handheld ? ' · ' + description : '') :
       choose ? 'Select an active frame' : sessions.connected ? 'No immersive session' : 'Disconnected');
     element('sceneTools').hidden = !scene;
     element<HTMLFieldSetElement>('sceneTools').disabled = !scene;
@@ -140,17 +143,17 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
   element('inspect').onclick = () => sessions.send({kind: 'inspect'});
   inspector.ontoggle = () => { if (inspector.open) sessions.send({kind: 'inspect'}); };
 
-  function configure(handheld: boolean, ar: boolean) {
-    phone = handheld;
+  function configure(phone: boolean, ar: boolean) {
     element('environment').hidden = !ar;
     element('layoutLabel').hidden = !phone;
     element('handheld').hidden = !phone;
+    element('questModeLabel').hidden = phone;
+    element('stereoEffectLabel').hidden = phone;
     element('trackedInputs').hidden = phone;
     element('haptics').hidden = phone;
     target.options[0].text = phone ? 'Phone' : 'Headset';
     target.options[1].hidden = !phone;
     target.options[1].disabled = !phone;
-    update();
   }
   return {sessions, configure};
 }

@@ -144,22 +144,29 @@ try {
     // actual lifecycle state instead of waiting for a new Playwright object.
     await eventually(async () => workerVersions.get(running!.versionId)?.runningStatus, status => status === 'stopped', 'worker stopped');
   }
-  const devtoolsInfo = await eventually(async () => (await getTargets(cdp)).find(target => target.url.startsWith('devtools://') && target.title.includes(`127.0.0.1:${address.port}`)), Boolean, 'DevTools target');
-  const devtools = await attachTarget(cdp, devtoolsInfo!.targetId);
-  attached.push(devtools);
-  await eventually(() => devtools.evaluate(async () => {
-    const modulePath = './ui/legacy/legacy.js';
-    const ui = await import(modulePath) as {InspectorView: {InspectorView: {instance(): {tabbedPane: {tabIds(): string[]}; showPanel(id: string): Promise<unknown>}}}};
-    const inspector = ui.InspectorView.InspectorView.instance();
-    const id = inspector.tabbedPane.tabIds().find(id => id.endsWith('WebXR'));
-    if (!id) return false;
-    await inspector.showPanel(id);
-    return true;
-  }), Boolean, 'registered WebXR DevTools tab');
-  const panelInfo = await eventually(async () => (await getTargets(cdp)).find(target => target.url.endsWith('/src/app/panel.html')), Boolean, 'panel target');
-  const panel = await attachTarget(cdp, panelInfo!.targetId);
-  attached.push(panel);
-  await eventually(() => panel.evaluate(() => document.querySelector('#rightControllerPosition')?.textContent), value => !!value, 'loaded controller assets');
+  async function openPanel(exclude = new Set<string>()) {
+    const targets = async () => (await getTargets(cdp)).filter(target => !exclude.has(target.targetId));
+    const devtoolsInfo = await eventually(async () => (await targets()).find(target =>
+      target.url.startsWith('devtools://') && target.title.includes(new URL(origin).host)), Boolean, 'DevTools target');
+    const devtools = await attachTarget(cdp, devtoolsInfo!.targetId);
+    attached.push(devtools);
+    await eventually(() => devtools.evaluate(async () => {
+      const modulePath = './ui/legacy/legacy.js';
+      const ui = await import(modulePath) as {InspectorView: {InspectorView: {instance(): {tabbedPane: {tabIds(): string[]}; showPanel(id: string): Promise<unknown>}}}};
+      const inspector = ui.InspectorView.InspectorView.instance();
+      const id = inspector.tabbedPane.tabIds().find(id => id.endsWith('WebXR'));
+      if (!id) return false;
+      await inspector.showPanel(id);
+      return true;
+    }), Boolean, 'registered WebXR DevTools tab');
+    const panelInfo = await eventually(async () => (await targets()).find(target =>
+      target.url.endsWith('/src/app/panel.html')), Boolean, 'panel target');
+    const panel = await attachTarget(cdp, panelInfo!.targetId);
+    attached.push(panel);
+    await eventually(() => panel.evaluate(() => document.querySelector('#rightControllerPosition')?.textContent), value => !!value, 'loaded controller assets');
+    return {devtools, panel, panelInfo};
+  }
+  const {devtools, panel, panelInfo} = await openPanel();
   assert.equal(await panel.evaluate(() => (document.querySelector('#deviceSelect') as HTMLSelectElement).value), 'Meta Quest 3');
   assert.deepEqual(await panel.evaluate(() => Array.from((document.querySelector('#deviceSelect') as HTMLSelectElement).options, option => option.text)), ['Meta Quest 3', 'Generic Android Phone (ARCore)']);
   assert.equal(await panel.evaluate(() => document.querySelectorAll('canvas').length), 1);
@@ -177,18 +184,21 @@ try {
   // before the local panel bundle to install the test-only observation hook.
   await panel.command('Runtime.enable', {});
   await panel.command('Log.enable', {});
-  await panel.command('Debugger.enable', {});
-  const {breakpointId} = await panel.command<{breakpointId: string}>('Debugger.setBreakpointByUrl', {
-    url: `${extensionOrigin}/dist/app/panel.js`, lineNumber: 0,
-  });
-  const paused = panel.nextEvent<{callFrames: {callFrameId: string}[]}>('Debugger.paused');
-  await panel.evaluate(() => { location.reload(); });
-  const pause = await paused;
-  await panel.command('Debugger.evaluateOnCallFrame', {callFrameId: pause.callFrames[0].callFrameId,
-    expression: `(${installThreeProbe.toString()})()`});
-  await panel.command('Debugger.removeBreakpoint', {breakpointId});
-  await panel.command('Debugger.resume', {});
-  await panel.command('Debugger.disable', {});
+  async function reloadPanelWith(setup: () => void) {
+    await panel.command('Debugger.enable', {});
+    const {breakpointId} = await panel.command<{breakpointId: string}>('Debugger.setBreakpointByUrl', {
+      url: `${extensionOrigin}/dist/app/panel.js`, lineNumber: 0,
+    });
+    const paused = panel.nextEvent<{callFrames: {callFrameId: string}[]}>('Debugger.paused');
+    await panel.evaluate(() => { location.reload(); });
+    const pause = await paused;
+    await panel.command('Debugger.evaluateOnCallFrame', {callFrameId: pause.callFrames[0].callFrameId,
+      expression: `(${setup.toString()})()`});
+    await panel.command('Debugger.removeBreakpoint', {breakpointId});
+    await panel.command('Debugger.resume', {});
+    await panel.command('Debugger.disable', {});
+  }
+  await reloadPanelWith(installThreeProbe);
   await eventually(() => panel.evaluate(() => ({device: (document.querySelector('#deviceSelect') as HTMLSelectElement | null)?.value, stereo: (document.querySelector('#stereoCheckbox') as HTMLInputElement | null)?.checked, pose: document.querySelector('#rightControllerPosition')?.textContent})), value => value.device === 'Meta Quest 3' && value.stereo === false && !!value.pose, 'restored panel configuration');
   async function supportedModes() {
     return page.evaluate(() => Promise.all((['inline', 'immersive-vr', 'immersive-ar'] as const).map(mode => (window as unknown as SmokeWindow).navigator.xr.isSessionSupported(mode))));
@@ -423,7 +433,29 @@ try {
   });
   const controllerPositions = () => firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.inputPositions);
   const beforeReload = await controllerPositions();
-  await panel.evaluate(() => { location.reload(); });
+  console.log('Checking held Quest buttons when session discovery precedes configuration');
+  const toggleInputs = () => panel.evaluate(() => {
+    document.querySelector<HTMLButtonElement>('#rightSelectButton')!.click();
+    document.querySelector<HTMLButtonElement>('#leftSqueezeButton')!.click();
+  });
+  await toggleInputs();
+  await firstFrame.waitForFunction(() => {
+    const {events} = (window as unknown as SmokeWindow).smoke.state;
+    return events.selectstart && events.squeezestart;
+  });
+  await reloadPanelWith(() => {
+    const fetch = window.fetch;
+    window.fetch = async (...args) => {
+      if (String(args[0]).endsWith('/devices.json')) {
+        await new Promise<void>(resolve => document.addEventListener('load-devices', () => resolve(), {once: true}));
+      }
+      return fetch(...args);
+    };
+  });
+  await eventually(() => panel.evaluate(() => !document.querySelector('#deviceSelect option') &&
+    document.querySelector('#rightSelectButton')?.getAttribute('aria-pressed') === 'true'),
+    Boolean, 'discovered held input before devices.json');
+  await panel.evaluate(() => document.dispatchEvent(new Event('load-devices')));
   await eventually(() => panel.evaluate(() => document.querySelector('#headsetPosition')?.textContent),
     value => value === '0.13 1.60 0.00', 'reopened panel restores the first viewer pose');
   const panelControllers = () => panel.evaluate(() => ['right', 'left'].map(hand => ({
@@ -435,6 +467,15 @@ try {
     right.rotation === '0.20 0.00 0.00' && left.rotation === '-0.30 0.00 0.00',
     'reopened panel restores both controller transforms');
   assert.deepEqual(await controllerPositions(), beforeReload, 'reopening preserves the live controller poses');
+  const feedback = () => panel.evaluate(() => Array.from(document.querySelectorAll('#trackedInputs button'),
+    button => [button.getAttribute('aria-pressed'), button.classList.contains('pressed')]));
+  assert.deepEqual(await feedback(), [['true', true], ['false', false], ['false', false], ['true', true]]);
+  await toggleInputs();
+  await firstFrame.waitForFunction(() => {
+    const {events} = (window as unknown as SmokeWindow).smoke.state;
+    return events.selectend && events.squeezeend;
+  });
+  assert.deepEqual(await feedback(), Array(4).fill(['false', false]));
   await observeStatuses();
   await firstFrame.evaluate(() => { window.dispatchEvent(new CustomEvent('webxr-session-query')); });
   await startFrame(secondFrame);
@@ -801,10 +842,43 @@ try {
   });
   await page.waitForFunction(() => Math.abs((window as unknown as SmokeWindow).smoke.state.viewerPosition[0] - 0.025) < 0.001);
   await eventually(() => panel.evaluate(() => document.querySelector('#leftControllerPosition')?.textContent), value => value === '0.03 1.63 -0.20', 'phone 6DoF transform notification');
-  console.log('Checking session projection on panel reopen');
-  await panel.evaluate(() => { location.reload(); });
+  console.log('Checking panel reopen after a different tab saves Quest during Android AR');
+  const targets = new Set((await getTargets(cdp)).map(target => target.targetId));
+  const settingsTab = await context.newPage();
+  await settingsTab.goto(origin);
+  const settings = await openPanel(targets);
+  const changeProfile = async (key: string) => {
+    await settings.panel.evaluate(key => {
+      const select = document.querySelector<HTMLSelectElement>('#deviceSelect')!;
+      select.value = key;
+      select.dispatchEvent(new Event('change'));
+    }, key);
+    await eventually(() => settings.panel.evaluate(async () =>
+      JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string).deviceKey),
+      value => value === key, 'second tab stores ' + key);
+  };
+  await changeProfile('Meta Quest 3');
+  await page.bringToFront();
+  await panel.evaluate(() => { document.body.dataset.reloading = 'true'; location.reload(); });
+  await eventually(() => panel.evaluate(() => !document.body?.dataset.reloading &&
+    !!document.querySelector('#leftControllerPosition')?.textContent &&
+    document.querySelector('#sessionStatus')?.textContent?.includes('Scene')), Boolean, 'live Android Scene after reload');
+  assert.equal(await panel.evaluate(() => document.querySelector<HTMLSelectElement>('#deviceSelect')!.value),
+    'Generic Android Phone (ARCore)');
+  assert(await panel.evaluate(() => document.querySelector('#sceneView')!.matches(':enabled:checked') &&
+    document.querySelector('#poseX')!.matches(':enabled') && document.querySelector('#inspect')!.matches(':enabled') &&
+    ['haptics', 'trackedInputs', 'questModeLabel', 'stereoEffectLabel'].every(id => document.getElementById(id)!.hidden) &&
+    !!document.querySelector('#environment')!.getClientRects().length));
   await eventually(() => panel.evaluate(() => document.querySelector('#leftControllerPosition')?.textContent),
     value => value === '0.03 1.63 -0.20', 'reopened panel restores the live phone pose');
+  await panel.evaluate(() => document.querySelector<HTMLInputElement>('#deviceView')!.click());
+  await eventually(() => panel.evaluate(() => document.querySelector('#touchTool')!.matches(':enabled:checked')),
+    Boolean, 'reopened Android panel switches to Device Touch');
+  assert.equal(await panel.evaluate(async () =>
+    JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string).deviceKey),
+    'Meta Quest 3', 'session controls preserve the saved profile from the second tab');
+  await changeProfile('Generic Android Phone (ARCore)');
+  await settingsTab.close();
   assert(Math.abs(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0]) - 0.025) < 0.001);
   const ray = await page.evaluate(() => {
     const xrWindow = window as unknown as SmokeWindow;
