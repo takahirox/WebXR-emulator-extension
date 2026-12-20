@@ -334,9 +334,10 @@ export class XRWebGLBinding {
         const world = this._session._device.getBasePoseMatrix(this._session._id);
         image.view = {world, projection: projectionData(pose.views[0])};
       }
-      // Layers draw back to front. Keep covered images current for reuse,
-      // but pick through the frontmost nonzero-opacity submitted projection.
-      if (layer.opacity > 0 && image.view) submitted = image.view;
+      // Only inspect pixels when a blended foreground could displace a
+      // retained camera. A transparent layer still has its own view for reuse.
+      if (layer.opacity > 0 && image.view &&
+          (!submitted || !layer.blendTextureSourceAlpha || image.writes.contributes())) submitted = image.view;
     }
     webglStorage.get(this._presentation)!.dirty = true;
     this.preserve(() => {
