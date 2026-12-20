@@ -10,6 +10,7 @@ class ColorWrites {
   private before?: Uint32Array;
   private after?: Uint32Array;
   private cached = false;
+  private visible?: boolean;
   private framebuffer: WebGLFramebuffer | null = null;
   constructor(private gl: WebGL2RenderingContext, private texture: WebGLTexture,
               readonly width: number, readonly height: number) {}
@@ -41,27 +42,46 @@ class ColorWrites {
     });
   }
 
-  // A draw can pass the state checks yet produce no fragments. Query results
-  // aren't available in the same task, when composition needs the camera.
-  // Compare once per batch of draws, only until a definite write occurs.
-  beforeDraw() {
+  private snapshot() {
     this.before ??= new Uint32Array(this.width * this.height);
-    if (!this.cached) this.read(this.before);
+    if (!this.cached) {
+      this.read(this.before);
+      this.cached = true;
+    }
+    return this.before;
+  }
+
+  // A draw can produce no fragments, and even overlapping blit rectangles
+  // can miss every source sample. Compare once per batch of uncertain writes.
+  beforeWrite() {
+    this.snapshot();
     this.pending = true;
   }
+
+  // With premultiplied source-over blending only transparent black leaves
+  // the underlying projection untouched. Reuse the draw/blit readback.
+  contributes() {
+    return this.visible ??= this.snapshot().some(pixel => pixel !== 0);
+  }
+
   consume() {
     const {dirty, pending} = this;
     this.dirty = this.pending = false;
-    if (dirty) this.cached = false;
+    if (dirty) {
+      this.cached = false;
+      this.visible = undefined;
+    }
     if (dirty || !pending) return dirty;
     this.after ??= new Uint32Array(this.width * this.height);
     this.read(this.after);
-    // Reuse this readback as the baseline for consecutive draw-only frames.
+    // Reuse this readback as the baseline for the next frame.
     const before = this.before!, after = this.after;
     this.before = after;
     this.after = before;
-    this.cached = true;
-    for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) return true;
+    for (let i = 0; i < before.length; i++) if (before[i] !== after[i]) {
+      this.visible = undefined;
+      return true;
+    }
     return false;
   }
 }
@@ -88,20 +108,10 @@ export function compositorOperation<T>(action: () => T): T {
 }
 export function ownFramebuffer(framebuffer: WebGLFramebuffer, owner: OpaqueFramebuffer) { owners.set(framebuffer, owner); }
 
-// Map the clipped destination back through the original blit, including flips.
-// Touching the source boundary alone doesn't transfer any pixels.
-function overlapsBlitSource(src0: number, src1: number, dst0: number, dst1: number,
-                            low: number, high: number, size = Infinity) {
-  const sourceAt = (d: number) => src0 + (d - dst0) * (src1 - src0) / (dst1 - dst0);
-  const a = sourceAt(low), b = sourceAt(high);
-  return Math.max(a, b) > 0 && Math.min(a, b) < size;
-}
-
 export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingContext | typeof WebGL2RenderingContext) {
   const prototype = Context.prototype as unknown as Record<string, (...args: any[]) => any>;
   const nativeGetError = prototype.getError;
   const nativeGetParameter = prototype.getParameter;
-  const nativeAttachment = prototype.getFramebufferAttachmentParameter;
   const queueError = (gl: GL, error: number) => {
     let pending = errors.get(gl);
     if (!pending) errors.set(gl, pending = new Set());
@@ -117,22 +127,6 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
   const binding = (gl: GL, read = false) => nativeGetParameter.call(gl, read && gl instanceof WebGL2RenderingContext ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING);
   const bound = (gl: GL, read = false) => owners.get(binding(gl, read));
   const targetRead = (gl: GL, target: number) => gl instanceof WebGL2RenderingContext && target === gl.READ_FRAMEBUFFER;
-  // WebGL2 doesn't expose texture dimensions through the framebuffer. Remember
-  // storage sizes even if the app allocates its blit source before starting XR.
-  const storage = new WeakMap<WebGLTexture | WebGLRenderbuffer, Size>();
-  const readSize = (gl: WebGL2RenderingContext): Size | undefined => {
-    const framebuffer = binding(gl, true);
-    if (!framebuffer) return {width: gl.drawingBufferWidth, height: gl.drawingBufferHeight};
-    const owner = owners.get(framebuffer);
-    if (owner) return owner;
-    const attachment = nativeGetParameter.call(gl, gl.READ_BUFFER);
-    if (attachment === gl.NONE) return;
-    const object = nativeAttachment.call(gl, gl.READ_FRAMEBUFFER, attachment, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
-    const size = storage.get(object);
-    if (!size || !(object instanceof WebGLTexture)) return size;
-    const level = nativeAttachment.call(gl, gl.READ_FRAMEBUFFER, attachment, gl.FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL);
-    return {width: Math.max(1, size.width >> level), height: Math.max(1, size.height >> level)};
-  };
   const markDraw = (gl: GL, name: string, args: any[]) => {
     const framebuffer = binding(gl);
     const owner = owners.get(framebuffer);
@@ -142,7 +136,6 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     if (name === 'clear' && !(args[0] & gl.COLOR_BUFFER_BIT)) return;
     const blit = name === 'blitFramebuffer';
     if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3])) return;
-    const source = blit ? readSize(gl) : undefined;
     const draw = name.startsWith('draw') || name.startsWith('multiDraw');
     const triangles = draw &&
       (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
@@ -153,7 +146,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     }
     for (const [index, texture] of colors) {
       const target = projections.get(gl)?.get(texture);
-      if (!target || target.dirty || (draw && target.pending)) continue;
+      if (!target || target.dirty || ((draw || blit) && target.pending)) continue;
       if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
           nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK) return;
       if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
@@ -178,9 +171,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         bottom = Math.max(bottom, y); top = Math.min(top, y + height);
       }
       if (left >= right || bottom >= top) continue;
-      if (blit && (!overlapsBlitSource(args[0], args[2], args[4], args[6], left, right, source?.width) ||
-                   !overlapsBlitSource(args[1], args[3], args[5], args[7], bottom, top, source?.height))) continue;
-      if (draw) target.beforeDraw();
+      if (draw || blit) target.beforeWrite();
       else target.dirty = true;
     }
   };
@@ -217,26 +208,13 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     return originalStatus.call(this, target);
   };
   const unavailable = (owner?: OpaqueFramebuffer) => owner && (!owner.active || !owner.alive);
-  for (const name of ['renderbufferStorage', 'renderbufferStorageMultisample', 'texStorage2D']) {
-    wrap(name, (gl, args) => {
-      if (!(gl instanceof WebGL2RenderingContext)) return;
-      const texture = name === 'texStorage2D';
-      if (texture && args[0] !== gl.TEXTURE_2D) return;
-      const object = nativeGetParameter.call(gl, texture ? gl.TEXTURE_BINDING_2D : gl.RENDERBUFFER_BINDING);
-      const index = name === 'renderbufferStorage' ? 2 : 3;
-      if (object) storage.set(object, {width: args[index], height: args[index + 1]});
-      return undefined;
-    });
-  }
   for (const name of ['clear', 'drawArrays', 'drawElements', 'drawRangeElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clearBufferfv', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfi']) {
     wrap(name, gl => unavailable(bound(gl)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
   }
   for (const name of ['readPixels', 'copyTexImage2D', 'copyTexSubImage2D', 'copyTexSubImage3D', 'texImage2D', 'texSubImage2D']) {
     wrap(name, (gl, args) => {
       if (!name.startsWith('tex') && unavailable(bound(gl, true))) return gl.INVALID_FRAMEBUFFER_OPERATION;
-      if (name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0 && gl instanceof WebGL2RenderingContext) {
-        const allocate = name === 'texImage2D' || name === 'copyTexImage2D';
-        if (!allocate && !projections.has(gl)) return;
+      if (projections.has(gl) && name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0 && gl instanceof WebGL2RenderingContext) {
         const texture = nativeGetParameter.call(gl, gl.TEXTURE_BINDING_2D);
         if (!texture) return;
         // The short TexImageSource overloads have no explicit width/height.
@@ -245,7 +223,6 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         const index = name === 'texImage2D' ? 3 : name === 'texSubImage2D' ? 4 : name === 'copyTexImage2D' ? 5 : 6;
         const width = source ? source.videoWidth ?? source.naturalWidth ?? source.displayWidth ?? source.width : args[index];
         const height = source ? source.videoHeight ?? source.naturalHeight ?? source.displayHeight ?? source.height : args[index + 1];
-        if (allocate) storage.set(texture, {width, height});
         const target = projections.get(gl)?.get(texture);
         if (target && width > 0 && height > 0) target.dirty = true;
       }

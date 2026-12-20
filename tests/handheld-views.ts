@@ -138,16 +138,33 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.cullFace(empty ? gl.FRONT_AND_BACK : gl.BACK);
         t.drawTriangle(0, 0);
         gl.disable(gl.CULL_FACE);
-      } else if (operation === 'blitFramebuffer' || operation === 'scissored blit') {
+      } else if (operation.startsWith('blit')) {
         const read = gl.createFramebuffer(), texture = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 2, 2);
+        const array = operation === 'blit array';
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
-        gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        if (array) {
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, texture);
+          gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, 2, 2, 2);
+          gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, texture, 0, 1);
+        } else {
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 2, 2);
+          gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        }
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, read);
-        gl.clearColor(0, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.clearColor(array ? 1 : 0, 0, array ? 0 : 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer);
-        if (operation === 'scissored blit') {
+        if (operation === 'blit single pixel') {
+          // The rectangle intersects the source, but the only sample maps to x=4.
+          gl.blitFramebuffer(0, 0, empty ? 8 : 2, 2, 100, 700, 101, 701, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffer);
+          const pixel = new Uint8Array(4);
+          gl.readPixels(100, 700, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+          t.destination = [...pixel];
+        } else if (array) {
+          const x = empty ? 4 : 0;
+          gl.blitFramebuffer(x, 0, x + 2, 2, 115, 700, 155, 740, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        } else if (operation === 'blit scissored') {
           // The scissor keeps the left half, which maps outside the 2x2 source on the first blit.
           gl.enable(gl.SCISSOR_TEST);
           gl.scissor(115, 700, 40, 40);
@@ -203,6 +220,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
         // Retain a first projection at the initial pose underneath the visible one.
         const first = binding.getViewSubImage(hidden, pose.views[0]);
+        t.hiddenViewer = local.getOffsetReferenceSpace(pose.transform);
         t.hiddenPose = t.pose;
         t.hiddenProjection = t.projection;
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, first.colorTexture, 0);
@@ -331,9 +349,9 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   assert.deepEqual(await trace(), []);
   const initial = await run('return t.pose');
   assert.deepEqual(pattern[5], [0, 255, 0, 255]);
-  const checkPick = async (mode: string, quad = false) => {
+  const checkPick = async (mode: string, marker = [0, 255, 0, 255]) => {
     await view(mode);
-    assert.deepEqual(await run('return (await t.pixels())[5]'), quad ? [0, 0, 255, 255] : [0, 255, 0, 255], mode + ' marker');
+    assert.deepEqual(await run('return (await t.pixels())[5]'), marker, mode + ' marker');
     const point = await run('t.pick=null;return t.point(0.75,0.75)');
     await mouse('move', point);
     const button = mode === 'scene' ? 2 : 0;
@@ -392,7 +410,7 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     }
     for (const name of ['scene', 'device']) {
       if (name === 'device') await run('t.reuse=true');
-      await checkPick(name, quad);
+      await checkPick(name, quad ? [0, 0, 255, 255] : undefined);
       assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), frozen, 'picks use the unchanged submission');
       assert(await run(`return Math.abs(t.pose[12]-0.1)<1e-6 && t.stable() &&
         t.projection[14]!==t.frozenProjection[14] &&
@@ -506,9 +524,11 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   let marker = [0, 255, 0, 255];
   for (const [operation, x, depthNear, color] of [
     ['texSubImage2D', 0.18, 0.25, [255, 0, 0, 255]],
-    ['scissored blit', -0.02, 0.3, [0, 0, 255, 255]],
+    ['blit scissored', -0.02, 0.3, [0, 0, 255, 255]],
     ['triangle', 0.18, 0.2, [0, 255, 0, 255]],
+    ['blit single pixel', 0.08, 0.25, [0, 255, 0, 255]],
     ['blitFramebuffer', 0.25, 0.3, [0, 0, 255, 255]],
+    ['blit array', 0.15, 0.2, [255, 0, 0, 255]],
   ] as const) {
     await run(`t.freeze=true;await t.next();t.freeze=false;
       t.command({kind:'pose',target:'device',pose:{position:[${x},1.6,-0.2],quaternion:[0,0,0,1]}});
@@ -519,10 +539,27 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
       const pixel = await run(`t.s.requestAnimationFrame(()=>t.writeProjection('${operation}',${empty}));return (await t.pixels())[0]`);
       assert.equal(await run('return t.gl.getError()'), 0, label);
       assert.deepEqual(pixel, marker, label + ' marker');
+      if (operation === 'blit single pixel') {
+        assert.deepEqual(await run('return t.destination'), empty ? [0, 255, 0, 255] : [0, 0, 255, 255], label);
+      }
       if (!empty) await run('t.frozenViewer=t.frozenProjection=null');
       await checkCamera(label, empty);
+      if (operation === 'blit single pixel' || operation === 'blit array') await checkPick('scene');
     }
+    await view('device');
   }
+  // A clear at the new pose exposes the original magenta projection. The
+  // foreground stays at full opacity and only its source alpha changes.
+  await run(`t.s.renderState.layers[1].blendTextureSourceAlpha=true;
+    t.frozenViewer=t.hiddenViewer;t.frozenProjection=t.hiddenProjection;
+    t.pattern=false;t.draw=true;await t.next();t.draw=false`);
+  assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), await run('return t.hiddenPose'));
+  assert.deepEqual(await run('return t.ar.tabletCamera.projectionMatrix.elements'), await run('return t.hiddenProjection'));
+  for (const mode of ['device', 'scene']) await checkPick(mode, [255, 0, 255, 255]);
+  await run(`t.frozenViewer=t.frozenProjection=null;
+    t.s.requestAnimationFrame(()=>t.drawTriangle(0,0));await t.next()`);
+  await checkCamera('visible foreground after transparent clear', false);
+  assert.equal(await run('return t.gl.getError()'), 0, 'blended foreground');
   assert(await run(`return new Promise(resolve => {
     t.s.addEventListener('end', () => resolve(!t.canvas.isConnected && !t.gl.isContextLost() && t.disposed===1));
     t.ar.renderer.getContext().getExtension('WEBGL_lose_context').loseContext();

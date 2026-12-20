@@ -46,19 +46,31 @@ function WebXRPolyfillInjection() {
               }
           });
       }
-      beforeDraw() {
+      snapshot() {
           var _a;
           (_a = this.before) !== null && _a !== void 0 ? _a : (this.before = new Uint32Array(this.width * this.height));
-          if (!this.cached)
+          if (!this.cached) {
               this.read(this.before);
+              this.cached = true;
+          }
+          return this.before;
+      }
+      beforeWrite() {
+          this.snapshot();
           this.pending = true;
+      }
+      contributes() {
+          var _a;
+          return (_a = this.visible) !== null && _a !== void 0 ? _a : (this.visible = this.snapshot().some(pixel => pixel !== 0));
       }
       consume() {
           var _a;
           const { dirty, pending } = this;
           this.dirty = this.pending = false;
-          if (dirty)
+          if (dirty) {
               this.cached = false;
+              this.visible = undefined;
+          }
           if (dirty || !pending)
               return dirty;
           (_a = this.after) !== null && _a !== void 0 ? _a : (this.after = new Uint32Array(this.width * this.height));
@@ -66,10 +78,11 @@ function WebXRPolyfillInjection() {
           const before = this.before, after = this.after;
           this.before = after;
           this.after = before;
-          this.cached = true;
           for (let i = 0; i < before.length; i++)
-              if (before[i] !== after[i])
+              if (before[i] !== after[i]) {
+                  this.visible = undefined;
                   return true;
+              }
           return false;
       }
   }
@@ -102,16 +115,10 @@ function WebXRPolyfillInjection() {
       }
   }
   function ownFramebuffer(framebuffer, owner) { owners.set(framebuffer, owner); }
-  function overlapsBlitSource(src0, src1, dst0, dst1, low, high, size = Infinity) {
-      const sourceAt = (d) => src0 + (d - dst0) * (src1 - src0) / (dst1 - dst0);
-      const a = sourceAt(low), b = sourceAt(high);
-      return Math.max(a, b) > 0 && Math.min(a, b) < size;
-  }
   function installOpaqueFramebufferGuards(Context) {
       const prototype = Context.prototype;
       const nativeGetError = prototype.getError;
       const nativeGetParameter = prototype.getParameter;
-      const nativeAttachment = prototype.getFramebufferAttachmentParameter;
       const queueError = (gl, error) => {
           let pending = errors.get(gl);
           if (!pending)
@@ -136,24 +143,6 @@ function WebXRPolyfillInjection() {
       const binding = (gl, read = false) => nativeGetParameter.call(gl, read && gl instanceof WebGL2RenderingContext ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING);
       const bound = (gl, read = false) => owners.get(binding(gl, read));
       const targetRead = (gl, target) => gl instanceof WebGL2RenderingContext && target === gl.READ_FRAMEBUFFER;
-      const storage = new WeakMap();
-      const readSize = (gl) => {
-          const framebuffer = binding(gl, true);
-          if (!framebuffer)
-              return { width: gl.drawingBufferWidth, height: gl.drawingBufferHeight };
-          const owner = owners.get(framebuffer);
-          if (owner)
-              return owner;
-          const attachment = nativeGetParameter.call(gl, gl.READ_BUFFER);
-          if (attachment === gl.NONE)
-              return;
-          const object = nativeAttachment.call(gl, gl.READ_FRAMEBUFFER, attachment, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
-          const size = storage.get(object);
-          if (!size || !(object instanceof WebGLTexture))
-              return size;
-          const level = nativeAttachment.call(gl, gl.READ_FRAMEBUFFER, attachment, gl.FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL);
-          return { width: Math.max(1, size.width >> level), height: Math.max(1, size.height >> level) };
-      };
       const markDraw = (gl, name, args) => {
           var _a;
           const framebuffer = binding(gl);
@@ -170,7 +159,6 @@ function WebXRPolyfillInjection() {
           const blit = name === 'blitFramebuffer';
           if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3]))
               return;
-          const source = blit ? readSize(gl) : undefined;
           const draw = name.startsWith('draw') || name.startsWith('multiDraw');
           const triangles = draw &&
               (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
@@ -182,7 +170,7 @@ function WebXRPolyfillInjection() {
           }
           for (const [index, texture] of colors) {
               const target = (_a = projections.get(gl)) === null || _a === void 0 ? void 0 : _a.get(texture);
-              if (!target || target.dirty || (draw && target.pending))
+              if (!target || target.dirty || ((draw || blit) && target.pending))
                   continue;
               if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
                   nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK)
@@ -216,11 +204,8 @@ function WebXRPolyfillInjection() {
               }
               if (left >= right || bottom >= top)
                   continue;
-              if (blit && (!overlapsBlitSource(args[0], args[2], args[4], args[6], left, right, source === null || source === void 0 ? void 0 : source.width) ||
-                  !overlapsBlitSource(args[1], args[3], args[5], args[7], bottom, top, source === null || source === void 0 ? void 0 : source.height)))
-                  continue;
-              if (draw)
-                  target.beforeDraw();
+              if (draw || blit)
+                  target.beforeWrite();
               else
                   target.dirty = true;
           }
@@ -271,20 +256,6 @@ function WebXRPolyfillInjection() {
           return originalStatus.call(this, target);
       };
       const unavailable = (owner) => owner && (!owner.active || !owner.alive);
-      for (const name of ['renderbufferStorage', 'renderbufferStorageMultisample', 'texStorage2D']) {
-          wrap(name, (gl, args) => {
-              if (!(gl instanceof WebGL2RenderingContext))
-                  return;
-              const texture = name === 'texStorage2D';
-              if (texture && args[0] !== gl.TEXTURE_2D)
-                  return;
-              const object = nativeGetParameter.call(gl, texture ? gl.TEXTURE_BINDING_2D : gl.RENDERBUFFER_BINDING);
-              const index = name === 'renderbufferStorage' ? 2 : 3;
-              if (object)
-                  storage.set(object, { width: args[index], height: args[index + 1] });
-              return undefined;
-          });
-      }
       for (const name of ['clear', 'drawArrays', 'drawElements', 'drawRangeElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clearBufferfv', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfi']) {
           wrap(name, gl => unavailable(bound(gl)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
       }
@@ -293,10 +264,7 @@ function WebXRPolyfillInjection() {
               var _a, _b, _c, _d, _e, _f, _g;
               if (!name.startsWith('tex') && unavailable(bound(gl, true)))
                   return gl.INVALID_FRAMEBUFFER_OPERATION;
-              if (name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0 && gl instanceof WebGL2RenderingContext) {
-                  const allocate = name === 'texImage2D' || name === 'copyTexImage2D';
-                  if (!allocate && !projections.has(gl))
-                      return;
+              if (projections.has(gl) && name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0 && gl instanceof WebGL2RenderingContext) {
                   const texture = nativeGetParameter.call(gl, gl.TEXTURE_BINDING_2D);
                   if (!texture)
                       return;
@@ -305,8 +273,6 @@ function WebXRPolyfillInjection() {
                   const index = name === 'texImage2D' ? 3 : name === 'texSubImage2D' ? 4 : name === 'copyTexImage2D' ? 5 : 6;
                   const width = source ? (_c = (_b = (_a = source.videoWidth) !== null && _a !== void 0 ? _a : source.naturalWidth) !== null && _b !== void 0 ? _b : source.displayWidth) !== null && _c !== void 0 ? _c : source.width : args[index];
                   const height = source ? (_f = (_e = (_d = source.videoHeight) !== null && _d !== void 0 ? _d : source.naturalHeight) !== null && _e !== void 0 ? _e : source.displayHeight) !== null && _f !== void 0 ? _f : source.height : args[index + 1];
-                  if (allocate)
-                      storage.set(texture, { width, height });
                   const target = (_g = projections.get(gl)) === null || _g === void 0 ? void 0 : _g.get(texture);
                   if (target && width > 0 && height > 0)
                       target.dirty = true;
@@ -2789,7 +2755,8 @@ function WebXRPolyfillInjection() {
                       const world = this._session._device.getBasePoseMatrix(this._session._id);
                       image.view = { world, projection: projectionData(pose.views[0]) };
                   }
-                  if (layer.opacity > 0 && image.view)
+                  if (layer.opacity > 0 && image.view &&
+                      (!submitted || !layer.blendTextureSourceAlpha || image.writes.contributes()))
                       submitted = image.view;
               }
           webglStorage.get(this._presentation).dirty = true;
