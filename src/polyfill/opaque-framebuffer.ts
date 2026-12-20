@@ -29,9 +29,36 @@ export function compositorColorMask(gl: GL, r: boolean, g: boolean, b: boolean, 
   else gl.colorMask(r, g, b, a);
 }
 
-// A single draw may target several projection attachments. Keep its query
-// until every attachment has consumed or superseded the result.
+// A draw can contribute to several projection attachments and an app query.
 type Coverage = {query: WebGLQuery; users: number};
+function releaseCoverage(gl: WebGL2RenderingContext, draws: Coverage[]) {
+  for (const draw of draws) if (!--draw.users) gl.deleteQuery(draw.query);
+  draws.length = 0;
+}
+
+// WebGL allows just one active occlusion query. Keep the app's original
+// query as the first segment, measure each projection draw separately and
+// resume on a fresh segment. Only the app sees the OR of all the results.
+const segments = new WeakMap<WebGLQuery, {gl: WebGL2RenderingContext; parts: Coverage[]}>();
+const queryOwners = new WeakMap<WebGLQuery, WebGLQuery>();
+function pauseOcclusion(gl: WebGL2RenderingContext, draw?: Coverage) {
+  for (const target of [gl.ANY_SAMPLES_PASSED, gl.ANY_SAMPLES_PASSED_CONSERVATIVE]) {
+    const app = gl.getQuery(target, gl.CURRENT_QUERY);
+    if (!app) continue;
+    const next = gl.createQuery();
+    if (!next) return null;
+    gl.endQuery(target);
+    let group = segments.get(app);
+    if (!group) segments.set(app, group = {gl, parts: []});
+    if (draw) {
+      draw.users++;
+      group.parts.push(draw);
+    }
+    group.parts.push({query: next, users: 1});
+    queryOwners.set(next, app);
+    return () => gl.beginQuery(target, next);
+  }
+}
 
 // Projection textures are written through ordinary app framebuffers. Track the
 // attachment without giving those framebuffers opaque XR access restrictions.
@@ -47,14 +74,9 @@ class ColorWrites {
   private deferred: {view: SubmittedView; draws: Coverage[]}[] = [];
   constructor(private gl: WebGL2RenderingContext, private texture: WebGLTexture,
               readonly width: number, readonly height: number) {}
-  private release(draws: Coverage[]) {
-    for (const draw of draws) if (!--draw.users) this.gl.deleteQuery(draw.query);
-    draws.length = 0;
-  }
-
   private discardQueries() {
-    this.release(this.draws);
-    for (const frame of this.deferred) this.release(frame.draws);
+    releaseCoverage(this.gl, this.draws);
+    for (const frame of this.deferred) releaseCoverage(this.gl, frame.draws);
     this.deferred.length = 0;
   }
 
@@ -150,7 +172,7 @@ class ColorWrites {
       const frame = this.deferred[0];
       if (!frame.draws.every(({query}) => gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE))) break;
       if (frame.draws.some(({query}) => gl.getQueryParameter(query, gl.QUERY_RESULT))) submitted = frame.view;
-      this.release(frame.draws);
+      releaseCoverage(gl, frame.draws);
       this.deferred.shift();
     }
     if (this.draws.length) {
@@ -177,9 +199,11 @@ export function releaseProjection(gl: GL, texture: WebGLTexture) {
 const errors = new WeakMap<GL, Set<number>>();
 let privileged = 0;
 /** Only packaged compositor operations may bypass the ordinary WebGL guards. */
-export function compositorOperation<T>(action: () => T): T {
+export function compositorOperation<T>(action: () => T, gl?: WebGL2RenderingContext): T {
+  // A query spanning XR frames must not count the compositor's own samples.
+  const resume = gl && projections.has(gl) ? pauseOcclusion(gl) : undefined;
   privileged++;
-  try { return action(); } finally { privileged--; }
+  try { return action(); } finally { privileged--; resume?.(); }
 }
 export function ownFramebuffer(framebuffer: WebGLFramebuffer, owner: OpaqueFramebuffer) { owners.set(framebuffer, owner); }
 
@@ -266,6 +290,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
       if (count === 0 || (name.includes('Instanced') && args[arrays ? 3 : 4] === 0)) return;
     }
     let coverage: Coverage | undefined;
+    let resume: (() => void) | null | undefined;
     for (const [index, texture] of colors) {
       const target = projections.get(gl)?.get(texture);
       if (!target || target.dirty) continue;
@@ -304,11 +329,13 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         (writes ??= []).push(target);
         continue;
       }
-      // Never nest an occlusion query inside one owned by the application.
-      if (draw && !coverage && !gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) &&
-          !gl.getQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, gl.CURRENT_QUERY)) {
+      if (draw && !coverage) {
         const query = gl.createQuery();
-        if (query) coverage = {query, users: 0};
+        if (query) {
+          coverage = {query, users: 0};
+          resume = pauseOcclusion(gl, coverage);
+          if (resume === null) { gl.deleteQuery(query); coverage = undefined; }
+        }
       }
       target.beforeWrite(coverage);
     }
@@ -321,7 +348,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     }
     if (coverage) {
       gl.beginQuery(gl.ANY_SAMPLES_PASSED, coverage.query);
-      return () => gl.endQuery(gl.ANY_SAMPLES_PASSED);
+      return () => { gl.endQuery(gl.ANY_SAMPLES_PASSED); resume?.(); };
     }
   };
   type Finish = (returned: boolean) => void;
@@ -340,6 +367,38 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
       } finally { finish(success); }
     };
   };
+  if (prototype.getQuery) {
+    const {getQuery, getQueryParameter} = prototype;
+    prototype.getQuery = function(this: WebGL2RenderingContext, ...args: any[]) {
+      const current = getQuery.apply(this, args);
+      return queryOwners.get(current) ?? current;
+    };
+    prototype.getQueryParameter = function(this: WebGL2RenderingContext, ...args: any[]) {
+      const [query, pname] = args;
+      const group = segments.get(query);
+      if (!group || group.gl !== this) return getQueryParameter.apply(this, args);
+      const {parts} = group;
+      // The last segment carries native active-query errors and becomes
+      // available after all earlier segments in the same command stream.
+      const last = parts[parts.length - 1].query;
+      const value = getQueryParameter.call(this, last, pname);
+      if (pname !== this.QUERY_RESULT || value !== 0 ||
+          !getQueryParameter.call(this, last, this.QUERY_RESULT_AVAILABLE)) return value;
+      return getQueryParameter.call(this, query, pname) ||
+        Number(parts.some(part => getQueryParameter.call(this, part.query, pname)));
+    };
+    for (const name of ['beginQuery', 'deleteQuery']) {
+      wrap(name, (gl, args) => {
+        const query = args[name === 'beginQuery' ? 1 : 0];
+        const group = segments.get(query);
+        if (group?.gl !== gl) return;
+        return onSuccess(gl, () => {
+          segments.delete(query);
+          releaseCoverage(group.gl, group.parts);
+        });
+      });
+    }
+  }
   for (const name of ['framebufferTexture2D', 'framebufferRenderbuffer', 'framebufferTextureLayer', 'getFramebufferAttachmentParameter']) {
     wrap(name, (gl, args) => {
       const framebuffer = binding(gl, targetRead(gl, args[0]));

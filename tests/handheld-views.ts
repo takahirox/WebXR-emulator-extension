@@ -173,6 +173,27 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.cullFace(empty ? gl.FRONT_AND_BACK : gl.BACK);
         t.drawTriangle(0, 0);
         gl.disable(gl.CULL_FACE);
+      } else if (operation === 'query' || operation === 'mixed query') {
+        const mixed = operation === 'mixed query';
+        const target = mixed ? gl.ANY_SAMPLES_PASSED_CONSERVATIVE : gl.ANY_SAMPLES_PASSED;
+        const query = t.query = gl.createQuery()!;
+        gl.beginQuery(target, query);
+        t.drawTriangle(0, 0, empty ? 'discard' : undefined);
+        t.currentQuery = gl.getQuery(target, gl.CURRENT_QUERY) === query;
+        if (mixed) {
+          // These samples count for the app, but cannot update the projection.
+          gl.colorMask(false, false, false, false);
+          t.drawTriangle(0, 0);
+          gl.colorMask(true, true, true, true);
+        }
+        // Keep the rejected draw's query open through composition.
+        if (!mixed && empty) t.s.requestAnimationFrame(() => gl.endQuery(target));
+        else gl.endQuery(target);
+        if (mixed && !empty) {
+          // Reusing the app query must not overwrite pending draw coverage.
+          gl.beginQuery(target, query);
+          gl.endQuery(target);
+        }
       } else if (operation === 'resolve') {
         const read = gl.createFramebuffer(), color = gl.createRenderbuffer();
         const width = layer.textureWidth, height = layer.textureHeight;
@@ -680,6 +701,8 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     ['green upload', 0.08, 0.3, [0, 255, 0, 255], 'INVALID_VALUE', 'INVALID_ENUM'],
     // Resolve the same full green image at a new pose and projection.
     ['resolve', 0.15, 0.2, [0, 255, 0, 255]],
+    ['query', 0.1, 0.25, [0, 255, 0, 255]],
+    ['mixed query', 0.05, 0.2, [0, 255, 0, 255]],
     ['texSubImage2D', 0.18, 0.25, [255, 0, 0, 255]],
     ['blit scissored', -0.02, 0.3, [0, 0, 255, 255]],
     ['clear after rejected attachment', 0.1, 0.15, [255, 0, 0, 255], 'INVALID_OPERATION'],
@@ -699,6 +722,16 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
       if (!empty) marker = [...color];
       const label = (empty ? 'empty ' : 'successful ') + operation;
       const pixel = await run(`t.s.requestAnimationFrame(()=>t.writeProjection('${operation}',${empty}));return (await t.pixels())[0]`);
+      if (operation === 'query' || operation === 'mixed query') {
+        assert.deepEqual(await run(`const gl=t.gl;
+          await t.next();
+          for(let i=0;i<10 && !gl.getQueryParameter(t.query,gl.QUERY_RESULT_AVAILABLE);i++) await t.next();
+          const available=gl.getQueryParameter(t.query,gl.QUERY_RESULT_AVAILABLE);
+          const result=gl.getQueryParameter(t.query,gl.QUERY_RESULT);
+          gl.deleteQuery(t.query);
+          await t.next();await t.next();
+          return [t.currentQuery,available,!!result]`), [true, true, operation === 'query' ? !empty : empty], label);
+      }
       if (operation === 'indexed clear') {
         assert.deepEqual(await run(`const gl=t.gl;
           const masks=[0,1].map(i=>gl.getIndexedParameter(gl.COLOR_WRITEMASK,i).some(Boolean));
