@@ -108,9 +108,11 @@ async function startViewTest(overlay: 'projected' | 'flat' | null) {
       const group = f.getHitTestResultsForTransientInput(transient)[0];
       if (group?.results.length) {
         t.identity &&= group.inputSource === source;
-        const ray = f.getPose(source.targetRaySpace, viewer).transform.matrix;
-        const hit = group.results[0].getPose(viewer).transform.position;
-        const project = (x: number, y: number, z: number) => [(1 - x / z * t.projection[0]) / 2, (1 + y / z * t.projection[5]) / 2];
+        const space = t.frozenViewer ?? viewer;
+        const projection = t.frozenProjection ?? t.projection;
+        const ray = f.getPose(source.targetRaySpace, space).transform.matrix;
+        const hit = group.results[0].getPose(space).transform.position;
+        const project = (x: number, y: number, z: number) => [(1 - x / z * projection[0]) / 2, (1 + y / z * projection[5]) / 2];
         t.pick = [project(ray[8], ray[9], ray[10]), project(hit.x, hit.y, hit.z), project(ray[12], ray[13], ray[14])];
         const rect = canvas.getBoundingClientRect();
         t.error = Math.max(...t.pick.map(([u, v]: number[]) => {
@@ -121,6 +123,11 @@ async function startViewTest(overlay: 'projected' | 'flat' | null) {
       }
     }
     if (t.draw) {
+      if (t.freeze) {
+        t.frozenViewer = local.getOffsetReferenceSpace(pose.transform);
+        t.frozenProjection = t.projection;
+        t.draw = t.freeze = false;
+      }
       gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       if (t.pattern) {
@@ -206,7 +213,7 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   assert.deepEqual(await trace(), []);
   const initial = await run('return t.pose');
   assert.deepEqual(pattern[5], [0, 255, 0, 255]);
-  for (const mode of ['device', 'scene']) {
+  const checkPick = async (mode: string) => {
     await view(mode);
     assert.deepEqual(await run('return (await t.pixels())[5]'), [0, 255, 0, 255], mode + ' marker');
     const point = await run('t.pick=null;return t.point(0.75,0.75)');
@@ -220,19 +227,33 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     await mouse('up', undefined, button);
     assert.deepEqual(await trace(), complete);
     assert(await run('return t.identity && t.tracked && t.stable()'));
-  }
-  await view('device');
+  };
+  await checkPick('device');
+  await checkPick('scene');
+  await run('t.freeze=true;await t.next()');
   await run("t.command({kind:'pose',target:'device',pose:{position:[0.02,1.6,-0.2],quaternion:[0,0,0,1]}})");
   for (const name of ['scene', 'device']) {
-    await view(name);
-    assert.deepEqual(await run('return (await t.pixels())[5]'), [0, 255, 0, 255]);
+    await checkPick(name);
+    assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), initial, 'picks use the unchanged submission');
     assert(await run('return Math.abs(t.pose[12]-0.02)<1e-6 && t.stable()'));
   }
+  await run('t.draw=true;t.frozenViewer=t.frozenProjection=null');
   await run("t.command({kind:'reset',target:'device'})");
   await view('scene');
+  await run("t.command({kind:'scene-tool',tool:'translate'});await t.next()");
+  await mouse('move', await run('return t.point(0.5,0.5)'));
+  await mouse('down');
+  assert(await run('return t.ar.controls.handles.dragging'), 'pressed translation gizmo');
+  await mouse('down', undefined, 2);
+  await mouse('up');
+  assert(!await run('return t.ar.controls.handles.dragging'), 'primary release ends the drag while right is held');
+  await mouse('up', undefined, 2);
+  await view('device'); await view('scene');
+  assert(await run('return t.ar.controls.observer.enabled'));
+  const observer = await run('return t.ar.camera.quaternion.toArray()');
   await mouse('move', {x: 50, y: 60}); await mouse('down'); await mouse('move', {x: 75, y: 83}); await mouse('up');
   assert.deepEqual(await run('await t.next();return t.pose'), initial);
-  assert(await run('return t.ar.camera.quaternion.w !== 1'));
+  assert.notDeepEqual(await run('return t.ar.camera.quaternion.toArray()'), observer, 'observer navigation resumes');
   await key('v');
   assert.equal(await run('return t.ar.controls.view'), 'device');
   await mouse('move', await run('return t.point(0.5,0.5)')); await mouse('down');
@@ -253,9 +274,31 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   await key('w');
   assert.notDeepEqual(await run('await t.next();return t.pose'), translated);
   assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), submitted, 'unchanged submission retains its pose');
+  for (const cancel of [
+    "t.command({kind:'view',view:'scene'});t.command({kind:'view',view:'device'})",
+    "t.command({kind:'device-tool',tool:'touch'});t.command({kind:'device-tool',tool:'move'})",
+    't.canvas.blur();t.canvas.focus()',
+  ]) {
+    assert(await run(`const press=repeat=>t.canvas.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyW',repeat}));
+      const phone=t.ar.tablet, before=phone.position.clone();
+      press(false);
+      const moved=phone.position.clone();
+      ${cancel};
+      press(true);await t.next();
+      t.canvas.dispatchEvent(new KeyboardEvent('keyup',{code:'KeyW'}));
+      return !before.equals(moved) && phone.position.equals(moved)`), 'repeat after ' + cancel);
+  }
   assert.deepEqual(await trace(), []);
   await key('t'); await key(' ');
   assert.deepEqual(await trace(), complete);
+  // Queue both complete taps before a frame so cancellation must also drop
+  // the second contact before the application sees it.
+  await run(`t.s.addEventListener('selectstart',()=>t.canvas.blur(),{once:true});
+    t.canvas.addEventListener('blur',()=>t.trace.push('blur'),{once:true});
+    for (let i=0;i<2;i++) for (const type of ['keydown','keyup'])
+      t.canvas.dispatchEvent(new KeyboardEvent(type,{code:'Space'}))`);
+  assert.deepEqual(await trace(), ['added', 'selectstart', 'blur', 'selectend', 'removed']);
+  assert(await run('await t.next();return t.identity && !t.trace.length && !t.s.inputSources.length'));
   assert(await run('return t.tracked && t.stable()'));
   await end();
 

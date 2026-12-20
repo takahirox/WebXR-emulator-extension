@@ -3333,9 +3333,9 @@ function WebXRPolyfillInjection() {
       }
       cancelContacts() {
           this.current = undefined;
-          this.contacts = this.contacts.filter(contact => contact.exposed);
           for (const contact of this.contacts)
               contact.end = 'cancel';
+          this.contacts = this.contacts.filter(contact => contact.exposed);
       }
       button(slot, action, pressed) {
           var _a;
@@ -3406,10 +3406,9 @@ function WebXRPolyfillInjection() {
           if (!contact)
               return;
           this.current = undefined;
+          contact.end = cancelled ? 'cancel' : 'complete';
           if (cancelled && !contact.exposed)
               this.contacts.pop();
-          else
-              contact.end = cancelled ? 'cancel' : 'complete';
       }
       sampleContacts() {
           let finished = 0;
@@ -3418,12 +3417,18 @@ function WebXRPolyfillInjection() {
               const actions = [];
               if (!contact.exposed)
                   actions.push({ id, action: 'select', phase: 'start' });
-              contact.exposed = true;
-              if (end) {
+              if (end)
                   actions.push({ id, action: 'select', phase: end });
-                  finished++;
-              }
-              return { id, x, y, actions, retire: Boolean(end) };
+              const cancelled = () => contact.end === 'cancel';
+              const expose = () => {
+                  if (!contact.exposed && cancelled())
+                      return false;
+                  contact.exposed = true;
+                  if (end)
+                      finished++;
+                  return true;
+              };
+              return { id, x, y, actions, retire: Boolean(end), expose, cancelled };
           });
           return { steps, commit: () => { this.contacts.splice(0, finished); } };
       }
@@ -27872,6 +27877,8 @@ void main() {
                   return;
               }
               if (this.gesture.kind === 'scene') {
+                  if (this.handles.dragging && event.button !== 0)
+                      this.handles.pointerUp(null);
                   this.gesture = undefined;
                   return;
               }
@@ -28005,6 +28012,8 @@ void main() {
               return;
           }
           if (gesture.kind === 'scene') {
+              if (this.handles.dragging && !(event.buttons & 1))
+                  this.handles.pointerUp(null);
               if (Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 4)
                   this.clickTime = 0;
               return;
@@ -28058,7 +28067,7 @@ void main() {
               this.observer.enabled = false;
               this.keys.clear();
               this.clickTime = 0;
-              if ((gesture === null || gesture === void 0 ? void 0 : gesture.kind) === 'scene') {
+              if ((gesture === null || gesture === void 0 ? void 0 : gesture.kind) === 'scene' || this.handles.dragging) {
                   this.handles.pointerUp(null);
                   this.handles.connect(this.canvas);
               }
@@ -28112,7 +28121,7 @@ void main() {
               }
           }
           else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE'].includes(code)) {
-              if (!this.keys.has(code)) {
+              if (!event.repeat && !this.keys.has(code)) {
                   this.keys.add(code);
                   this.step(1 / 60);
               }
@@ -31607,7 +31616,7 @@ void main() {
           }
       }
       onFrameStart(sessionId, time, renderState) {
-          var _a, _b;
+          var _a, _b, _c, _d, _e;
           const session = this.sessions.get(sessionId);
           const layer = session.baseLayer;
           if (session.ar)
@@ -31634,21 +31643,30 @@ void main() {
               const { steps, commit } = session.input.sampleContacts();
               session.commit = commit;
               const batches = [];
-              const inverse = steps.length && invert(create$3(), frame.projections.none.matrix);
-              for (const { id, x, y, actions, retire } of steps) {
+              const world = (_c = (_b = session.submitted) === null || _b === void 0 ? void 0 : _b.world) !== null && _c !== void 0 ? _c : session.matrices.world;
+              const projection = (_e = (_d = session.submitted) === null || _d === void 0 ? void 0 : _d.projection) !== null && _e !== void 0 ? _e : frame.projections.none.matrix;
+              const inverse = steps.length && invert(create$3(), projection);
+              let screen = session.screen;
+              for (const { id, x, y, actions, retire, expose, cancelled } of steps) {
                   if (!inverse)
                       continue;
-                  const ray = tabletRay(session.matrices.world, inverse, x, y);
-                  const raw = (_b = session.screen) !== null && _b !== void 0 ? _b : { handedness: 'none', targetRayMode: 'screen',
+                  const ray = tabletRay(world, inverse, x, y);
+                  const raw = screen !== null && screen !== void 0 ? screen : { handedness: 'none', targetRayMode: 'screen',
                       profiles: ['generic-touchscreen'], gamepad: null, ray };
                   raw.ray = ray;
-                  session.screen = retire ? undefined : raw;
-                  batches.push({ sources: [{ id, raw }], actions, retired: [], retireAfterActions: retire ? id : undefined });
+                  screen = retire ? undefined : raw;
+                  batches.push({ sources: [{ id, raw }], actions, retired: [], retireAfterActions: retire ? id : undefined,
+                      cancelled, expose: () => {
+                          if (!expose())
+                              return false;
+                          session.screen = retire ? undefined : raw;
+                          if (retire)
+                              this.arScene.released();
+                          else
+                              this.arScene.touched();
+                          return true;
+                      } });
               }
-              if (session.screen)
-                  this.arScene.touched();
-              else
-                  this.arScene.released();
               return batches;
           }
           session.controllers = this.gamepads.map((gamepad, slot) => {
@@ -31680,7 +31698,10 @@ void main() {
           const session = this.sessions.get(sessionId);
           if (!(session === null || session === void 0 ? void 0 : session.ar) || session.ended)
               return;
-          (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.present(submitted, session.matrices.world, (_c = (_b = session.frame) === null || _b === void 0 ? void 0 : _b.projections.none) === null || _c === void 0 ? void 0 : _c.matrix);
+          const world = session.matrices.world, projection = (_b = (_a = session.frame) === null || _a === void 0 ? void 0 : _a.projections.none) === null || _b === void 0 ? void 0 : _b.matrix;
+          if (submitted && projection)
+              session.submitted = { world, projection };
+          (_c = this.arScene) === null || _c === void 0 ? void 0 : _c.present(submitted, world, projection);
       }
       onFrameEnd(sessionId) {
           var _a;
@@ -33201,6 +33222,9 @@ void main() {
           }
       }
       _XRSession_instances = new WeakSet(), _XRSession_deliverInput = function _XRSession_deliverInput(step, time) {
+          var _a;
+          if (step.expose && !step.expose())
+              return;
           const removed = [], added = [];
           for (const id of step.retired) {
               const source = this.inputWrappers.get(id);
@@ -33228,7 +33252,7 @@ void main() {
               if (this.ended)
                   return;
               const source = this.inputWrappers.get(id);
-              if (phase === 'complete')
+              if (phase === 'complete' && !((_a = step.cancelled) === null || _a === void 0 ? void 0 : _a.call(step)))
                   this.emitInput(action, source, time);
               this.emitInput(action + (phase === 'start' ? 'start' : 'end'), source, time);
           }

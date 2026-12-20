@@ -467,6 +467,7 @@ class XRSession extends SessionBase {
     try { this._emit(new XRInputSourceEvent(type, {frame, inputSource})); } finally { frame._active = false; }
   }
   #deliverInput(step: InputStep, time: number) {
+    if (step.expose && !step.expose()) return;
     const removed: XRInputSource[] = [], added: XRInputSource[] = [];
     for (const id of step.retired) {
       const source = this.inputWrappers.get(id)!;
@@ -492,7 +493,7 @@ class XRSession extends SessionBase {
       const source = this.inputWrappers.get(id)!;
       // A completed action keeps its paired end and identity even if the
       // select/squeeze listener synchronously shuts down this session.
-      if (phase === 'complete') this.emitInput(action, source, time);
+      if (phase === 'complete' && !step.cancelled?.()) this.emitInput(action, source, time);
       this.emitInput(action + (phase === 'start' ? 'start' : 'end'), source, time);
     }
     if (this.ended || step.retireAfterActions === undefined) return;

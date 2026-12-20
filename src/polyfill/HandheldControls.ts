@@ -36,6 +36,8 @@ export default class HandheldControls {
         return;
       }
       if (this.gesture.kind === 'scene') {
+        // Three ignores pointerup for any button except the primary one.
+        if (this.handles.dragging && event.button !== 0) this.handles.pointerUp(null);
         this.gesture = undefined;
         return;
       }
@@ -153,6 +155,9 @@ export default class HandheldControls {
       return;
     }
     if (gesture.kind === 'scene') {
+      // Releasing left while another button is held produces pointermove,
+      // not pointerup. Keep capture until the last button is released.
+      if (this.handles.dragging && !(event.buttons & 1)) this.handles.pointerUp(null);
       if (Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 4) this.clickTime = 0;
       return;
     }
@@ -199,7 +204,7 @@ export default class HandheldControls {
       this.keys.clear();
       this.clickTime = 0;
       // Three adds a move listener on every enabled down, including a miss.
-      if (gesture?.kind === 'scene') {
+      if (gesture?.kind === 'scene' || this.handles.dragging) {
         this.handles.pointerUp(null);
         this.handles.connect(this.canvas);
       }
@@ -240,7 +245,7 @@ export default class HandheldControls {
         if (this.keyboardTouch) this.touch(this.cursor);
       }
     } else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE'].includes(code)) {
-      if (!this.keys.has(code)) {
+      if (!event.repeat && !this.keys.has(code)) {
         this.keys.add(code);
         this.step(1 / 60);
       }

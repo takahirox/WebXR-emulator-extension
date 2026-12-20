@@ -296,18 +296,27 @@ export default class EmulatedXRDevice extends XRDevice {
       const {steps, commit} = session.input.sampleContacts();
       session.commit = commit;
       const batches: InputStep[] = [];
-      const inverse = steps.length && mat4.invert(mat4.create(), frame.projections.none!.matrix);
-      for (const {id, x, y, actions, retire} of steps) {
+      // Both previews show the last submission even if the phone has moved.
+      const world = session.submitted?.world ?? session.matrices.world;
+      const projection = session.submitted?.projection ?? frame.projections.none!.matrix;
+      const inverse = steps.length && mat4.invert(mat4.create(), projection);
+      let screen = session.screen;
+      for (const {id, x, y, actions, retire, expose, cancelled} of steps) {
         if (!inverse) continue;
-        const ray = tabletRay(session.matrices.world, inverse, x, y);
-        const raw = session.screen ?? {handedness: 'none', targetRayMode: 'screen',
+        const ray = tabletRay(world, inverse, x, y);
+        const raw = screen ?? {handedness: 'none', targetRayMode: 'screen',
           profiles: ['generic-touchscreen'], gamepad: null, ray};
         raw.ray = ray;
-        session.screen = retire ? undefined : raw;
-        batches.push({sources: [{id, raw}], actions, retired: [], retireAfterActions: retire ? id : undefined});
+        screen = retire ? undefined : raw;
+        batches.push({sources: [{id, raw}], actions, retired: [], retireAfterActions: retire ? id : undefined,
+          cancelled, expose: () => {
+            if (!expose()) return false;
+            session.screen = retire ? undefined : raw;
+            if (retire) this.arScene!.released();
+            else this.arScene!.touched();
+            return true;
+          }});
       }
-      if (session.screen) this.arScene!.touched();
-      else this.arScene!.released();
       return batches;
     }
 
@@ -335,7 +344,9 @@ export default class EmulatedXRDevice extends XRDevice {
   presentAR(sessionId: number, submitted: boolean) {
     const session = this.sessions.get(sessionId);
     if (!session?.ar || session.ended) return;
-    this.arScene?.present(submitted, session.matrices.world, session.frame?.projections.none?.matrix);
+    const world = session.matrices.world, projection = session.frame?.projections.none?.matrix;
+    if (submitted && projection) session.submitted = {world, projection};
+    this.arScene?.present(submitted, world, projection);
   }
 
   onFrameEnd(sessionId: number) {
@@ -780,6 +791,7 @@ class Session {
   readonly input = new SessionInput();
   matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1])!;
   frame?: ReturnType<typeof sampleFrame>;
+  submitted?: {world: mat4; projection: mat4};
   controllers: ReturnType<typeof sampleController>[] = [];
   screen?: ScreenInput;
   commit?: () => void;

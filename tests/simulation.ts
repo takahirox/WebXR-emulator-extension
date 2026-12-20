@@ -33,10 +33,13 @@ test('tap, movement and release retain each contact and its final coordinates', 
   assert.deepEqual([tap.x, tap.y], [0.25, 0.5]);
   assert.deepEqual(tap.actions.map(a => a.phase), ['start', 'complete']);
   assert.deepEqual(held.actions.map(a => a.phase), ['start']);
+  assert(tap.expose());
+  assert(held.expose());
   input.release(true); // reentrant cancellation after sampling
   frame.commit();
   const next = input.sampleContacts();
   assert.deepEqual(next.steps.map(s => s.actions), [[{id: held.id, action: 'select', phase: 'cancel'}]]);
+  assert(next.steps[0].expose());
   next.commit();
   input.touch(0, 0);
   input.release(true);
@@ -44,10 +47,34 @@ test('tap, movement and release retain each contact and its final coordinates', 
   assert.deepEqual(input.sampleContacts().steps, []);
 });
 
+test('cancelling during selectstart skips unseen contacts and preserves new input for the next frame', () => {
+  const input = new SessionInput();
+  input.touch(0, 0);
+  input.release();
+  input.touch(1, 1);
+  input.release();
+  const frame = input.sampleContacts();
+  const [first, second] = frame.steps;
+  assert(first.expose());
+  input.cancelContacts();
+  input.touch(0.5, 0.5);
+  input.release();
+  assert(first.cancelled());
+  assert(!second.expose());
+  frame.commit();
+  const next = input.sampleContacts();
+  assert.deepEqual(next.steps.map(s => [s.x, s.y]), [[0.5, 0.5]]);
+  assert(next.steps[0].expose());
+  assert(!next.steps[0].cancelled());
+  next.commit();
+  assert.deepEqual(input.sampleContacts().steps, []);
+});
+
 test('hiding cancels a released exposed contact and discards later unsampled taps', () => {
   const input = new SessionInput();
   input.touch(0, 0);
   const first = input.sampleContacts();
+  assert(first.steps[0].expose());
   first.commit();
   input.release();
   input.touch(1, 1);
@@ -60,6 +87,7 @@ test('hiding cancels a released exposed contact and discards later unsampled tap
   const restored = input.sampleContacts();
   assert.deepEqual(restored.steps.map(step => step.actions),
     [[{id: first.steps[0].id, action: 'select', phase: 'cancel'}]]);
+  assert(restored.steps[0].expose());
   restored.commit();
   assert.deepEqual(input.sampleContacts().steps, []);
 });

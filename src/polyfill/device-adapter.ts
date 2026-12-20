@@ -16,6 +16,8 @@ export interface InputStep {
   sources: {id: number; raw: DeviceInput}[];
   retired: number[];
   actions: InputAction[];
+  expose?: () => boolean;
+  cancelled?: () => boolean;
   retireAfterActions?: number;
 }
 export interface ScreenInput extends DeviceInput {
