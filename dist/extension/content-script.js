@@ -123,13 +123,13 @@
                 });
             });
         }
-        storeToStorage() {
-            return new Promise((resolve, reject) => {
-                const storedValue = {};
-                storedValue[this._storageKey] = this.serialize();
-                chrome.storage.local.set(storedValue, () => {
-                    resolve(storedValue);
-                });
+        storePreference(update) {
+            return navigator.locks.request(this._storageKey, async () => {
+                const saved = new ConfigurationManager(this._deviceDefinitions);
+                await saved.loadFromStorage();
+                if (update(saved)) {
+                    await new Promise(resolve => chrome.storage.local.set({ [this._storageKey]: saved.serialize() }, resolve));
+                }
             });
         }
         _validDeviceKey(key) {

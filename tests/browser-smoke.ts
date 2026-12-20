@@ -923,10 +923,10 @@ try {
   await eventually(() => panel.evaluate(() => !document.body?.dataset.reloading), Boolean, 'reload idle panel');
   await idleProfile('Generic Android Phone (ARCore)');
   await checkLocalOverlay();
-  await setSharedOverlay(false);
   console.log('Checking live Quest stereo and cross-tab profile changes on navigation');
   await page.reload();
   await idleProfile('Meta Quest 3');
+  await setSharedOverlay(false);
   await page.evaluate(() => (window as unknown as SmokeWindow).smoke.start('immersive-vr'));
   await page.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.frames > 2);
   await page.evaluate(() => {
@@ -954,7 +954,21 @@ try {
   assert(await page.evaluate(() => !document.body.dataset.reconfigured && !(window as unknown as SmokeWindow).smoke.state.ended));
   await setSharedStereo(true);
   await changeProfile('Generic Android Phone (ARCore)');
-  await settingsTab.close();
+  console.log('Checking Stereo preserves hidden overlay settings and the profile saved by another tab');
+  assert(await panel.evaluate(() => {
+    const preview = document.querySelector<HTMLInputElement>('#domOverlayPreviewCheckbox')!;
+    return preview.checked && !preview.getClientRects().length;
+  }));
+  for (const enabled of [false, true]) {
+    await panel.evaluate(() => document.querySelector<HTMLInputElement>('#stereoCheckbox')!.click());
+    const saved = await eventually(() => panel.evaluate(async () =>
+      JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string)),
+      value => value.stereoEffect === enabled, 'first tab saves Stereo');
+    assert.equal(saved.domOverlayPreview, false);
+    assert.equal(saved.domOverlayPreviewFlat, false);
+    assert.equal(saved.deviceKey, 'Generic Android Phone (ARCore)');
+  }
+  assert.equal(await page.evaluate(() => document.body.dataset.reconfigured), 'webxr-stereo-effect');
   const delayDiscovery = () => panel.evaluate(() => {
     // Delay only discovery triggered by iframe startup. The original query
     // and its replies still go through the installed extension.
@@ -1001,6 +1015,27 @@ try {
       JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string).deviceKey),
       'Generic Android Phone (ARCore)', 'restoring Quest preserves the shared Android preference');
   }
+  console.log('Checking a tab-wide profile change ends iframe VR without restoring the old idle Quest profile');
+  await changeProfile('Meta Quest 3');
+  await settingsTab.close();
+  const [questFrame] = await Promise.all([
+    page.waitForEvent('framenavigated', frame => frame.url() === frameURLs[0]),
+    addFrames([frameURLs[0]])
+  ]);
+  await startFrame(questFrame);
+  await eventually(() => panel.evaluate(() => document.querySelector('#sessionStatus')?.textContent),
+    value => value === 'immersive-vr', 'selected Quest VR iframe');
+  await panel.evaluate(() => {
+    const device = document.querySelector<HTMLSelectElement>('#deviceSelect')!;
+    device.value = 'Generic Android Phone (ARCore)';
+    device.dispatchEvent(new Event('change'));
+  });
+  await questFrame.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.ended);
+  await idleProfile('Generic Android Phone (ARCore)');
+  assert.deepEqual(await supportedModes(), [true, false, true]);
+  await eventually(() => panel.evaluate(async () =>
+    JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string).deviceKey),
+    value => value === 'Generic Android Phone (ARCore)', 'Android saved after iframe VR ended');
   await page.reload();
   await idleProfile('Generic Android Phone (ARCore)');
   assert.equal(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.synchronousXR), true);

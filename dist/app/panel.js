@@ -28273,13 +28273,13 @@ void main() {
 	            });
 	        });
 	    }
-	    storeToStorage() {
-	        return new Promise((resolve, reject) => {
-	            const storedValue = {};
-	            storedValue[this._storageKey] = this.serialize();
-	            chrome.storage.local.set(storedValue, () => {
-	                resolve(storedValue);
-	            });
+	    storePreference(update) {
+	        return navigator.locks.request(this._storageKey, async () => {
+	            const saved = new ConfigurationManager(this._deviceDefinitions);
+	            await saved.loadFromStorage();
+	            if (update(saved)) {
+	                await new Promise(resolve => chrome.storage.local.set({ [this._storageKey]: saved.serialize() }, resolve));
+	            }
 	        });
 	    }
 	    _validDeviceKey(key) {
@@ -29560,32 +29560,28 @@ void main() {
 	        deviceSelect.add(option);
 	    }
 	    stereoCheckbox.checked = manager.defaultStereoEffect;
-	    const onChange = () => {
-	        const deviceKey = deviceSelect.options[deviceSelect.selectedIndex].value;
-	        const stereoEffect = stereoCheckbox.checked;
-	        const deviceKeyIsUpdated = manager.updateDeviceKey(deviceKey);
-	        const stereoEffectIsUpdated = manager.updateStereoEffect(stereoEffect);
-	        const overlayLayoutIsUpdated = manager.updateDOMOverlayPreviewFlat(overlayLayout.value === 'screen');
-	        const overlayIsUpdated = manager.updateDOMOverlayPreview(overlayCheckbox.checked);
-	        const modeIsUpdated = manager.updateQuestMode(questModeSelect.value);
-	        if (deviceKeyIsUpdated || modeIsUpdated || stereoEffectIsUpdated || overlayIsUpdated || overlayLayoutIsUpdated) {
-	            manager.storeToStorage().then(storedValues => {
-	            });
-	        }
-	        if (deviceKeyIsUpdated || modeIsUpdated || overlayIsUpdated || overlayLayoutIsUpdated) {
-	            restoringPanel = false;
-	            notifyDeviceChange(manager.deviceDefinition);
-	            updateAssetNodes(manager.deviceDefinition);
-	        }
-	        if (stereoEffectIsUpdated) {
-	            notifyStereoEffectChange(stereoEffect);
-	        }
-	    };
-	    deviceSelect.addEventListener('change', onChange);
-	    questModeSelect.addEventListener('change', onChange);
-	    stereoCheckbox.addEventListener('change', onChange);
-	    overlayCheckbox.addEventListener('change', onChange);
-	    overlayLayout.addEventListener('change', onChange);
+	    function bind(control, read, update) {
+	        control.addEventListener('change', () => {
+	            const value = read();
+	            if (!update(manager, value))
+	                return;
+	            void manager.storePreference(saved => update(saved, value));
+	            if (control === stereoCheckbox) {
+	                notifyStereoEffectChange(manager.stereoEffect);
+	            }
+	            else {
+	                restoringPanel = false;
+	                notifyDeviceChange(manager.deviceDefinition);
+	                updateAssetNodes(manager.deviceDefinition);
+	            }
+	            sessions.refresh();
+	        });
+	    }
+	    bind(deviceSelect, () => deviceSelect.value, (config, key) => config.updateDeviceKey(key));
+	    bind(questModeSelect, () => questModeSelect.value, (config, mode) => config.updateQuestMode(mode));
+	    bind(stereoCheckbox, () => stereoCheckbox.checked, (config, enabled) => config.updateStereoEffect(enabled));
+	    bind(overlayCheckbox, () => overlayCheckbox.checked, (config, enabled) => config.updateDOMOverlayPreview(enabled));
+	    bind(overlayLayout, () => overlayLayout.value === 'screen', (config, flat) => config.updateDOMOverlayPreviewFlat(flat));
 	    manager.loadFromStorage().then(() => {
 	        reconcileProfile = () => {
 	            var _a;

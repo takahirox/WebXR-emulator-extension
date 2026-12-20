@@ -295,7 +295,11 @@ try {
           } else {
             for (const value of [selected === 'immersive-vr' ? 'immersive-ar' : 'immersive-vr', selected]) {
               await panel.evaluate(value => {const m=document.querySelector('#questModeSelect') as HTMLSelectElement;m.value=value;m.dispatchEvent(new Event('change'));},value);
-              await eventually(() => worker.evaluate(async () => JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string)), config => config.questMode === value, 'saved mode change');
+              // The first preference edit may still be reading shared storage.
+              await eventually(() => worker.evaluate(async () => {
+                const saved = (await chrome.storage.local.get('webxr-extension'))['webxr-extension'];
+                return saved === undefined ? undefined : JSON.parse(saved as string).questMode;
+              }), mode => mode === value, 'saved mode change');
             }
           }
         });
