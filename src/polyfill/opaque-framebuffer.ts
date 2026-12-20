@@ -7,6 +7,20 @@ export interface OpaqueFramebuffer extends Size { active: boolean; alive: boolea
 const owners = new WeakMap<WebGLFramebuffer, OpaqueFramebuffer>();
 const indexedBuffers = new WeakMap<GL, OES_draw_buffers_indexed>();
 
+// Restoration reuses the GL object but disables its extensions. Observe both
+// events in case an earlier listener stops delivery of the loss event.
+function rememberIndexedBuffers(gl: GL, extension: OES_draw_buffers_indexed) {
+  if (indexedBuffers.get(gl) === extension) return;
+  indexedBuffers.set(gl, extension);
+  const forget = () => {
+    gl.canvas.removeEventListener('webglcontextlost', forget, true);
+    gl.canvas.removeEventListener('webglcontextrestored', forget, true);
+    if (indexedBuffers.get(gl) === extension) indexedBuffers.delete(gl);
+  };
+  gl.canvas.addEventListener('webglcontextlost', forget, true);
+  gl.canvas.addEventListener('webglcontextrestored', forget, true);
+}
+
 // The compositor only writes buffer zero. A global colorMask would overwrite
 // the application's independent masks on all other draw buffers.
 export function compositorColorMask(gl: GL, r: boolean, g: boolean, b: boolean, a: boolean) {
@@ -411,9 +425,9 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
   const patched = new WeakSet<object>();
   prototype.getExtension = function(this: GL, name: string) {
     const extension = getExtension.call(this, name);
+    if (extension?.colorMaskiOES) rememberIndexedBuffers(this, extension);
     if (extension && !patched.has(extension)) {
       patched.add(extension);
-      if (extension.colorMaskiOES) indexedBuffers.set(this, extension);
       for (const key of new Set([...Object.getOwnPropertyNames(extension), ...Object.getOwnPropertyNames(Object.getPrototypeOf(extension))])) {
         const attachment = /^framebufferTexture/.test(key);
         if (!attachment && !/^(drawArrays|drawElements|multiDraw)/.test(key)) continue;

@@ -5,11 +5,19 @@ import type {launchFirefox} from './firefox-driver';
 
 // Serialized into the inspected page in both installed-extension runners.
 // Observe the actual final render before the browser discards its back buffer.
-async function startViewTest(overlay: 'projected' | 'flat' | null, projection: boolean) {
+async function startViewTest(overlay: 'projected' | 'flat' | null, projection: boolean, restart?: 'indexed' | 'plain') {
   const w = window as any;
-  const app = document.createElement('canvas');
-  app.width = 127; app.height = 73; document.body.append(app);
+  const app: HTMLCanvasElement = restart ? w.viewTest.app : document.createElement('canvas');
+  if (!restart) { app.width = 127; app.height = 73; document.body.append(app); }
   const gl = app.getContext('webgl2')!;
+  if (restart && gl !== w.viewTest.gl) throw new Error('Restart changed the application context');
+  if (overlay === 'projected' || restart === 'plain') {
+    // Register before layer construction, even ahead of capture listeners.
+    app.addEventListener('webglcontextlost', event => {
+      event.preventDefault();
+      if (overlay) event.stopImmediatePropagation();
+    }, {capture: true, once: true});
+  }
   await gl.makeXRCompatible();
   const root = document.createElement('section');
   const input = document.createElement('input'), checkbox = document.createElement('input');
@@ -135,7 +143,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       gl.useProgram(null);
     };
     const replacement = gl.createTexture();
-    const indexed = gl.getExtension('OES_draw_buffers_indexed') as OES_draw_buffers_indexed | null;
+    const indexed = restart === 'plain' ? null : gl.getExtension('OES_draw_buffers_indexed') as OES_draw_buffers_indexed | null;
     t.indexed = !!indexed;
     t.writeProjection = (operation: string, empty: boolean) => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
@@ -369,8 +377,8 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     const body = 'const __name=x=>x, t=window.viewTest; return (async()=>{' + expr + '})()';
     return firefox ? browser.evaluate(body) : browser.evaluate('(()=>{' + body + '})()');
   };
-  const start = async (overlay: 'projected' | 'flat' | null, projection = false) => {
-    const expr = 'return (' + startViewTest.toString() + ')(' + JSON.stringify(overlay) + ',' + projection + ')';
+  const start = async (overlay: 'projected' | 'flat' | null, projection = false, restart?: 'indexed' | 'plain') => {
+    const expr = 'return (' + startViewTest.toString() + ')(...' + JSON.stringify([overlay, projection, restart]) + ')';
     assert.equal(firefox ? await activate(browser, 'const __name=x=>x;' + expr) : await run(expr), 'scene');
   };
   const mouse = async (action: 'move' | 'down' | 'up', p?: Point, button = 0) => {
@@ -567,6 +575,17 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   assert(await run('return t.tracked && t.stable()'));
   await end();
 
+  const loseAndRestore = async () => {
+    assert.deepEqual(await run(`const loss=t.gl.getExtension('WEBGL_lose_context');
+      loss.loseContext();
+      await Promise.race([t.ended,new Promise((_,reject)=>setTimeout(()=>reject(Error('AR did not end on context loss')),5000))]);
+      const restored=new Promise(resolve=>t.app.addEventListener('webglcontextrestored',resolve,{once:true}));
+      loss.restoreContext();await restored;
+      return [t.ends,t.disposed,t.canvas.isConnected,t.s._device.arScene,t.s._webglLayers.size,t.gl.isContextLost(),
+        t.root.hasAttribute('popover'),t.root.hasAttribute('style')]`), [1,1,false,null,0,false,false,false]);
+    assert.deepEqual(await run('return t.released.sort()'), ['app', 'screen', 'target']);
+    await run('t.root.remove()');
+  };
   for (const layout of ['projected', 'flat'] as const) {
     await start(layout);
     await view('device');
@@ -582,6 +601,28 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
       assert(await run('await t.next();await t.next();return t.scroll.scrollTop>0'));
     }
     assert.deepEqual(await trace(), []);
+    if (layout === 'projected') {
+      assert(await run("return t.root.matches(':popover-open')"));
+      for (const restart of ['plain', 'indexed'] as const) {
+        const supported = await run("return !!t.gl.getExtension('OES_draw_buffers_indexed')");
+        if (!supported && restart === 'indexed') break;
+        await loseAndRestore();
+        await start(null, true, restart);
+        await view('device');
+        if (restart === 'indexed') {
+          assert(await run('return t.indexed'));
+          await run("t.gl.getExtension('OES_draw_buffers_indexed').colorMaskiOES(1,false,false,false,false)");
+        }
+        assert.deepEqual(await run('t.pattern=true;return (await t.pixels())[0]'), [255, 0, 0, 255], restart);
+        assert.deepEqual(await run(`t.s.requestAnimationFrame(()=>{
+          t.gl.clearColor(0,1,0,1);t.gl.clear(t.gl.COLOR_BUFFER_BIT)
+        });return (await t.pixels())[0]`), [0, 255, 0, 255], restart + ' clears previous red pixel');
+        if (restart === 'indexed') {
+          assert.deepEqual(await run('return t.gl.getIndexedParameter(t.gl.COLOR_WRITEMASK,1)'), [false,false,false,false]);
+        }
+        assert.equal(await run('return t.gl.getError()'), 0, restart + ' after restoration');
+      }
+    }
     await end();
   }
   await start(null, true);
