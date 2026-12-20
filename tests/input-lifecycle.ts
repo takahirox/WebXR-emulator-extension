@@ -64,8 +64,10 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
       const session = await w.navigator.xr.requestSession(sessionMode, {requiredFeatures: hands ? ['hand-tracking'] : []});
       const canvas = document.createElement('canvas'); document.body.append(canvas);
       const gl = canvas.getContext('webgl', {xrCompatible: true} as WebGLContextAttributes)!;
-      session.updateRenderState({baseLayer: new w.XRWebGLLayer(session, gl)});
+      // Reference-space resolution queues a task. Keep the first input sample
+      // pending until the caller can subscribe in the setup continuation.
       const reference = await session.requestReferenceSpace('viewer');
+      session.updateRenderState({baseLayer: new w.XRWebGLLayer(session, gl)});
       const next = <T>(read: (frame: Runtime.XRFrame) => T): Promise<T> => new Promise((resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error('Input lifecycle frame timeout')), 5000);
         session.requestAnimationFrame((_time, frame) => { clearTimeout(timeout); try { resolve(read(frame)); } catch (error) { reject(error); } });

@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import type {Page} from 'playwright';
+import {activate} from './firefox-contract';
+import type {launchFirefox} from './firefox-driver';
+
+// Serialized into the inspected page in both installed-extension runners.
+// Observe the actual final render before the browser discards its back buffer.
+async function startViewTest(overlay: 'projected' | 'flat' | null) {
+  const w = window as any;
+  const app = document.createElement('canvas');
+  app.width = 127; app.height = 73; document.body.append(app);
+  const gl = app.getContext('webgl2')!;
+  await gl.makeXRCompatible();
+  const root = document.createElement('section');
+  const input = document.createElement('input'), checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  const scroll = document.createElement('div'), tall = document.createElement('div');
+  if (overlay) {
+    if (overlay === 'flat') tall.style.position = 'fixed';
+    tall.style.height = '3000px';
+    scroll.style.cssText = 'height:20%; overflow:auto';
+    scroll.append(tall);
+    for (const element of [input, checkbox]) element.style.cssText = 'display:block;width:50%;height:12%';
+    root.append(input, checkbox, scroll);
+    document.body.append(root);
+  }
+  const trace: string[] = [], contexts = new Set(), renderers = new Set();
+  const original = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function(this: HTMLCanvasElement, ...args: any[]) {
+    const result = Reflect.apply(original, this, args);
+    if (result && args[0] === 'webgl2') contexts.add(result);
+    return result;
+  } as typeof original;
+  const observe = (event: any) => { if (event.detail.isWebGLRenderer) renderers.add(event.detail); };
+  w.__THREE_DEVTOOLS__.addEventListener('observe', observe);
+  const s = await w.navigator.xr.requestSession('immersive-ar', overlay ?
+    {requiredFeatures: ['dom-overlay', 'local-floor'], domOverlay: {root}} : {requiredFeatures: ['hit-test', 'local-floor', 'anchors']});
+  const ar = s._device.arScene, renderer = ar.renderer, canvas = renderer.domElement;
+  const context = renderer.getContext();
+  const layer = new w.XRWebGLLayer(s, gl, {framebufferScaleFactor: 0.5, antialias: false});
+  const viewer = await s.requestReferenceSpace('viewer'), local = await s.requestReferenceSpace('local-floor');
+  const transient = !overlay && await s.requestHitTestSourceForTransientInput({profile: 'generic-touchscreen', entityTypes: ['mesh']});
+  const command = (command: unknown) => window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {sessionId: s._id, command}}));
+  const point = (u: number, v: number) => {
+    const r = canvas.getBoundingClientRect();
+    if (ar.controls.view === 'scene') {
+      const p = ar.screen.localToWorld(ar.camera.position.clone().set(u - 0.5, 0.5 - v, 0)).project(ar.camera);
+      return {x: r.left + (p.x + 1) * r.width / 2, y: r.top + (1 - p.y) * r.height / 2};
+    }
+    const k = Math.min(r.width / 540, r.height / 960);
+    return {x: r.left + r.width / 2 + (u - 0.5) * 540 * k, y: r.top + r.height / 2 + (v - 0.5) * 960 * k};
+  };
+  const t: any = w.viewTest = {command, point, s, ar, canvas, app, gl, root, input, checkbox, scroll, trace,
+    frames: 0, ends: 0, changes: 0, disposed: 0, draw: true, pattern: false, identity: true,
+    next: () => new Promise(resolve => s.requestAnimationFrame(() => resolve(true))),
+    stable: () => s.renderState.baseLayer === layer && s.interactionMode === 'screen-space' && s._device.arScene === ar &&
+      ar.renderer === renderer && contexts.size === 1 && contexts.has(context) && renderers.size === 1 && renderers.has(renderer) &&
+      canvas.isConnected && app.parentNode === document.body && app.width === 127 && app.height === 73 && !t.ends};
+  checkbox.onchange = () => t.changes++;
+  let source: any;
+  s.addEventListener('inputsourceschange', (event: any) => {
+    if (event.added.length) {
+      source = event.added[0]; trace.push('added');
+      t.identity &&= source.targetRayMode === 'screen' && source.gamepad === null && source.profiles.includes('generic-touchscreen');
+    }
+    if (event.removed.length) { trace.push('removed'); t.identity &&= source === event.removed[0]; }
+  });
+  for (const type of ['selectstart', 'select', 'selectend']) s.addEventListener(type, (event: any) => {
+    t.identity &&= event.inputSource === source;
+    trace.push(type);
+  });
+  t.released = [];
+  canvas.addEventListener('pointerdown', (event: PointerEvent) => { t.down = {x: event.clientX, y: event.clientY}; });
+  ar.screen.geometry.addEventListener('dispose', () => t.released.push('screen'));
+  const dispose = renderer.dispose;
+  renderer.dispose = function() { t.disposed++; return dispose.call(this); };
+  s.addEventListener('end', () => {
+    t.ends++;
+    HTMLCanvasElement.prototype.getContext = original;
+    w.__THREE_DEVTOOLS__.removeEventListener('observe', observe);
+  });
+  const render = renderer.render;
+  renderer.render = function(...args: any[]) {
+    const result = Reflect.apply(render, this, args);
+    if (!renderer.getRenderTarget() && t.read) {
+      const read = (p: {x: number; y: number}) => {
+        const r = canvas.getBoundingClientRect(), pixel = new Uint8Array(4);
+        context.readPixels(Math.floor((p.x - r.left) * context.drawingBufferWidth / r.width),
+          Math.floor((r.bottom - p.y) * context.drawingBufferHeight / r.height), 1, 1, context.RGBA, context.UNSIGNED_BYTE, pixel);
+        return [...pixel];
+      };
+      const r = canvas.getBoundingClientRect();
+      t.read([read(point(0.25, 0.25)), read(point(0.25, 0.75)), read(point(0.75, 0.25)),
+        read(point(0.85, 0.85)), read({x: r.left + 2, y: r.top + 2}), read(point(0.75, 0.75))]);
+      t.read = null;
+    }
+    return result;
+  };
+  t.pixels = () => new Promise(resolve => { t.read = resolve; });
+  const frame = (_: number, f: any) => {
+    t.frames++;
+    const pose = f.getViewerPose(local);
+    t.pose = [...pose.transform.matrix];
+    t.projection = [...pose.views[0].projectionMatrix];
+    if (transient) {
+      if (t.frames === 1) t.anchorReady = f.createAnchor(new w.XRRigidTransform({z: -1}), local).then((a: any) => { t.anchor = a; });
+      if (t.anchor) t.tracked = f.trackedAnchors.has(t.anchor) && f.getPose(t.anchor.anchorSpace, local).transform.position.z === -1;
+      const group = f.getHitTestResultsForTransientInput(transient)[0];
+      if (group?.results.length) {
+        t.identity &&= group.inputSource === source;
+        const ray = f.getPose(source.targetRaySpace, viewer).transform.matrix;
+        const hit = group.results[0].getPose(viewer).transform.position;
+        const project = (x: number, y: number, z: number) => [(1 - x / z * t.projection[0]) / 2, (1 + y / z * t.projection[5]) / 2];
+        t.pick = [project(ray[8], ray[9], ray[10]), project(hit.x, hit.y, hit.z), project(ray[12], ray[13], ray[14])];
+        const rect = canvas.getBoundingClientRect();
+        t.error = Math.max(...t.pick.map(([u, v]: number[]) => {
+          const p = point(u, v);
+          return Math.max(Math.abs(p.x - t.down.x) * context.drawingBufferWidth / rect.width,
+            Math.abs(p.y - t.down.y) * context.drawingBufferHeight / rect.height);
+        }));
+      }
+    }
+    if (t.draw) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      if (t.pattern) {
+        gl.enable(gl.SCISSOR_TEST);
+        for (const [x, y, red, green, alpha] of [[0, 480, 1, 0, 1], [0, 0, 0, 1, 1], [270, 480, 0.5, 0, 0.5]]) {
+          gl.scissor(x, y, 270, 480); gl.clearColor(red, green, 0, alpha); gl.clear(gl.COLOR_BUFFER_BIT);
+        }
+        gl.scissor(378, 192, 54, 96);
+        gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.disable(gl.SCISSOR_TEST);
+      }
+    }
+    s.requestAnimationFrame(frame);
+  };
+  s.updateRenderState({baseLayer: layer});
+  s.requestAnimationFrame(frame);
+  const deadline = Date.now() + 15000;
+  do {
+    await t.next();
+    if (Date.now() > deadline) throw new Error('No loaded hall');
+  } while (!s._device.room.hall || t.frames < 2);
+  await t.anchorReady;
+  ar.screen.material.map.renderTarget.addEventListener('dispose', () => t.released.push('target'));
+  ar.appTexture.value.addEventListener('dispose', () => t.released.push('app'));
+  return ar.controls.view;
+}
+
+type Point = {x: number; y: number};
+export async function handheldViews(browser: Page | Awaited<ReturnType<typeof launchFirefox>>) {
+  const firefox = 'panel' in browser;
+  const run = async (expr: string): Promise<any> => {
+    const body = 'const __name=x=>x, t=window.viewTest; return (async()=>{' + expr + '})()';
+    return firefox ? browser.evaluate(body) : browser.evaluate('(()=>{' + body + '})()');
+  };
+  const start = async (overlay: 'projected' | 'flat' | null) => {
+    const expr = 'return (' + startViewTest.toString() + ')(' + JSON.stringify(overlay) + ')';
+    assert.equal(firefox ? await activate(browser, 'const __name=x=>x;' + expr) : await run(expr), 'scene');
+  };
+  const mouse = async (action: 'move' | 'down' | 'up', p?: Point, button = 0) => {
+    if (firefox) {
+      const step = p ? {type: 'pointerMove', duration: 60, origin: 'viewport', x: Math.round(p.x), y: Math.round(p.y)} :
+        {type: action === 'down' ? 'pointerDown' : 'pointerUp', button};
+      await browser.request('POST', '/actions', {actions: [{type: 'pointer', id: 'mouse', parameters: {pointerType: 'mouse'}, actions: [step]}]});
+    } else if (p) await browser.mouse.move(p.x, p.y);
+    else if (action !== 'move') await browser.mouse[action]({button: button ? 'right' : 'left'});
+  };
+  const click = async (p: Point) => { await mouse('move', p); await mouse('down'); await mouse('up'); };
+  const key = async (value: string) => {
+    if (firefox) await browser.request('POST', '/actions', {actions: [{type: 'key', id: 'keys',
+      actions: [{type: 'keyDown', value}, {type: 'keyUp', value}]}]});
+    else await browser.keyboard.press(value);
+  };
+  const wheel = async (p: Point) => {
+    if (firefox) await browser.request('POST', '/actions', {actions: [{type: 'wheel', id: 'wheel', actions: [
+      {type: 'scroll', origin: 'viewport', x: Math.round(p.x), y: Math.round(p.y), deltaX: 0, deltaY: 160, duration: 100},
+    ]}]});
+    else { await mouse('move', p); await browser.mouse.wheel(0, 160); }
+  };
+  const view = (name: string) => run(`t.command({kind:'view',view:'${name}'});await t.next()`);
+  const trace = () => run('await t.next();return t.trace.splice(0)');
+  const complete = ['added', 'selectstart', 'select', 'selectend', 'removed'];
+  const end = async () => {
+    assert.deepEqual(await run(`await t.s.end(); return [t.ends,t.disposed,t.canvas.isConnected,t.s._device.arScene,
+      t.gl.isContextLost(),t.app.width,t.app.height,t.root.hasAttribute('popover'),t.root.hasAttribute('style')]`),
+      [1, 1, false, null, false, 127, 73, false, false]);
+    assert.deepEqual(await run('return t.released.sort()'), ['app', 'screen', 'target']);
+    await run('t.root.remove(); t.app.remove()');
+  };
+
+  await start(null);
+  await run("t.command({kind:'scene-tool',tool:'disabled'});t.canvas.style.cssText+=';position:fixed;left:7px;top:5px;width:94vw;height:93vh'");
+  await view('device');
+  const room = await run('return t.pixels()');
+  const pattern = await run('t.pattern=true;return t.pixels()');
+  assert.deepEqual(pattern[0], [255, 0, 0, 255]);
+  assert.deepEqual(pattern[1], [0, 255, 0, 255]);
+  assert.deepEqual(pattern[3], room[3]);
+  assert(room[3].slice(0, 3).some((n: number) => n > 0));
+  assert.deepEqual(pattern[4], [0, 0, 0, 255]);
+  const linear = (n: number) => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+  for (let i = 0; i < 3; i++) assert(Math.abs(linear(pattern[2][i] / 255) - (linear(room[2][i] / 255) + Number(i === 0)) / 2) < 0.02);
+  await click({x: 10, y: 10});
+  assert.deepEqual(await trace(), []);
+  const initial = await run('return t.pose');
+  assert.deepEqual(pattern[5], [0, 255, 0, 255]);
+  for (const mode of ['device', 'scene']) {
+    await view(mode);
+    assert.deepEqual(await run('return (await t.pixels())[5]'), [0, 255, 0, 255], mode + ' marker');
+    const point = await run('t.pick=null;return t.point(0.75,0.75)');
+    await mouse('move', point);
+    const button = mode === 'scene' ? 2 : 0;
+    await mouse('down', undefined, button);
+    const pick = await run('await t.next();return t.pick');
+    assert(pick, mode + ' transient hit');
+    assert(await run('return t.error < 1'), mode + ' ray origin, direction and transient hit reproject within one pixel');
+    for (const uv of pick) for (const n of uv) assert(Math.abs(n - 0.75) < 0.015, mode + ' pick ' + JSON.stringify(pick));
+    await mouse('up', undefined, button);
+    assert.deepEqual(await trace(), complete);
+    assert(await run('return t.identity && t.tracked && t.stable()'));
+  }
+  await view('device');
+  await run("t.command({kind:'pose',target:'device',pose:{position:[0.02,1.6,-0.2],quaternion:[0,0,0,1]}})");
+  for (const name of ['scene', 'device']) {
+    await view(name);
+    assert.deepEqual(await run('return (await t.pixels())[5]'), [0, 255, 0, 255]);
+    assert(await run('return Math.abs(t.pose[12]-0.02)<1e-6 && t.stable()'));
+  }
+  await run("t.command({kind:'reset',target:'device'})");
+  await view('scene');
+  await mouse('move', {x: 50, y: 60}); await mouse('down'); await mouse('move', {x: 75, y: 83}); await mouse('up');
+  assert.deepEqual(await run('await t.next();return t.pose'), initial);
+  assert(await run('return t.ar.camera.quaternion.w !== 1'));
+  await key('v');
+  assert.equal(await run('return t.ar.controls.view'), 'device');
+  await mouse('move', await run('return t.point(0.5,0.5)')); await mouse('down');
+  await run('await t.next()'); await key('m'); await mouse('up');
+  assert.deepEqual(await trace(), ['added', 'selectstart', 'selectend', 'removed']);
+  await mouse('down'); await mouse('move', await run('return t.point(0.6,0.6)')); await mouse('up');
+  const moved = await run('await t.next();return t.pose');
+  assert.notDeepEqual(moved, initial);
+  await view('scene'); await view('device');
+  assert.deepEqual(await run('return t.pose'), moved);
+  assert(await run("return t.stable() && t.ar.controls.deviceTool==='move' && t.projection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])"));
+  await wheel(await run('return t.point(0.5,0.5)'));
+  const translated = await run('await t.next();await t.next();return t.pose');
+  assert.notDeepEqual(translated.slice(12, 15), moved.slice(12, 15));
+  assert.deepEqual(translated.slice(0, 12), moved.slice(0, 12));
+  const submitted = await run('t.draw=false;await t.next();return t.ar.tabletCamera.matrix.elements');
+  assert(submitted.every((n: number, i: number) => Math.abs(n - translated[i]) < 1e-6));
+  await key('w');
+  assert.notDeepEqual(await run('await t.next();return t.pose'), translated);
+  assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), submitted, 'unchanged submission retains its pose');
+  assert.deepEqual(await trace(), []);
+  await key('t'); await key(' ');
+  assert.deepEqual(await trace(), complete);
+  assert(await run('return t.tracked && t.stable()'));
+  await end();
+
+  for (const layout of ['projected', 'flat'] as const) {
+    await start(layout);
+    await view('device');
+    const center = (element: string) => run(`const r=t.${element}.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}`);
+    await click(await center('checkbox'));
+    await click(await center('input'));
+    await key('v'); await key('t'); await key('m');
+    assert(await run("return document.activeElement===t.input && t.ar.controls.view==='device'"));
+    await view('scene'); await view('device');
+    assert(await run("return t.input.value==='vtm' && document.activeElement===t.input && t.checkbox.checked && t.changes===1 && t.root.parentNode===document.body"));
+    if (layout === 'projected') {
+      await wheel(await center('scroll'));
+      assert(await run('await t.next();await t.next();return t.scroll.scrollTop>0'));
+    }
+    assert.deepEqual(await trace(), []);
+    await end();
+  }
+  await start(null);
+  assert(await run('return t.s.inputSources.length===0 && t.ar.controls.deviceTool==="touch"'));
+  assert(await run(`return new Promise(resolve => {
+    t.s.addEventListener('end', () => resolve(!t.canvas.isConnected && !t.gl.isContextLost() && t.disposed===1));
+    t.ar.renderer.getContext().getExtension('WEBGL_lose_context').loseContext();
+  })`));
+
+  await start('projected');
+  await view('device');
+  await run(`window.addEventListener('pagehide', () => {
+    sessionStorage.viewCleanup = JSON.stringify([t.s.ended, t.disposed, t.canvas.isConnected,
+      t.root.hasAttribute('popover'), t.root.hasAttribute('style'), t.app.width, t.app.height]);
+  }, {once:true})`);
+  if (firefox) await browser.request('POST', '/refresh', {});
+  else await browser.reload();
+  assert.deepEqual(await run('return JSON.parse(sessionStorage.viewCleanup)'), [true, 1, false, false, false, 127, 73]);
+  console.log('Android AR installed view contract passed');
+}

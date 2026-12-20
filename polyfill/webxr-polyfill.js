@@ -327,7 +327,7 @@ function WebXRPolyfillInjection() {
     }
     return out;
   }
-  function scale(out, a, v) {
+  function scale$1(out, a, v) {
     var x = v[0],
       y = v[1],
       z = v[2];
@@ -644,7 +644,7 @@ function WebXRPolyfillInjection() {
     var z = a[2];
     return Math.sqrt(x * x + y * y + z * z);
   }
-  function fromValues(x, y, z) {
+  function fromValues$2(x, y, z) {
     var out = new ARRAY_TYPE(3);
     out[0] = x;
     out[1] = y;
@@ -673,6 +673,12 @@ function WebXRPolyfillInjection() {
     out[0] = a[0] - b[0];
     out[1] = a[1] - b[1];
     out[2] = a[2] - b[2];
+    return out;
+  }
+  function scale(out, a, b) {
+    out[0] = a[0] * b;
+    out[1] = a[1] * b;
+    out[2] = a[2] * b;
     return out;
   }
   function normalize$3(out, a) {
@@ -770,6 +776,14 @@ function WebXRPolyfillInjection() {
       out[2] = 0;
       out[3] = 0;
     }
+    return out;
+  }
+  function fromValues$1(x, y, z, w) {
+    var out = new ARRAY_TYPE(4);
+    out[0] = x;
+    out[1] = y;
+    out[2] = z;
+    out[3] = w;
     return out;
   }
   function normalize$2(out, a) {
@@ -894,11 +908,12 @@ function WebXRPolyfillInjection() {
     }
     return out;
   }
+  var fromValues = fromValues$1;
   var normalize$1 = normalize$2;
   var rotationTo = function () {
     var tmpvec3 = create$2();
-    var xUnitVec3 = fromValues(1, 0, 0);
-    var yUnitVec3 = fromValues(0, 1, 0);
+    var xUnitVec3 = fromValues$2(1, 0, 0);
+    var yUnitVec3 = fromValues$2(0, 1, 0);
     return function (out, a, b) {
       var dot$1 = dot(a, b);
       if (dot$1 < -0.999999) {
@@ -1324,7 +1339,7 @@ function WebXRPolyfillInjection() {
                   const finger = index <= 4 ? 0 : 1 + Math.floor((index - 5) / 5);
                   const joint = index <= 4 ? index : 1 + (index - 5) % 5;
                   const side = sample.left ? -1 : 1, curled = sample.pressed;
-                  const position = (bone) => fromValues((finger - 2) * 0.019 * side, curled ? -bone * 0.009 : 0, -0.025 - bone * (curled ? 0.008 : 0.025));
+                  const position = (bone) => fromValues$2((finger - 2) * 0.019 * side, curled ? -bone * 0.009 : 0, -0.025 - bone * (curled ? 0.008 : 0.025));
                   const origin = position(joint);
                   const target = name.endsWith('tip') ? add$1(create$2(), origin, subtract(create$2(), origin, position(joint - 1))) : position(joint + 1);
                   return multiply(matrix, matrix, targetTo(create$3(), origin, target, [0, 1, 0]));
@@ -2017,10 +2032,10 @@ function WebXRPolyfillInjection() {
       present(stereo, force = false) {
           const gl = this.gl;
           if (!this.alive || gl.isContextLost())
-              return;
+              return false;
           const update = force || this.dirty;
           if (!update && stereo === this.lastStereo)
-              return;
+              return false;
           this.lastStereo = stereo;
           this.dirty = false;
           if (update) {
@@ -2061,6 +2076,7 @@ function WebXRPolyfillInjection() {
               this.output.drawImage(this.canvas, 0, 0, Math.floor(width / 2), height, 0, 0, width, height);
               this.output.globalCompositeOperation = 'source-over';
           }
+          return true;
       }
       dispose() {
           if (!this.alive)
@@ -2109,7 +2125,7 @@ function WebXRPolyfillInjection() {
   }
   function quadProjection(projection, viewWorld, spaceWorld, transform, width, height) {
       const matrix = applyOffset(spaceWorld, transform);
-      scale(matrix, matrix, [width / 2, height / 2, 1]);
+      scale$1(matrix, matrix, [width / 2, height / 2, 1]);
       multiply(matrix, inverseMatrix(viewWorld), matrix);
       return multiply(matrix, projection, matrix);
   }
@@ -2132,18 +2148,30 @@ function WebXRPolyfillInjection() {
       normalize$3(direction, direction);
       return { direction, depthScale };
   }
-  function tabletCoordinates(view, position, orientation, width, height) {
-      const pointer = fromRotationTranslation(create$3(), orientation, position);
-      multiply(pointer, view, pointer);
-      const x = pointer[12] / (width * 0.5), y = pointer[13] / (height * 0.5);
-      return { x, y, touching: Math.abs(x) <= 1 && Math.abs(y) <= 1 && pointer[14] >= 0 && pointer[14] <= 0.01 };
+  function fitView(rect, width, height, bufferWidth, bufferHeight) {
+      if (![rect.width, rect.height, width, height, bufferWidth, bufferHeight].every(n => n > 0 && Number.isFinite(n)))
+          return null;
+      const scale = Math.min(rect.width / width, rect.height / height);
+      const w = width * scale, h = height * scale;
+      const dx = (rect.width - w) / 2, dy = (rect.height - h) / 2;
+      const left = Math.round(dx * bufferWidth / rect.width), right = Math.round((dx + w) * bufferWidth / rect.width);
+      const top = Math.round(dy * bufferHeight / rect.height), bottom = Math.round((dy + h) * bufferHeight / rect.height);
+      if (right <= left || bottom <= top)
+          return null;
+      return { left: rect.left + dx, top: rect.top + dy, width: w, height: h,
+          viewport: { x: left, y: bufferHeight - bottom, width: right - left, height: bottom - top } };
   }
-  function tabletRay(world, axisX, axisY, width, height) {
-      const x = axisX * width / height, y = -axisY;
-      const direction = normalize$3(create$2(), [x, y, -1]);
-      const rotation = rotationTo(create(), [0, 0, -1], direction);
-      const ray = fromRotationTranslation(create$3(), rotation, [x * 0.1, y * 0.1, -0.1]);
-      return applyOffset(world, ray);
+  function contactUV(rect, x, y) {
+      const u = (x - rect.left) / rect.width, v = (y - rect.top) / rect.height;
+      return u >= 0 && u < 1 && v >= 0 && v < 1 ? { u, v } : null;
+  }
+  function tabletRay(world, inverseProjection, axisX, axisY) {
+      const point = transformMat4(create$2(), [axisX, -axisY, -1], inverseProjection);
+      const origin = scale(create$2(), point, -0.1 / point[2]);
+      const [x, y, z] = normalize$3(point, point);
+      const rotation = fromValues(y, -x, 0, 1 - z);
+      normalize$1(rotation, rotation);
+      return applyOffset(world, fromRotationTranslation(create$3(), rotation, origin));
   }
 
   function convertNullableFloat(value) {
@@ -2207,7 +2235,7 @@ function WebXRPolyfillInjection() {
       _clear() { var _a; (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.clear(); }
       _activate(active) { const storage = webglStorage.get(this); if (storage)
           storage.active = active && storage.alive; }
-      _present(force = false) { var _a; (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
+      _present(force = false) { var _a; return (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
       _dispose() {
           var _a;
           (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.dispose();
@@ -27642,6 +27670,7 @@ void main() {
   class MyControls extends EventDispatcher {
       constructor(object, domElement) {
           super();
+          this.events = new AbortController();
           this.object = object;
           this.domElement = domElement;
           this._enabled = true;
@@ -27685,7 +27714,7 @@ void main() {
                       this._panEnd.copy(this._panStart);
                       break;
               }
-          }, false);
+          }, { signal: this.events.signal });
           domElement.addEventListener('mouseup', event => {
               if (!this.enabled || this.state === STATE.NONE) {
                   return;
@@ -27703,7 +27732,7 @@ void main() {
               }
               this.update();
               this.state = STATE.NONE;
-          }, false);
+          }, { signal: this.events.signal });
           domElement.addEventListener('mousemove', event => {
               if (!this.enabled || this.state === STATE.NONE) {
                   return;
@@ -27719,7 +27748,7 @@ void main() {
                       this._panEnd.copy(getMouseOnScreen(event));
                       break;
               }
-          }, false);
+          }, { signal: this.events.signal });
           domElement.addEventListener('wheel', event => {
               if (!this.enabled) {
                   return;
@@ -27742,7 +27771,7 @@ void main() {
                       break;
               }
               this.forwardCamera();
-          }, false);
+          }, { signal: this.events.signal });
           const vector2 = new Vector2();
           const getMouseOnScreen = (event) => {
               const rect = domElement.getBoundingClientRect();
@@ -27796,6 +27825,8 @@ void main() {
           }
       }
       dispose() {
+          this.enabled = false;
+          this.events.abort();
       }
       get enabled() {
           return this._enabled;
@@ -27811,31 +27842,316 @@ void main() {
       }
   }
 
+  class HandheldControls {
+      constructor(ar, observer, handles, signal) {
+          this.ar = ar;
+          this.observer = observer;
+          this.handles = handles;
+          this.view = 'scene';
+          this.deviceTool = 'touch';
+          this.sceneTool = 'translate';
+          this.keyboardTouch = false;
+          this.cursor = { u: 0.5, v: 0.5 };
+          this.keys = new Set();
+          this.slow = false;
+          this.lastTime = 0;
+          this.clickTime = 0;
+          this.picker = new Raycaster();
+          this.canvas = this.ar.renderer.domElement;
+          const canvas = this.canvas;
+          canvas.tabIndex = 0;
+          canvas.setAttribute('aria-label', 'Android AR preview. V switches view, T selects Touch, M selects Move device.');
+          const capture = { signal, capture: true };
+          canvas.addEventListener('pointerdown', event => this.down(event), capture);
+          canvas.addEventListener('pointermove', event => this.move(event), capture);
+          canvas.addEventListener('pointerup', event => {
+              if (!this.gesture)
+                  return;
+              if (event.pointerId !== this.gesture.id) {
+                  event.stopImmediatePropagation();
+                  return;
+              }
+              if (this.gesture.kind === 'scene') {
+                  this.gesture = undefined;
+                  return;
+              }
+              this.finish();
+          }, capture);
+          const cancelPointer = (event) => {
+              var _a;
+              if (event.pointerId === ((_a = this.gesture) === null || _a === void 0 ? void 0 : _a.id))
+                  this.cancel();
+          };
+          canvas.addEventListener('pointercancel', cancelPointer, { signal });
+          canvas.addEventListener('lostpointercapture', cancelPointer, { signal });
+          canvas.addEventListener('blur', () => this.cancel(), { signal });
+          canvas.ownerDocument.defaultView.addEventListener('blur', () => this.cancel(), { signal });
+          canvas.addEventListener('contextmenu', event => {
+              if (this.view === 'scene')
+                  event.preventDefault();
+          }, { signal });
+          canvas.addEventListener('mousedown', event => {
+              var _a;
+              if (this.view !== 'scene')
+                  return;
+              this.clickTime = event.button === 0 && !handles.dragging && ((_a = this.pick(event)) === null || _a === void 0 ? void 0 : _a.object) ? performance.now() : 0;
+              event.preventDefault();
+          }, { signal });
+          canvas.addEventListener('mouseup', event => {
+              if (this.view !== 'scene' || event.button !== 0 || !this.clickTime)
+                  return;
+              if (performance.now() - this.clickTime < 300) {
+                  this.setSceneTool(this.sceneTool === 'disabled' ? 'translate' : this.sceneTool === 'translate' ? 'rotate' : 'disabled');
+              }
+              this.clickTime = 0;
+          }, { signal });
+          canvas.addEventListener('wheel', event => {
+              if (this.view !== 'device' || this.deviceTool !== 'move' || event.ctrlKey || event.metaKey || event.altKey)
+                  return;
+              event.preventDefault();
+              this.ar.tablet.translateZ(event.deltaY * [0.001, 0.02, 0.2][event.deltaMode]);
+              this.publishPose();
+          }, { signal, passive: false });
+          canvas.addEventListener('keydown', event => this.key(event), { signal });
+          canvas.addEventListener('keyup', event => this.key(event), { signal });
+          handles.addEventListener('dragging-changed', () => this.sync());
+      }
+      sync() {
+          var _a, _b;
+          const scene = this.view === 'scene';
+          this.observer.enabled = scene && !this.handles.dragging && ((_a = this.gesture) === null || _a === void 0 ? void 0 : _a.kind) !== 'touch';
+          this.handles.enabled = scene && this.sceneTool !== 'disabled' && ((_b = this.gesture) === null || _b === void 0 ? void 0 : _b.kind) !== 'touch';
+          this.handles.getHelper().visible = scene && this.sceneTool !== 'disabled';
+      }
+      setView(view, tool = this.deviceTool) {
+          var _a, _b, _c;
+          if (view === this.view && tool === this.deviceTool)
+              return;
+          this.cancel();
+          this.view = view;
+          this.deviceTool = tool;
+          this.sync();
+          (_a = this.ar.domOverlay) === null || _a === void 0 ? void 0 : _a.update();
+          (_c = (_b = this.ar).onControlsUpdate) === null || _c === void 0 ? void 0 : _c.call(_b);
+      }
+      setSceneTool(tool) {
+          var _a, _b;
+          if (tool !== this.sceneTool)
+              this.cancel();
+          this.sceneTool = tool;
+          if (tool !== 'disabled')
+              this.handles.setMode(tool);
+          this.sync();
+          (_b = (_a = this.ar).onControlsUpdate) === null || _b === void 0 ? void 0 : _b.call(_a);
+      }
+      pick(event) {
+          const p = contactUV(this.canvas.getBoundingClientRect(), event.clientX, event.clientY);
+          if (!p)
+              return;
+          const { camera, screen, tablet } = this.ar;
+          this.picker.setFromCamera(new Vector2(2 * p.u - 1, 1 - 2 * p.v), camera);
+          const [hit] = this.picker.intersectObjects([screen, tablet], false);
+          if (!hit)
+              return;
+          const [wall] = this.picker.intersectObject(this.ar.room.root);
+          if (wall && wall.distance < hit.distance)
+              return;
+          return hit;
+      }
+      contact(event) {
+          if (this.view === 'device') {
+              const rect = this.ar.contentRect();
+              return rect && contactUV(rect, event.clientX, event.clientY);
+          }
+          const hit = this.pick(event);
+          if ((hit === null || hit === void 0 ? void 0 : hit.object) !== this.ar.screen || !hit.uv)
+              return;
+          const u = hit.uv.x, v = 1 - hit.uv.y;
+          if (u >= 0 && u < 1 && v >= 0 && v < 1)
+              return { u, v };
+      }
+      down(event) {
+          if (this.canvas.ownerDocument.hidden)
+              return;
+          if (this.gesture || this.keyboardTouch || (event.pointerType && !event.isPrimary)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+              return;
+          }
+          const device = this.view === 'device';
+          if (device && event.button !== 0)
+              return;
+          const point = device || event.button === 2 ? this.contact(event) : null;
+          if (device && !point)
+              return;
+          const kind = !point ? 'scene' : device && this.deviceTool === 'move' ? 'move' : 'touch';
+          this.canvas.focus({ preventScroll: true });
+          if (!this.canvas.ownerDocument.pointerLockElement)
+              this.canvas.setPointerCapture(event.pointerId);
+          this.gesture = { id: event.pointerId, kind, x: event.clientX, y: event.clientY };
+          if (kind === 'scene')
+              return;
+          event.preventDefault();
+          this.sync();
+          if (kind === 'touch' && point)
+              this.touch(point);
+      }
+      move(event) {
+          const gesture = this.gesture;
+          if (!gesture)
+              return;
+          if (event.pointerId !== gesture.id) {
+              event.stopImmediatePropagation();
+              return;
+          }
+          if (gesture.kind === 'scene') {
+              if (Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 4)
+                  this.clickTime = 0;
+              return;
+          }
+          if (event.button === (this.view === 'device' ? 0 : 2) && !(event.buttons & (this.view === 'device' ? 1 : 2))) {
+              this.finish();
+              return;
+          }
+          if (gesture.kind === 'touch') {
+              const point = this.contact(event);
+              if (point)
+                  this.touch(point);
+              else if (this.view === 'scene')
+                  this.finish();
+              return;
+          }
+          const dx = event.clientX - gesture.x, dy = event.clientY - gesture.y;
+          gesture.x = event.clientX;
+          gesture.y = event.clientY;
+          if (!dx && !dy)
+              return;
+          const phone = this.ar.tablet;
+          if (event.shiftKey)
+              phone.translateX(dx * 0.001).translateY(-dy * 0.001);
+          else
+              phone.rotateY(-dx * 0.005).rotateX(-dy * 0.005);
+          this.publishPose();
+      }
+      publishPose() {
+          var _a, _b;
+          const { position, quaternion } = this.ar.tablet;
+          (_b = (_a = this.ar).onDeviceMove) === null || _b === void 0 ? void 0 : _b.call(_a, position.toArray(), quaternion.normalize().toArray());
+      }
+      touch(point) {
+          var _a, _b;
+          this.cursor = point;
+          const { u, v } = point;
+          const { screen, pointer } = this.ar;
+          pointer.position.set(u - 0.5, 0.5 - v, 0);
+          screen.localToWorld(pointer.position);
+          (_b = (_a = this.ar).onTouch) === null || _b === void 0 ? void 0 : _b.call(_a, u, v);
+      }
+      finish(cancel = false) {
+          var _a, _b;
+          const gesture = this.gesture;
+          this.gesture = undefined;
+          this.keyboardTouch = false;
+          if (gesture && this.canvas.hasPointerCapture(gesture.id))
+              this.canvas.releasePointerCapture(gesture.id);
+          if (cancel) {
+              this.observer.enabled = false;
+              this.keys.clear();
+              this.clickTime = 0;
+              if ((gesture === null || gesture === void 0 ? void 0 : gesture.kind) === 'scene') {
+                  this.handles.pointerUp(null);
+                  this.handles.connect(this.canvas);
+              }
+          }
+          this.sync();
+          if (cancel || (gesture === null || gesture === void 0 ? void 0 : gesture.kind) !== 'move')
+              (_b = (_a = this.ar).onRelease) === null || _b === void 0 ? void 0 : _b.call(_a, cancel);
+      }
+      cancel() { this.finish(true); }
+      key(event) {
+          const down = event.type === 'keydown', code = event.code;
+          this.slow = event.shiftKey;
+          if (!down) {
+              const held = this.keys.delete(code);
+              if (code === 'Space' && this.keyboardTouch)
+                  this.finish(event.isComposing || event.altKey || event.metaKey || event.ctrlKey);
+              else if (!held)
+                  return;
+              event.preventDefault();
+              return;
+          }
+          if (this.canvas.ownerDocument.hidden || this.canvas.ownerDocument.activeElement !== this.canvas || event.isComposing ||
+              event.ctrlKey || event.metaKey || event.altKey || this.canvas.isContentEditable)
+              return;
+          if (code === 'KeyV' || code === 'KeyT' || code === 'KeyM') {
+              if (!event.repeat) {
+                  if (code === 'KeyV')
+                      this.setView(this.view === 'scene' ? 'device' : 'scene');
+                  else
+                      this.setView('device', code === 'KeyT' ? 'touch' : 'move');
+              }
+          }
+          else if (this.view !== 'device' || this.gesture)
+              return;
+          else if (this.deviceTool === 'touch') {
+              if (code === 'Space') {
+                  if (!event.repeat) {
+                      this.keyboardTouch = true;
+                      this.touch(this.cursor);
+                  }
+              }
+              else {
+                  const dx = Number(code === 'ArrowRight') - Number(code === 'ArrowLeft');
+                  const dy = Number(code === 'ArrowDown') - Number(code === 'ArrowUp');
+                  if (!dx && !dy)
+                      return;
+                  const clamp = (n) => Math.max(0, Math.min(0.999999, n));
+                  this.cursor = { u: clamp(this.cursor.u + dx * 0.02), v: clamp(this.cursor.v + dy * 0.02) };
+                  if (this.keyboardTouch)
+                      this.touch(this.cursor);
+              }
+          }
+          else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE'].includes(code)) {
+              if (!this.keys.has(code)) {
+                  this.keys.add(code);
+                  this.step(1 / 60);
+              }
+          }
+          else
+              return;
+          event.preventDefault();
+      }
+      update(time) {
+          if (this.keys.size)
+              this.step(Math.min(0.05, Math.max(0, (time - this.lastTime) / 1000)));
+          this.lastTime = time;
+      }
+      step(seconds) {
+          const delta = (positive, negative) => (Number(this.keys.has(positive)) - Number(this.keys.has(negative))) * seconds * (this.slow ? 0.2 : 1);
+          this.ar.tablet.rotateY(delta('ArrowLeft', 'ArrowRight')).rotateX(delta('ArrowUp', 'ArrowDown'))
+              .translateX(delta('KeyD', 'KeyA')).translateY(delta('KeyE', 'KeyQ')).translateZ(delta('KeyS', 'KeyW'));
+          this.publishPose();
+      }
+  }
+
   const DEFAULT_CAMERA_POSITION = [0, 1.6, 0];
   const DEFAULT_TABLET_POSITION = [0, 1.6, -0.2];
   const DEFAULT_POINTER_POSITION = [0, 1.6, -0.15];
-  const dummyCanvasTexture = new CanvasTexture(document.createElement('canvas'));
-  dummyCanvasTexture.colorSpace = SRGBColorSpace;
-  const raycaster = new Raycaster();
   class ARScene {
+      get sceneTool() { var _a, _b; return (_b = (_a = this.controls) === null || _a === void 0 ? void 0 : _a.sceneTool) !== null && _b !== void 0 ? _b : 'disabled'; }
+      setSceneTool(tool) { var _a; (_a = this.controls) === null || _a === void 0 ? void 0 : _a.setSceneTool(tool); }
       constructor(room, deviceSize, handheld = true, realm = window) {
           this.room = room;
+          this.deviceSize = deviceSize;
           this.handheld = handheld;
           this.realm = realm;
           this.stereoEffectEnabled = true;
           this.domOverlay = null;
-          this.sceneTool = 'translate';
           this.disposed = false;
-          this.resetControls = () => { };
-          this.cancelTransform = () => { };
+          this.events = new this.realm.AbortController();
           this.cleanup = [];
-          this.appTexture = { value: dummyCanvasTexture };
-          this.touchPointerId = null;
+          this.appTexture = { value: null };
           this.applicationAspects = null;
-          this.onCameraPoseUpdate = null;
-          this.onTabletPoseUpdate = null;
-          this.onTouch = null;
-          this.onRelease = null;
           this._init(deviceSize);
       }
       _init(deviceSize) {
@@ -27847,10 +28163,13 @@ void main() {
           if (!context)
               throw new Error('WebXR Emulator AR rendering requires WebGL2.');
           const renderer = new WebGLRenderer({ canvas, context });
+          renderer.setClearColor(0x000000, 1);
           renderer.setSize(width, height);
           renderer.setPixelRatio(window.devicePixelRatio);
-          renderer.domElement.oncontextmenu = () => { return false; };
-          const renderTarget = new WebGLRenderTarget(1024, 1024);
+          this.renderer = renderer;
+          if (!this.handheld)
+              canvas.addEventListener('contextmenu', event => event.preventDefault(), { signal: this.events.signal });
+          const renderTarget = new WebGLRenderTarget(1, 1);
           const scene = new Scene();
           scene.add(this.room.root);
           scene.background = new Color(0x444444);
@@ -27860,10 +28179,10 @@ void main() {
           const light = new DirectionalLight(0xffffff, 4 * Math.PI);
           light.position.set(-1, 1, -1);
           scene.add(light);
-          const outsideFrameWidth = 0.005;
-          const screen = new Mesh(new PlaneGeometry(deviceSize.width - outsideFrameWidth, deviceSize.height - outsideFrameWidth), new MeshBasicMaterial({ color: 0xffffff, map: renderTarget.texture, toneMapped: false }));
+          const screen = new Mesh(new PlaneGeometry(1, 1), new MeshBasicMaterial({ color: 0xffffff, map: renderTarget.texture, toneMapped: false }));
           screen.position.z = deviceSize.depth * 0.5 + 0.0001;
-          screen.add(tabletCamera);
+          if (this.handheld)
+              tabletCamera.matrixAutoUpdate = false;
           screen.material.onBeforeCompile = shader => {
               shader.uniforms.appTexture = this.appTexture;
               shader.fragmentShader = shader.fragmentShader
@@ -27884,10 +28203,7 @@ void main() {
           pointer.position.fromArray(DEFAULT_POINTER_POSITION);
           scene.add(pointer);
           const cameraControls = new MyControls(camera, renderer.domElement);
-          this.resetControls = () => {
-              cameraControls.enabled = false;
-              cameraControls.enabled = true;
-          };
+          this.observer = cameraControls;
           cameraControls.addEventListener('change', () => {
               if (this.onCameraPoseUpdate) {
                   this.onCameraPoseUpdate(camera.position.toArray(), camera.quaternion.toArray());
@@ -27896,143 +28212,25 @@ void main() {
           const transformControls = new TransformControls(camera, renderer.domElement);
           transformControls.setMode('translate');
           transformControls.attach(tablet);
-          let transformPointerId = null;
-          canvas.addEventListener('pointerdown', event => {
-              if (event.button === 0 && !transformControls.dragging)
-                  transformPointerId = event.pointerId;
-          }, true);
           transformControls.addEventListener('objectChange', () => {
               if (this.onTabletPoseUpdate) {
                   this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
               }
           });
-          transformControls.addEventListener('mouseDown', () => {
-              cameraControls.enabled = false;
-          });
-          transformControls.addEventListener('mouseUp', () => {
-              transformPointerId = null;
-              cameraControls.enabled = this.touchPointerId === null;
-          });
-          scene.add(transformControls.getHelper());
+          const helper = transformControls.getHelper();
+          scene.add(helper);
           if (!this.handheld) {
-              transformControls.enabled = false;
-              transformControls.getHelper().visible = false;
-              tablet.visible = false;
-              screen.remove(tabletCamera);
+              transformControls.enabled = helper.visible = tablet.visible = false;
           }
-          this.cleanup.push(() => { cameraControls.dispose(); transformControls.dispose(); renderTarget.dispose(); });
-          const mouse = new Vector2();
-          const targetObjects = [screen, tablet];
-          let mouseDownTime = null;
-          this.cancelTransform = () => {
-              mouseDownTime = null;
-              if (!transformControls.dragging)
-                  return;
-              if (transformPointerId !== null && transformPointerId !== this.touchPointerId &&
-                  canvas.hasPointerCapture(transformPointerId))
-                  canvas.releasePointerCapture(transformPointerId);
-              transformControls.pointerUp(null);
-              transformControls.connect(canvas);
-          };
-          this.setSceneTool = tool => {
-              var _a;
-              if (tool !== this.sceneTool) {
-                  this.cancelTransform();
-                  this.finishTouch('cancel-all');
-              }
-              this.sceneTool = tool;
-              transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
-              if (tool !== 'disabled')
-                  transformControls.setMode(tool);
-              (_a = this.onSceneToolUpdate) === null || _a === void 0 ? void 0 : _a.call(this);
-          };
-          const raycast = (event) => {
-              const rect = renderer.domElement.getBoundingClientRect();
-              const point = {
-                  x: (event.clientX - rect.left) / rect.width,
-                  y: (event.clientY - rect.top) / rect.height
-              };
-              mouse.set(point.x * 2 - 1, -(point.y * 2) + 1);
-              raycaster.setFromCamera(mouse, camera);
-              return raycaster.intersectObjects(targetObjects, false);
-          };
-          const startTouch = (event) => {
-              var _a;
-              if (!this.handheld || event.button !== 2 || this.touchPointerId !== null)
-                  return;
-              const [hit] = raycast(event);
-              if ((hit === null || hit === void 0 ? void 0 : hit.object) !== screen)
-                  return;
-              if (!document.pointerLockElement)
-                  canvas.setPointerCapture(event.pointerId);
-              this.touchPointerId = event.pointerId;
-              cameraControls.enabled = false;
-              (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
-          };
-          const cancelPointer = (event) => {
-              if (event.pointerId === this.touchPointerId)
-                  this.cancelTouch();
-          };
-          renderer.domElement.addEventListener('pointerdown', event => {
-              if (this.touchPointerId !== null && event.pointerId !== this.touchPointerId) {
-                  event.preventDefault();
-                  return;
-              }
-              startTouch(event);
+          else {
+              this.controls = new HandheldControls(this, cameraControls, transformControls, this.events.signal);
+          }
+          this.cleanup.push(() => {
+              cameraControls.dispose();
+              helper.removeFromParent();
+              transformControls.dispose();
+              renderTarget.dispose();
           });
-          renderer.domElement.addEventListener('pointercancel', cancelPointer);
-          renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
-          renderer.domElement.addEventListener('pointerup', event => {
-              if (event.pointerId === this.touchPointerId && event.button === 2)
-                  this.finishTouch();
-          });
-          renderer.domElement.addEventListener('pointermove', event => {
-              var _a;
-              if (event.button === 2 && (event.buttons & 2))
-                  return startTouch(event);
-              if (event.pointerId !== this.touchPointerId)
-                  return;
-              if (event.button === 2)
-                  return this.finishTouch();
-              const [hit] = raycast(event);
-              if ((hit === null || hit === void 0 ? void 0 : hit.object) !== screen)
-                  return this.finishTouch();
-              (_a = this.onTouch) === null || _a === void 0 ? void 0 : _a.call(this, hit.point.toArray());
-          });
-          const cancel = () => this.finishTouch('cancel-all');
-          window.addEventListener('blur', cancel);
-          this.cleanup.push(() => window.removeEventListener('blur', cancel));
-          renderer.domElement.addEventListener('mousedown', event => {
-              if (!this.handheld)
-                  return;
-              if (event.button === 0) {
-                  mouseDownTime = null;
-                  if (!transformControls.dragging && raycast(event).length > 0) {
-                      mouseDownTime = performance.now();
-                  }
-              }
-              event.preventDefault();
-          }, false);
-          renderer.domElement.addEventListener('mouseup', event => {
-              if (!this.handheld)
-                  return;
-              if (event.button === 0) {
-                  if (mouseDownTime === null) {
-                      return;
-                  }
-                  const mouseUpTime = performance.now();
-                  const thresholdTime = 300;
-                  if (mouseUpTime - mouseDownTime > thresholdTime) {
-                      return;
-                  }
-                  this.setSceneTool(this.sceneTool === 'disabled' ? 'translate' :
-                      this.sceneTool === 'translate' ? 'rotate' : 'disabled');
-              }
-              event.preventDefault();
-          }, false);
-          renderer.domElement.addEventListener('mousemove', event => {
-              event.preventDefault();
-          }, false);
           const compositeScene = new Scene();
           const compositeCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
           const composite = new Mesh(new PlaneGeometry(2, 2), screen.material.clone());
@@ -28042,19 +28240,16 @@ void main() {
           composite.material.customProgramCacheKey = screen.material.customProgramCacheKey;
           compositeScene.add(composite);
           this.cleanup.push(() => { composite.geometry.dispose(); composite.material.dispose(); });
-          const animate = (time) => {
-              var _a, _b, _c;
-              if (this.disposed)
+          this.render = () => {
+              var _a, _b, _c, _d, _e;
+              if (this.disposed || !canvas.isConnected || context.isContextLost())
                   return;
-              window.requestAnimationFrame(animate);
-              if (!renderer.domElement.isConnected)
+              if (renderer.getPixelRatio() !== window.devicePixelRatio)
+                  onResize();
+              const { drawingBufferWidth: width, drawingBufferHeight: height } = context;
+              if (!width || !height)
                   return;
-              this.room.frame(time);
               if (!this.handheld) {
-                  cameraControls.update();
-                  this.appTexture.value.needsUpdate = true;
-                  const width = renderer.domElement.width;
-                  const height = renderer.domElement.height;
                   if (renderTarget.width !== width || renderTarget.height !== height)
                       renderTarget.setSize(width, height);
                   const eyes = this.stereoEffectEnabled ? [-0.02, 0.02] : [-0.02];
@@ -28077,29 +28272,37 @@ void main() {
                   renderer.setRenderTarget(null);
                   renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
                   renderer.render(compositeScene, compositeCamera);
+                  (_c = this.domOverlay) === null || _c === void 0 ? void 0 : _c.update();
                   return;
               }
-              screen.visible = false;
-              scene.traverse(object => {
-                  if (object.userData.virtual) {
-                      object.visible = true;
-                  }
-              });
+              const rect = this.contentRect();
+              if (!rect) {
+                  (_d = this.domOverlay) === null || _d === void 0 ? void 0 : _d.update();
+                  return;
+              }
+              const device = this.controls.view === 'device';
+              const pointerVisible = pointer.visible, helperVisible = helper.visible;
+              tablet.visible = pointer.visible = helper.visible = false;
+              const image = this.appTexture.value.image;
+              renderTarget.setSize(image.width, image.height);
               renderer.setRenderTarget(renderTarget);
               renderer.render(scene, tabletCamera);
-              cameraControls.update();
-              this.appTexture.value.needsUpdate = true;
-              screen.visible = true;
-              scene.traverse(object => {
-                  if (object.userData.virtual) {
-                      object.visible = false;
-                  }
-              });
               renderer.setRenderTarget(null);
-              renderer.render(scene, camera);
-              (_c = this.domOverlay) === null || _c === void 0 ? void 0 : _c.update();
+              tablet.visible = true;
+              pointer.visible = pointerVisible;
+              helper.visible = helperVisible;
+              const ratio = renderer.getPixelRatio();
+              if (device) {
+                  const { x, y, width, height } = rect.viewport;
+                  renderer.setViewport(x / ratio, y / ratio, width / ratio, height / ratio);
+                  renderer.render(compositeScene, compositeCamera);
+              }
+              else {
+                  renderer.setViewport(0, 0, width / ratio, height / ratio);
+                  renderer.render(scene, camera);
+              }
+              (_e = this.domOverlay) === null || _e === void 0 ? void 0 : _e.update();
           };
-          window.requestAnimationFrame(animate);
           const onResize = () => {
               const width = window.innerWidth;
               const height = window.innerHeight;
@@ -28108,9 +28311,7 @@ void main() {
               camera.aspect = width / height;
               camera.updateProjectionMatrix();
           };
-          window.addEventListener('resize', onResize);
-          this.cleanup.push(() => window.removeEventListener('resize', onResize));
-          this.renderer = renderer;
+          window.addEventListener('resize', onResize, { signal: this.events.signal });
           this.scene = scene;
           this.camera = camera;
           this.screen = screen;
@@ -28118,49 +28319,50 @@ void main() {
           this.pointer = pointer;
           this.tabletCamera = tabletCamera;
       }
-      inject(div) {
-          const document = this.realm.document;
-          const appendCanvas = () => {
-              div.appendChild(this.renderer.domElement);
-          };
-          if (document.body) {
-              appendCanvas();
-          }
-          else {
-              document.addEventListener('DOMContentLoaded', appendCanvas);
-          }
+      inject(div, lost) {
+          const canvas = this.renderer.domElement;
+          canvas.addEventListener('webglcontextlost', lost, { signal: this.events.signal });
+          div.appendChild(canvas);
       }
-      finishTouch(reason = 'release') {
-          var _a;
-          const pointerId = this.touchPointerId;
-          if (pointerId === null && reason !== 'cancel-all')
-              return;
-          if (pointerId !== null) {
-              this.touchPointerId = null;
-              const canvas = this.renderer.domElement;
-              if (canvas.hasPointerCapture(pointerId))
-                  canvas.releasePointerCapture(pointerId);
-              this.resetControls();
-          }
-          (_a = this.onRelease) === null || _a === void 0 ? void 0 : _a.call(this, reason);
+      contentRect() {
+          var _a, _b;
+          const image = (_b = (_a = this.appTexture.value) === null || _a === void 0 ? void 0 : _a.image) !== null && _b !== void 0 ? _b : { width: this.screen.scale.x, height: this.screen.scale.y };
+          const gl = this.renderer.getContext();
+          return fitView(this.renderer.domElement.getBoundingClientRect(), image.width, image.height, gl.drawingBufferWidth, gl.drawingBufferHeight);
       }
-      cancelTouch() { this.finishTouch('cancel'); }
-      eject() {
+      updateControls(time) {
           var _a;
-          this.onTouch = this.onRelease = null;
-          this.cancelTransform();
-          this.cancelTouch();
-          (_a = this.domOverlay) === null || _a === void 0 ? void 0 : _a.dispose();
-          this.domOverlay = null;
-          const element = this.renderer.domElement;
-          element.remove();
-          this.resetControls();
-          this.released();
+          this.observer.update();
+          (_a = this.controls) === null || _a === void 0 ? void 0 : _a.update(time);
+      }
+      present(submitted, world, projection) {
+          if (submitted) {
+              this.appTexture.value.needsUpdate = true;
+              if (projection) {
+                  const camera = this.tabletCamera;
+                  camera.matrix.fromArray(world);
+                  camera.matrix.decompose(camera.position, camera.quaternion, camera.scale);
+                  camera.matrixWorldNeedsUpdate = true;
+                  camera.projectionMatrix.fromArray(projection);
+                  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+              }
+          }
+          this.render();
       }
       dispose() {
+          var _a, _b;
+          if (this.disposed)
+              return;
           this.disposed = true;
-          this.eject();
+          this.events.abort();
+          (_a = this.controls) === null || _a === void 0 ? void 0 : _a.cancel();
+          (_b = this.domOverlay) === null || _b === void 0 ? void 0 : _b.dispose();
+          this.domOverlay = null;
+          this.onTouch = this.onRelease = this.onControlsUpdate = undefined;
+          this.onCameraPoseUpdate = this.onTabletPoseUpdate = this.onDeviceMove = undefined;
+          this.renderer.domElement.remove();
           this.releaseCanvas();
+          this.room.dispose();
           for (const cleanup of this.cleanup)
               cleanup();
           this.scene.traverse(object => {
@@ -28172,17 +28374,25 @@ void main() {
                   material.dispose();
           });
           this.renderer.dispose();
+          if (!this.renderer.getContext().isContextLost())
+              this.renderer.forceContextLoss();
       }
       setCanvas(canvas) {
           this.releaseCanvas();
           const texture = new CanvasTexture(canvas);
           texture.colorSpace = SRGBColorSpace;
           this.appTexture.value = texture;
+          this.fitScreen(canvas);
+      }
+      fitScreen(canvas) {
+          const { width, height } = this.deviceSize;
+          const scale = Math.min((width - 0.005) / canvas.width, (height - 0.005) / canvas.height);
+          this.screen.scale.set(canvas.width * scale, canvas.height * scale, 1);
       }
       releaseCanvas() {
-          if (this.appTexture.value !== dummyCanvasTexture)
-              this.appTexture.value.dispose();
-          this.appTexture.value = dummyCanvasTexture;
+          var _a;
+          (_a = this.appTexture.value) === null || _a === void 0 ? void 0 : _a.dispose();
+          this.appTexture.value = null;
       }
       updateCameraTransform(positionArray, quaternionArray) {
           this.camera.position.fromArray(positionArray);
@@ -31122,6 +31332,7 @@ void main() {
           return this.root.isConnected && this.root.ownerDocument === document && this.root.parentNode === this.parent;
       }
       update() {
+          var _a;
           const window = this.realm, document = window.document;
           if (this.disposed)
               return;
@@ -31143,6 +31354,15 @@ void main() {
               this.height *= scale;
               this.root.style.setProperty('width', `${this.width}px`, 'important');
               this.root.style.setProperty('height', `${this.height}px`, 'important');
+          }
+          if (((_a = this.scene.controls) === null || _a === void 0 ? void 0 : _a.view) === 'device') {
+              const rect = this.scene.contentRect();
+              if (rect) {
+                  const transform = `translate(${rect.left}px, ${rect.top}px) scale(${rect.width / this.width}, ${rect.height / this.height})`;
+                  this.root.style.setProperty('transform', transform, 'important');
+              }
+              this.root.style.setProperty('display', rect && !document.hidden ? this.display : 'none', 'important');
+              return;
           }
           const { screen, camera, renderer } = this.scene;
           screen.updateWorldMatrix(true, false);
@@ -31217,7 +31437,7 @@ void main() {
           this.features = config.features || [];
           this.position = copy(create$2(), DEFAULT_HEADSET_POSITION);
           this.quaternion = create();
-          this.scale = fromValues(1, 1, 1);
+          this.scale = fromValues$2(1, 1, 1);
           this.gamepads = [];
           this.gamepadInputSources = [];
           this.stereoEffectEnabled = config.stereoEffect !== undefined ? config.stereoEffect : true;
@@ -31254,19 +31474,18 @@ void main() {
       }
       onBaseLayerSet(sessionId, layer) {
           const session = this.sessions.get(sessionId);
-          if (session.immersive && session.baseLayer) {
+          if (session.immersive && !session.ar && session.baseLayer)
               this._removeBaseLayerCanvasFromDiv(sessionId);
-          }
           session.baseLayer = layer;
-          if (session.immersive && session.baseLayer) {
+          if (!session.immersive)
+              return;
+          if (session.ar) {
+              if (!this.div.isConnected)
+                  this.global.document.body.appendChild(this.div);
+              this.arScene.setCanvas(layer._presentationCanvas);
+          }
+          else {
               this._appendBaseLayerCanvasToDiv(sessionId);
-              if (session.ar) {
-                  const canvas = session.baseLayer._presentationCanvas;
-                  this.arScene.setCanvas(canvas);
-                  if (canvas instanceof this.global.HTMLCanvasElement && canvas.parentElement) {
-                      canvas.parentElement.removeChild(canvas);
-                  }
-              }
           }
       }
       isSessionSupported(mode) {
@@ -31309,58 +31528,45 @@ void main() {
                   }
           }
           if (mode === 'immersive-ar') {
-              if (!this.arScene) {
-                  this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
-                  this.arScene.onSceneToolUpdate = () => this.publishSession();
-                  this.arScene.onCameraPoseUpdate = (positionArray, quaternionArray) => {
-                      this._updatePose(positionArray, quaternionArray);
-                      this.arScene.updateCameraTransform(positionArray, quaternionArray);
-                      this._notifyPoseUpdate();
-                  };
-                  this.arScene.onTabletPoseUpdate = (positionArray, quaternionArray) => {
-                      const active = this.immersiveSession;
-                      if (!active || active.ended || !active.ar)
-                          return;
-                      const pose = this.tabletPose(active);
-                      if (positionArray.every((value, i) => value === pose.position[i]) &&
-                          quaternionArray.every((value, i) => value === pose.orientation[i]))
-                          return;
-                      this._updateInputPose(positionArray, quaternionArray, 1);
-                      this.arScene.updateTabletTransform(positionArray, quaternionArray);
-                      this._notifyInputPoseUpdate(1);
-                  };
-              }
-              if (!this.room.hall) {
-                  this.pendingRoom = session.id;
-                  this.notify('webxr-virtual-room-request', { sessionId: session.id });
-              }
+              const scene = this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
+              scene.fitScreen(this.resolution);
+              scene.onControlsUpdate = () => this.publishSession();
+              scene.onCameraPoseUpdate = (position, quaternion) => {
+                  this._updatePose(position, quaternion);
+                  this._notifyPoseUpdate();
+              };
               const camera = this.cameraPose(session);
-              this.arScene.updateCameraTransform(camera.position, camera.orientation);
+              scene.updateCameraTransform(camera.position, camera.orientation);
               if (this.handheld) {
-                  const scene = this.arScene;
-                  if (scene.sceneTool !== 'translate')
-                      scene.setSceneTool('translate');
                   const tablet = this.tabletPose(session);
                   scene.updateTabletTransform(tablet.position, tablet.orientation);
-                  scene.onTouch = position => {
+                  scene.onDeviceMove = (position, orientation) => {
+                      session.tabletPose = { position, orientation };
+                      this.publishSession();
+                  };
+                  scene.onTabletPoseUpdate = (position, quaternion) => {
+                      const pose = this.tabletPose(session);
+                      if (position.every((value, i) => value === pose.position[i]) &&
+                          quaternion.every((value, i) => value === pose.orientation[i]))
+                          return;
+                      this._updateInputPose(position, quaternion, 1);
+                      this._notifyInputPoseUpdate(1);
+                  };
+                  scene.onTouch = (u, v) => {
                       if (session.ended || this.global.document.hidden)
                           return;
-                      const pointer = this.gamepads[0].pose;
-                      this._updateInputPose(position, pointer.orientation, 0);
-                      session.touching = true;
-                      this.sampleTouch(session);
-                      scene.updatePointerTransform(pointer.position, pointer.orientation);
-                      this._notifyInputPoseUpdate(0);
+                      session.input.touch(2 * u - 1, 2 * v - 1);
                   };
-                  scene.onRelease = reason => {
-                      session.touching = false;
-                      if (reason === 'cancel-all')
+                  scene.onRelease = cancel => {
+                      if (cancel)
                           session.input.cancelContacts();
                       else
-                          session.input.release(reason === 'cancel');
+                          session.input.release();
                   };
               }
-              this.arScene.inject(this.div);
+              scene.inject(this.div, () => this.endSession(session.id));
+              this.pendingRoom = session.id;
+              this.notify('webxr-virtual-room-request', { sessionId: session.id });
           }
           if (immersive) {
               this.dispatchEvent('@@webxr-polyfill/vr-present-start', session.id);
@@ -31390,33 +31596,24 @@ void main() {
           var _a;
           return (_a = session.tabletPose) !== null && _a !== void 0 ? _a : this.gamepads[1].pose;
       }
-      sampleTouch(session, sampledView) {
-          var _a;
-          if (!session.touching)
-              return;
-          const tablet = this.tabletPose(session), pointer = this.gamepads[0].pose;
-          const view = sampledView !== null && sampledView !== void 0 ? sampledView : (_a = viewerMatrices(tablet.position, tablet.orientation, this.scale)) === null || _a === void 0 ? void 0 : _a.view;
-          const contact = view && tabletCoordinates(view, pointer.position, pointer.orientation, this.deviceSize.width, this.deviceSize.height);
-          if (contact === null || contact === void 0 ? void 0 : contact.touching)
-              session.input.touch(contact.x, -contact.y);
-          else
-              session.input.release();
-      }
       setInputHidden(sessionId, hidden) {
-          var _a;
+          var _a, _b;
           const session = this.immersiveSession;
           if ((session === null || session === void 0 ? void 0 : session.id) !== sessionId)
               return;
           session.input.setHidden(hidden);
           if (hidden && this.handheld) {
-              (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.cancelTouch();
-              session.touching = false;
+              (_b = (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.controls) === null || _b === void 0 ? void 0 : _b.cancel();
           }
       }
       onFrameStart(sessionId, time, renderState) {
-          var _a;
+          var _a, _b;
           const session = this.sessions.get(sessionId);
           const layer = session.baseLayer;
+          if (session.ar)
+              (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.updateControls(time);
+          if (session.ended)
+              return [];
           const viewer = this.handheld ? this.tabletPose(session) : this.cameraPose(session);
           const mode = !session.immersive ? 'inline' : this.handheld ? 'mono' : 'stereo';
           const frame = sampleFrame(time, mode, viewer, this.scale, { ...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight });
@@ -31434,13 +31631,15 @@ void main() {
                   this.arScene.applicationAspects = [left.aspect, right.aspect];
           }
           if (this.handheld) {
-              this.sampleTouch(session, session.matrices.view);
               const { steps, commit } = session.input.sampleContacts();
               session.commit = commit;
               const batches = [];
+              const inverse = steps.length && invert(create$3(), frame.projections.none.matrix);
               for (const { id, x, y, actions, retire } of steps) {
-                  const ray = tabletRay(session.matrices.world, x, y, this.deviceSize.width, this.deviceSize.height);
-                  const raw = (_a = session.screen) !== null && _a !== void 0 ? _a : { handedness: 'none', targetRayMode: 'screen',
+                  if (!inverse)
+                      continue;
+                  const ray = tabletRay(session.matrices.world, inverse, x, y);
+                  const raw = (_b = session.screen) !== null && _b !== void 0 ? _b : { handedness: 'none', targetRayMode: 'screen',
                       profiles: ['generic-touchscreen'], gamepad: null, ray };
                   raw.ray = ray;
                   session.screen = retire ? undefined : raw;
@@ -31476,6 +31675,13 @@ void main() {
           if (this.handheld)
               this._hitTest(sessionId, this.hitTestSourcesForTransientInput, this.hitTestResultsForTransientInput);
       }
+      presentAR(sessionId, submitted) {
+          var _a, _b, _c;
+          const session = this.sessions.get(sessionId);
+          if (!(session === null || session === void 0 ? void 0 : session.ar) || session.ended)
+              return;
+          (_a = this.arScene) === null || _a === void 0 ? void 0 : _a.present(submitted, session.matrices.world, (_c = (_b = session.frame) === null || _b === void 0 ? void 0 : _b.projections.none) === null || _c === void 0 ? void 0 : _c.matrix);
+      }
       onFrameEnd(sessionId) {
           var _a;
           const session = this.sessions.get(sessionId);
@@ -31507,11 +31713,10 @@ void main() {
                   this._removeBaseLayerCanvasFromDiv(sessionId);
               if (session.ar && this.arScene) {
                   this.pendingRoom = undefined;
-                  if (!this.room.hall)
-                      this.room.hall = null;
                   this.roomFrame = null;
-                  this.arScene.eject();
-                  this.arScene.releaseCanvas();
+                  this.arScene.dispose();
+                  this.arScene = null;
+                  this.room = new VirtualRoom();
               }
               this.div.remove();
               this.immersiveSession = undefined;
@@ -31701,7 +31906,7 @@ void main() {
           else if (session.ar && this.arScene) {
               this.notifySession({ sessionId, mode: 'immersive-ar', handheld: true,
                   device: snapshot(this.tabletPose(session)), observer: camera,
-                  view: session.view, deviceTool: session.deviceTool, sceneTool: this.arScene.sceneTool });
+                  view: this.arScene.controls.view, deviceTool: this.arScene.controls.deviceTool, sceneTool: this.arScene.sceneTool });
           }
       }
       _updateStereoEffect(enabled) {
@@ -31790,7 +31995,7 @@ void main() {
       _setupEventListeners() {
           this.global.addEventListener('webxr-session-query', () => this.publishSession());
           this.global.addEventListener('webxr-session-command', event => {
-              var _a, _b, _c;
+              var _a, _b, _c, _d;
               const sessionId = (_a = event.detail) === null || _a === void 0 ? void 0 : _a.sessionId;
               const command = readCommand((_b = event.detail) === null || _b === void 0 ? void 0 : _b.command);
               const session = this.immersiveSession;
@@ -31798,13 +32003,14 @@ void main() {
                   return;
               if (!this.handheld && !('target' in command && command.target === 'device'))
                   return;
+              const controls = (_c = this.arScene) === null || _c === void 0 ? void 0 : _c.controls;
               switch (command.kind) {
                   case 'view':
-                      session.view = command.view;
-                      break;
+                      controls === null || controls === void 0 ? void 0 : controls.setView(command.view);
+                      return;
                   case 'device-tool':
-                      session.deviceTool = command.tool;
-                      break;
+                      controls === null || controls === void 0 ? void 0 : controls.setView(controls.view, command.tool);
+                      return;
                   case 'scene-tool':
                       this.arScene.setSceneTool(command.tool);
                       return;
@@ -31819,7 +32025,7 @@ void main() {
                       }
                       else {
                           session.cameraPose = { position: new Float32Array(position), orientation: new Float32Array(quaternion) };
-                          (_c = this.arScene) === null || _c === void 0 ? void 0 : _c.updateCameraTransform(position, quaternion);
+                          (_d = this.arScene) === null || _d === void 0 ? void 0 : _d.updateCameraTransform(position, quaternion);
                       }
                       break;
                   }
@@ -31832,7 +32038,6 @@ void main() {
                   if (session.immersive && !session.ended)
                       this.endSession(session.id);
               }
-              const wasHandheld = this.handheld;
               this.modes = config.modes || DEFAULT_MODES;
               this.features = config.features || [];
               this.domOverlayPreview = config.domOverlayPreview === true;
@@ -31841,12 +32046,6 @@ void main() {
               this.emulationMode = config.emulationMode || (this.handheld ? 'immersive-ar' : 'immersive-vr');
               this.resolution = config.resolution || DEFAULT_RESOLUTION;
               this.deviceSize = config.size || DEFAULT_DEVICE_SIZE;
-              if (wasHandheld !== this.handheld && this.arScene) {
-                  this.room.dispose();
-                  this.room = new VirtualRoom();
-                  this.arScene.dispose();
-                  this.arScene = null;
-              }
               this._initializeControllers(config);
           });
           this.global.addEventListener('webxr-pose', event => {
@@ -31904,12 +32103,9 @@ void main() {
   let SESSION_ID = 0;
   class Session {
       constructor(mode, enabledFeatures) {
-          this.view = 'scene';
-          this.deviceTool = 'touch';
           this.input = new SessionInput();
           this.matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1]);
           this.controllers = [];
-          this.touching = false;
           this.mode = mode;
           this.immersive = mode == 'immersive-vr' || mode == 'immersive-ar';
           this.vr = mode === 'immersive-vr';
@@ -32637,7 +32833,7 @@ void main() {
               this._hitSources = new Set();
               this._transientSources = new Set();
               this.tick = (time) => {
-                  var _a, _b, _c, _d, _e;
+                  var _a, _b, _c, _d, _e, _f;
                   if (this.ended)
                       return;
                   this.frameHandle = this._device.requestAnimationFrame(this.tick);
@@ -32658,10 +32854,19 @@ void main() {
                           this._device.onBaseLayerSet(this._id, this.presentation);
                       }
                   }
-                  if (!this.presentation || this.presentation.context.isContextLost())
+                  if (!this.presentation) {
+                      (_e = this.overlay) === null || _e === void 0 ? void 0 : _e.update();
                       return;
+                  }
+                  if (this.presentation.context.isContextLost()) {
+                      if (this._mode === 'immersive-ar')
+                          void this.end();
+                      return;
+                  }
                   const steps = this._device.onFrameStart(this._id, time, { depthNear: this.renderState.depthNear,
-                      depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_e = this.renderState.inlineVerticalFieldOfView) !== null && _e !== void 0 ? _e : Math.PI / 2 });
+                      depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_f = this.renderState.inlineVerticalFieldOfView) !== null && _f !== void 0 ? _f : Math.PI / 2 });
+                  if (this.ended)
+                      return;
                   this._viewer._update();
                   for (const step of steps) {
                       __classPrivateFieldGet(this, _XRSession_instances, "m", _XRSession_deliverInput).call(this, step, time);
@@ -32704,8 +32909,10 @@ void main() {
                       if (!this.ended && !this.presentation.context.isContextLost()) {
                           if (layers === null || layers === void 0 ? void 0 : layers.length)
                               layers[0]._binding._compose(frame, layers);
-                          this.presentation._present(this.presentationChanged);
+                          const submitted = this.presentation._present(this.presentationChanged);
                           this.presentationChanged = false;
+                          if (this._mode === 'immersive-ar')
+                              this._device.presentAR(this._id, !!submitted);
                       }
                   }
                   finally {

@@ -12,27 +12,24 @@ import {
   WebGLRenderTarget,
   PerspectiveCamera,
   PlaneGeometry,
-  Raycaster,
   Scene,
   SRGBColorSpace,
-  SphereGeometry,
-  Vector2
+  SphereGeometry
 } from 'three';
-import { TransformControls } from 'three/addons/controls/TransformControls.js'
+import {TransformControls} from 'three/addons/controls/TransformControls.js';
 import MyControls from './MyControls';
 import type DOMOverlay from './DOMOverlay';
 import type {VirtualRoom} from './VirtualRoom';
+import {fitView} from './math/views';
+import type {ReadonlyMat4} from 'gl-matrix';
+import HandheldControls from './HandheldControls';
+import type {PolyfillGlobal} from '../types/polyfill';
 import type {DeviceSize} from '../types/contracts';
 
 // @TODO: These default values should be imported from somewhere common place
 const DEFAULT_CAMERA_POSITION = [0, 1.6, 0];
 const DEFAULT_TABLET_POSITION = [0, 1.6, -0.2];
 const DEFAULT_POINTER_POSITION = [0, 1.6, -0.15];
-
-const dummyCanvasTexture = new CanvasTexture<HTMLCanvasElement | OffscreenCanvas>(document.createElement('canvas'));
-dummyCanvasTexture.colorSpace = SRGBColorSpace;
-const raycaster = new Raycaster();
-type TouchEnd = 'release' | 'cancel' | 'cancel-all';
 
 export default class ARScene {
   renderer!: WebGLRenderer;
@@ -44,27 +41,24 @@ export default class ARScene {
   tabletCamera!: PerspectiveCamera;
   stereoEffectEnabled = true;
   domOverlay: DOMOverlay | null = null;
-  sceneTool: SceneTool = 'translate';
-  setSceneTool!: (tool: SceneTool) => void;
-  onSceneToolUpdate?: () => void;
+  controls?: HandheldControls;
+  get sceneTool() { return this.controls?.sceneTool ?? 'disabled'; }
+  setSceneTool(tool: SceneTool) { this.controls?.setSceneTool(tool); }
+  onControlsUpdate?: () => void;
+  onCameraPoseUpdate?: (position: number[], quaternion: number[]) => void;
+  onDeviceMove?: (position: number[], quaternion: number[]) => void;
+  onTabletPoseUpdate?: (position: number[], quaternion: number[]) => void;
+  onTouch?: (u: number, v: number) => void;
+  onRelease?: (cancel?: boolean) => void;
   private disposed = false;
-  private resetControls = () => {};
-  private cancelTransform = () => {};
+  private events = new this.realm.AbortController();
   private cleanup: (() => void)[] = [];
-  private readonly appTexture = {value: dummyCanvasTexture};
-  private touchPointerId: number | null = null;
-  onCameraPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
-  onTabletPoseUpdate: ((position: number[], quaternion: number[]) => void) | null;
-  onTouch: ((position: number[]) => void) | null;
-  onRelease: ((reason?: TouchEnd) => void) | null;
+  private readonly appTexture: {value: CanvasTexture<HTMLCanvasElement | OffscreenCanvas> | null} = {value: null};
+  private render!: () => void;
+  private observer!: MyControls;
 
-  constructor(private room: VirtualRoom, deviceSize: DeviceSize, private handheld = true, private realm: Window = window) {
-
-    this.onCameraPoseUpdate = null;
-    this.onTabletPoseUpdate = null;
-    this.onTouch = null; // callback fired when mouse clicks the tablet screen
-    this.onRelease = null; // callback fired when the tablet screen touch is released
-
+  constructor(readonly room: VirtualRoom, private deviceSize: DeviceSize, private handheld = true,
+    private realm: PolyfillGlobal = window) {
     this._init(deviceSize);
   }
 
@@ -79,12 +73,13 @@ export default class ARScene {
 
     if (!context) throw new Error('WebXR Emulator AR rendering requires WebGL2.');
     const renderer = new WebGLRenderer({canvas, context});
+    renderer.setClearColor(0x000000, 1);
     renderer.setSize(width, height);
     renderer.setPixelRatio(window.devicePixelRatio);
-    renderer.domElement.oncontextmenu = () => { return false; };
+    this.renderer = renderer;
+    if (!this.handheld) canvas.addEventListener('contextmenu', event => event.preventDefault(), {signal: this.events.signal});
 
-    // Using 1024 without any special reasons so far
-    const renderTarget = new WebGLRenderTarget(1024, 1024);
+    const renderTarget = new WebGLRenderTarget(1, 1);
 
     const scene = new Scene();
     scene.add(this.room.root);
@@ -93,8 +88,6 @@ export default class ARScene {
     const camera = new PerspectiveCamera(90, width / height, 0.001, 1000.0);
     camera.position.fromArray(DEFAULT_CAMERA_POSITION);
 
-    // @TODO: near and far should be from renderState
-    // @TODO: Proper fov
     const tabletCamera = new PerspectiveCamera(90, deviceSize.width / deviceSize.height, 0.1, 1000.0);
 
     // Convert the legacy light intensity to modern physical units.
@@ -102,13 +95,12 @@ export default class ARScene {
     light.position.set(-1, 1, -1);
     scene.add(light);
 
-    const outsideFrameWidth = 0.005;
     const screen = new Mesh(
-      new PlaneGeometry(deviceSize.width - outsideFrameWidth, deviceSize.height - outsideFrameWidth),
+      new PlaneGeometry(1, 1),
       new MeshBasicMaterial({color: 0xffffff, map: renderTarget.texture, toneMapped: false})
     ) as Mesh & {material: MeshBasicMaterial};
     screen.position.z = deviceSize.depth * 0.5 + 0.0001;  // 0.0001 is for not hiding the screen by the device
-    screen.add(tabletCamera);
+    if (this.handheld) tabletCamera.matrixAutoUpdate = false;
 
     // The render target contains linear light; CanvasTexture is tagged sRGB so
     // WebGL2 decodes it on sampling. Composite straight alpha in linear light,
@@ -146,10 +138,7 @@ export default class ARScene {
     // Controls
 
     const cameraControls = new MyControls(camera, renderer.domElement);
-    this.resetControls = () => {
-      cameraControls.enabled = false;
-      cameraControls.enabled = true;
-    };
+    this.observer = cameraControls;
     cameraControls.addEventListener('change', () => {
       if (this.onCameraPoseUpdate) {
         this.onCameraPoseUpdate(camera.position.toArray(), camera.quaternion.toArray());
@@ -159,10 +148,6 @@ export default class ARScene {
     const transformControls = new TransformControls(camera, renderer.domElement);
     transformControls.setMode('translate');
     transformControls.attach(tablet);
-    let transformPointerId: number | null = null;
-    canvas.addEventListener('pointerdown', event => {
-      if (event.button === 0 && !transformControls.dragging) transformPointerId = event.pointerId;
-    }, true);
     // Hover and tool switches also fire 'change'. Only an object edit should
     // publish the phone pose to the panel's shared startup transform.
     transformControls.addEventListener('objectChange', () => {
@@ -170,138 +155,19 @@ export default class ARScene {
         this.onTabletPoseUpdate(tablet.position.toArray(), tablet.quaternion.toArray());
       }
     });
-    transformControls.addEventListener('mouseDown', () => {
-      cameraControls.enabled = false;
-    });
-    transformControls.addEventListener('mouseUp', () => {
-      transformPointerId = null;
-      cameraControls.enabled = this.touchPointerId === null;
-    });
-    scene.add(transformControls.getHelper());
+    const helper = transformControls.getHelper();
+    scene.add(helper);
     if (!this.handheld) {
-      transformControls.enabled = false;
-      transformControls.getHelper().visible = false;
-      tablet.visible = false;
-      screen.remove(tabletCamera);
+      transformControls.enabled = helper.visible = tablet.visible = false;
+    } else {
+      this.controls = new HandheldControls(this, cameraControls, transformControls, this.events.signal);
     }
-    this.cleanup.push(() => { cameraControls.dispose(); transformControls.dispose(); renderTarget.dispose(); });
-
-    // Raycasting for
-    //   - switching transform operation mode by left clicking
-    //   - firing input event by right clicking the tablet
-
-    const mouse = new Vector2();
-    const targetObjects = [screen, tablet];
-
-    let mouseDownTime: number | null = null;
-    this.cancelTransform = () => {
-      mouseDownTime = null;
-      if (!transformControls.dragging) return;
-      // Disabled or detached controls miss pointerup. End the drag without
-      // undoing edits, then reconnect to remove Three's drag-only move listener.
-      if (transformPointerId !== null && transformPointerId !== this.touchPointerId &&
-          canvas.hasPointerCapture(transformPointerId)) canvas.releasePointerCapture(transformPointerId);
-      transformControls.pointerUp(null);
-      transformControls.connect(canvas);
-    };
-    this.setSceneTool = tool => {
-      if (tool !== this.sceneTool) {
-        this.cancelTransform();
-        this.finishTouch('cancel-all');
-      }
-      this.sceneTool = tool;
-      transformControls.getHelper().visible = transformControls.enabled = tool !== 'disabled';
-      if (tool !== 'disabled') transformControls.setMode(tool);
-      this.onSceneToolUpdate?.();
-    };
-
-    const raycast = (event: MouseEvent) => {
-      const rect = renderer.domElement.getBoundingClientRect();
-      // left-top (0, 0), right-bottom (1, 1)
-      const point = {
-        x: (event.clientX - rect.left) / rect.width,
-        y: (event.clientY - rect.top) / rect.height
-      };
-      mouse.set(point.x * 2 - 1, -(point.y * 2) + 1);
-      raycaster.setFromCamera(mouse, camera);
-      return raycaster.intersectObjects(targetObjects, false);
-    };
-
-    const startTouch = (event: PointerEvent) => {
-      if (!this.handheld || event.button !== 2 || this.touchPointerId !== null) return;
-      const [hit] = raycast(event);
-      if (hit?.object !== screen) return;
-      // The phone must receive an outside release even with TransformControls disabled.
-      if (!document.pointerLockElement) canvas.setPointerCapture(event.pointerId);
-      this.touchPointerId = event.pointerId;
-      cameraControls.enabled = false;
-      this.onTouch?.(hit.point.toArray());
-    };
-    const cancelPointer = (event: PointerEvent) => {
-      if (event.pointerId === this.touchPointerId) this.cancelTouch();
-    };
-    renderer.domElement.addEventListener('pointerdown', event => {
-      // A second pointer's compatibility mouse click would switch tools and cancel the held touch.
-      if (this.touchPointerId !== null && event.pointerId !== this.touchPointerId) {
-        event.preventDefault();
-        return;
-      }
-      startTouch(event);
+    this.cleanup.push(() => {
+      cameraControls.dispose();
+      helper.removeFromParent();
+      transformControls.dispose();
+      renderTarget.dispose();
     });
-    renderer.domElement.addEventListener('pointercancel', cancelPointer);
-    renderer.domElement.addEventListener('lostpointercapture', cancelPointer);
-    renderer.domElement.addEventListener('pointerup', event => {
-      // Complete a normal release before its implicit lostpointercapture.
-      if (event.pointerId === this.touchPointerId && event.button === 2) this.finishTouch();
-    });
-    renderer.domElement.addEventListener('pointermove', event => {
-      // With another button held, right-button changes arrive as pointermove.
-      if (event.button === 2 && (event.buttons & 2)) return startTouch(event);
-      if (event.pointerId !== this.touchPointerId) return;
-      if (event.button === 2) return this.finishTouch();
-      const [hit] = raycast(event);
-      if (hit?.object !== screen) return this.finishTouch();
-      this.onTouch?.(hit.point.toArray());
-    });
-    const cancel = () => this.finishTouch('cancel-all');
-    window.addEventListener('blur', cancel);
-    this.cleanup.push(() => window.removeEventListener('blur', cancel));
-
-    renderer.domElement.addEventListener('mousedown', event => {
-      if (!this.handheld) return;
-      if (event.button === 0) {
-        // left click for translate operation mode
-        mouseDownTime = null;
-        if (!transformControls.dragging && raycast(event).length > 0) {
-          mouseDownTime = performance.now();
-        }
-      }
-      event.preventDefault();
-    }, false);
-
-    renderer.domElement.addEventListener('mouseup', event => {
-      if (!this.handheld) return;
-      if (event.button === 0) {
-        // left click for translate operation mode
-        if (mouseDownTime === null) {
-          return;
-        }
-        const mouseUpTime = performance.now();
-        const thresholdTime = 300;
-        if (mouseUpTime - mouseDownTime > thresholdTime) {
-          return;
-        }
-        this.setSceneTool(this.sceneTool === 'disabled' ? 'translate' :
-          this.sceneTool === 'translate' ? 'rotate' : 'disabled');
-      }
-      event.preventDefault();
-    }, false);
-
-    renderer.domElement.addEventListener('mousemove', event => {
-      event.preventDefault();
-    }, false);
-
-    // animation frame
 
     // MR composites the same application texture over a stereo virtual room,
     // without the handheld phone or its touch gizmo in the headset view.
@@ -315,16 +181,12 @@ export default class ARScene {
     compositeScene.add(composite);
     this.cleanup.push(() => { composite.geometry.dispose(); composite.material.dispose(); });
 
-    const animate = (time: number) => {
-      if (this.disposed) return;
-      window.requestAnimationFrame(animate);
-      if (!renderer.domElement.isConnected) return;
-      this.room.frame(time);
+    this.render = () => {
+      if (this.disposed || !canvas.isConnected || context.isContextLost()) return;
+      if (renderer.getPixelRatio() !== window.devicePixelRatio) onResize();
+      const {drawingBufferWidth: width, drawingBufferHeight: height} = context;
+      if (!width || !height) return;
       if (!this.handheld) {
-        cameraControls.update();
-        this.appTexture.value.needsUpdate = true;
-        const width = renderer.domElement.width;
-        const height = renderer.domElement.height;
         if (renderTarget.width !== width || renderTarget.height !== height) renderTarget.setSize(width, height);
         const eyes = this.stereoEffectEnabled ? [-0.02, 0.02] : [-0.02];
         const eyeCamera = tabletCamera;
@@ -348,40 +210,40 @@ export default class ARScene {
         renderer.setRenderTarget(null);
         renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
         renderer.render(compositeScene, compositeCamera);
+        this.domOverlay?.update();
         return;
       }
 
-      // First pass. Rendering ARScene to renderTarget.
-
-      screen.visible = false;
-      scene.traverse(object => {
-        if (object.userData.virtual) {
-          object.visible = true;
-        }
-      });
+      const rect = this.contentRect();
+      if (!rect) {
+        this.domOverlay?.update();
+        return;
+      }
+      const device = this.controls!.view === 'device';
+      // The optical camera is independent of both the model and its bezel.
+      const pointerVisible = pointer.visible, helperVisible = helper.visible;
+      tablet.visible = pointer.visible = helper.visible = false;
+      const image = this.appTexture.value!.image;
+      renderTarget.setSize(image.width, image.height);
       renderer.setRenderTarget(renderTarget);
       renderer.render(scene, tabletCamera);
-
-      // Second pass. Rendering ARScene and screen.
-      // renderTarget and WebXR app Canvas is mixed on screen.
-
-      cameraControls.update();
-      // @TODO: If possible, update the canvas texture only when the canvas is updated
-      this.appTexture.value.needsUpdate = true;
-      screen.visible = true;
-      scene.traverse(object => {
-        if (object.userData.virtual) {
-          object.visible = false;
-        }
-      });
       renderer.setRenderTarget(null);
-      renderer.render(scene, camera);
+      tablet.visible = true;
+      pointer.visible = pointerVisible;
+      helper.visible = helperVisible;
+      const ratio = renderer.getPixelRatio();
+      if (device) {
+        const {x, y, width, height} = rect.viewport;
+        // Three's viewport setter takes logical units. The GL clear covers
+        // the whole buffer, leaving opaque black bars outside this viewport.
+        renderer.setViewport(x / ratio, y / ratio, width / ratio, height / ratio);
+        renderer.render(compositeScene, compositeCamera);
+      } else {
+        renderer.setViewport(0, 0, width / ratio, height / ratio);
+        renderer.render(scene, camera);
+      }
       this.domOverlay?.update();
     };
-
-    window.requestAnimationFrame(animate);
-
-    //
 
     const onResize = () => {
       const width = window.innerWidth;
@@ -391,10 +253,8 @@ export default class ARScene {
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
     };
-    window.addEventListener('resize', onResize);
-    this.cleanup.push(() => window.removeEventListener('resize', onResize));
+    window.addEventListener('resize', onResize, {signal: this.events.signal});
 
-    this.renderer = renderer;
     this.scene = scene;
     this.camera = camera;
     this.screen = screen;
@@ -403,51 +263,53 @@ export default class ARScene {
     this.tabletCamera = tabletCamera;
   }
 
-  inject(div: HTMLElement) {
-    const document = this.realm.document;
-    const appendCanvas = () => {
-      div.appendChild(this.renderer.domElement);
-    };
-
-    if (document.body) {
-      appendCanvas();
-    } else {
-      document.addEventListener('DOMContentLoaded', appendCanvas);
-    }
+  inject(div: HTMLElement, lost: () => void) {
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener('webglcontextlost', lost, {signal: this.events.signal});
+    div.appendChild(canvas);
   }
 
-  private finishTouch(reason: TouchEnd = 'release') {
-    const pointerId = this.touchPointerId;
-    // Blur and tool changes also cancel releases queued since the last frame, after pointerup.
-    if (pointerId === null && reason !== 'cancel-all') return;
-    if (pointerId !== null) {
-      // Leaving the screen can finish a selection before pointerup. Clear
-      // ownership first so lostpointercapture cannot cancel it.
-      this.touchPointerId = null;
-      const canvas = this.renderer.domElement;
-      if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
-      this.resetControls();
-    }
-    this.onRelease?.(reason);
+  contentRect() {
+    // A live overlay may precede the first layer. Its starting dimensions
+    // come from the profile until the app submits an actual viewport.
+    const image = this.appTexture.value?.image ?? {width: this.screen.scale.x, height: this.screen.scale.y};
+    const gl = this.renderer.getContext();
+    return fitView(this.renderer.domElement.getBoundingClientRect(), image.width, image.height,
+      gl.drawingBufferWidth, gl.drawingBufferHeight);
   }
 
-  cancelTouch() { this.finishTouch('cancel'); }
+  updateControls(time: number) {
+    this.observer.update();
+    this.controls?.update(time);
+  }
 
-  eject() {
-    this.onTouch = this.onRelease = null;
-    this.cancelTransform();
-    this.cancelTouch();
-    this.domOverlay?.dispose(); this.domOverlay = null;
-    const element = this.renderer.domElement;
-    element.remove();
-    this.resetControls();
-    this.released();
+  present(submitted: boolean, world: ReadonlyMat4, projection?: ReadonlyMat4) {
+    if (submitted) {
+      this.appTexture.value!.needsUpdate = true;
+      if (projection) {
+        const camera = this.tabletCamera;
+        camera.matrix.fromArray(world);
+        camera.matrix.decompose(camera.position, camera.quaternion, camera.scale);
+        camera.matrixWorldNeedsUpdate = true;
+        camera.projectionMatrix.fromArray(projection);
+        camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+      }
+    }
+    this.render();
   }
 
   dispose() {
+    if (this.disposed) return;
     this.disposed = true;
-    this.eject();
+    this.events.abort();
+    this.controls?.cancel();
+    this.domOverlay?.dispose();
+    this.domOverlay = null;
+    this.onTouch = this.onRelease = this.onControlsUpdate = undefined;
+    this.onCameraPoseUpdate = this.onTabletPoseUpdate = this.onDeviceMove = undefined;
+    this.renderer.domElement.remove();
     this.releaseCanvas();
+    this.room.dispose();
     for (const cleanup of this.cleanup) cleanup();
     this.scene.traverse(object => {
       const mesh = object as Mesh;
@@ -456,6 +318,7 @@ export default class ARScene {
       for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) material.dispose();
     });
     this.renderer.dispose();
+    if (!this.renderer.getContext().isContextLost()) this.renderer.forceContextLoss();
   }
 
   applicationAspects: readonly number[] | null = null;
@@ -465,11 +328,18 @@ export default class ARScene {
     const texture = new CanvasTexture(canvas);
     texture.colorSpace = SRGBColorSpace;
     this.appTexture.value = texture;
+    this.fitScreen(canvas);
+  }
+
+  fitScreen(canvas: {width: number; height: number}) {
+    const {width, height} = this.deviceSize;
+    const scale = Math.min((width - 0.005) / canvas.width, (height - 0.005) / canvas.height);
+    this.screen.scale.set(canvas.width * scale, canvas.height * scale, 1);
   }
 
   releaseCanvas() {
-    if (this.appTexture.value !== dummyCanvasTexture) this.appTexture.value.dispose();
-    this.appTexture.value = dummyCanvasTexture;
+    this.appTexture.value?.dispose();
+    this.appTexture.value = null;
   }
 
   updateCameraTransform(positionArray: ArrayLike<number>, quaternionArray: ArrayLike<number>) {

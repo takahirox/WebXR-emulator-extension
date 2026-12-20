@@ -136,7 +136,8 @@ export async function runFixedFoveation(page: Page, mode: SessionMode, handheld:
           gl.getExtension('WEBGL_lose_context')!.loseContext();
           await new Promise(resolve => setTimeout(resolve, 50));
           noGL(gl, () => { retained(base, `${label}/lost`); if (projection) retained(projection, `${label}/lost destroyed projection`); if (lostProjection) retained(lostProjection, `${label}/lost live projection`); }, label);
-          await session.end();
+          // Active AR presentation shuts down on context loss.
+          if (!session.ended) await session.end();
           noGL(gl, () => { retained(base, `${label}/ended`); if (projection) retained(projection, `${label}/ended projection`); if (lostProjection) retained(lostProjection, `${label}/ended lost projection`); }, label);
           check(session._webglLayers.size === 0, `${label}: no allocations resurrected`);
         } finally { if (!session.ended) await session.end(); gl.getExtension('WEBGL_lose_context')?.loseContext(); }

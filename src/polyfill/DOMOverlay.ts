@@ -96,6 +96,15 @@ export default class DOMOverlay {
       this.root.style.setProperty('width', `${this.width}px`, 'important');
       this.root.style.setProperty('height', `${this.height}px`, 'important');
     }
+    if (this.scene.controls?.view === 'device') {
+      const rect = this.scene.contentRect();
+      if (rect) {
+        const transform = `translate(${rect.left}px, ${rect.top}px) scale(${rect.width / this.width}, ${rect.height / this.height})`;
+        this.root.style.setProperty('transform', transform, 'important');
+      }
+      this.root.style.setProperty('display', rect && !document.hidden ? this.display : 'none', 'important');
+      return;
+    }
     const {screen, camera, renderer} = this.scene;
     screen.updateWorldMatrix(true, false); camera.updateWorldMatrix(true, false);
     screen.geometry.computeBoundingBox();

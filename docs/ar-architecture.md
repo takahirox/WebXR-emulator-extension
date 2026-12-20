@@ -1,6 +1,6 @@
 # Android AR interaction and emulator architecture
 
-Decision record for [#71](https://github.com/takahirox/WebXR-emulator-extension/issues/71) against [dev at 074a535](https://github.com/takahirox/WebXR-emulator-extension/tree/074a53583e94df3b3a41693af24fe4c3c90e6e32). This first increment covers the design and an [isolated experiment](#projection-experiment). The extension still uses the [observer controls](../README.md#how-to-control). Keep the parent open through the [implementation work](#implementation-sequence).
+Decision record for [#71](https://github.com/takahirox/WebXR-emulator-extension/issues/71) against [dev at 074a535](https://github.com/takahirox/WebXR-emulator-extension/tree/074a53583e94df3b3a41693af24fe4c3c90e6e32). The [projection experiment](#projection-experiment) is historical. Step 5 adds both views to the installed extensions. Android AR still starts in Scene until the panel migration in step 6. See the [current controls](../README.md#how-to-control).
 
 **Decision.** Keep the owned WebXR bindings and framebuffer path. Extract simulation and sensing incrementally. Replace the handheld interaction code and final presentation pass together. Start Android AR looking through the phone, with primary pointer input going to the application. Make the external camera a separate editing view. A view change is local presentation state for the current session.
 
@@ -38,15 +38,7 @@ Preserve the [capability matrix](webxr-conformance.md#negotiated-capability-matr
 
 ## Projection experiment
 
-Run [the prototype](ar-view-prototype.mjs) from the repository root with the locked dependencies and Playwright Chromium. It uses the checked-in bundle and a locally fulfilled test origin. No extension installation, network fixture or application edits are needed for this experiment.
-
-```sh
-npm ci
-npx playwright install chromium  # if missing
-node docs/ar-view-prototype.mjs
-```
-
-The harness starts a real emulated session on a button click, supplies the packaged hall and draws a small green target in an XRWebGLLayer at half scale. It copies the XR projection to the room camera and substitutes a flat quad sharing the phone material for the observer pass in Device View. It feeds an unprojected contact into the current virtual finger callback. The production implementation should use the existing full-screen pass and accept normalized contacts directly. The test's renderer interception and private access belong only to this experiment.
+The original harness used a half-scale XRWebGLLayer and a green target. It replaced the observer pass and fed contacts through the legacy virtual finger. The [installed-extension tests](../tests/handheld-views.ts) now exercise the same target, motion and view changes through the production compositor and native input. Run `npm run test:browser` and `npm run test:firefox` after [building both packages](#view-contract). The [numeric suite](../tests/view-math.ts) covers the original layout and additional projections with `npm run test:view-math`.
 
 The experiment ran against the baseline bundle with Node 26.12.1 and headless Chromium 156.0.8078.4 with software WebGL enabled.
 
@@ -56,7 +48,7 @@ The experiment ran against the baseline bundle with Node 26.12.1 and headless Ch
 | Press and release at that target | One `selectstart → select → selectend`. Viewer-relative screen ray scaled to z = −1 was (0.2812500, −0.5000003, −1). The first transient mesh hit reprojected to (0.75000001, 0.75000015) for expected (0.75, 0.75). |
 | Move phone 2 cm right through the existing pose event, then Device → Scene → Device | The green target moved to the projected phone screen and back. Frames advanced with the same layer, AR scene, renderer and context. Phone x stayed at 0.02 m. Explicit exit produced one end and detached the canvas. |
 
-This establishes feasibility at one interior point. The body proximity check still clips extreme horizontal contacts in this adapter. The fixed viewport, legacy camera offset, second animation loop and virtual finger are unsuitable as production mapping. The experiment does not exercise DevTools, an installed extension, pose gestures, overlay, arbitrary apps, exact background alignment or full disposal. Keep those checks in the linked work below.
+In production the [session frame](../src/polyfill/api/runtime.ts) drives both AR passes. [ARScene](../src/polyfill/ARScene.ts) updates its optical camera only on a fresh submission and reuses the last image and camera for observer redraws. [HandheldControls](../src/polyfill/HandheldControls.ts) maps canvas and model hits directly to normalized coordinates. The [projection functions](../src/polyfill/math/views.ts) derive rays from the active XR viewport. Session shutdown releases the scene and invalidates pending room loads.
 
 ## Target data flow
 

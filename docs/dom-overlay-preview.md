@@ -15,7 +15,7 @@ const session = await navigator.xr.requestSession('immersive-ar', {
 console.log(session.domOverlayState);
 ```
 
-No app event-listener replacement is needed. Mouse clicks, checkbox changes, text entry, input/change events, focus, and scrolling use browser-native controls. The root retains its DOM parent and identity. Android normally projects it onto the virtual phone; body roots and roots with fixed descendants use a flat panel. For small text or complex layout, **Android layout → Flat desktop panel** provides an explicit fallback without changing application API calls. Quest MR always uses one flat desktop panel above its MR preview. The panel is not duplicated into eye views and has no controller/hand targeting.
+No app event-listener replacement is needed. Mouse clicks, checkbox changes, text entry, input/change events, focus, and scrolling use browser-native controls. The root retains its DOM parent and identity. Android fits it to the image in Device and projects it onto the virtual phone in Scene. Body roots and roots with fixed descendants use a flat panel. For small text or complex layout, **Android layout → Flat desktop panel** provides an explicit fallback without changing application API calls. Quest MR always uses one flat desktop panel above its MR preview. The panel is not duplicated into eye views and has no controller/hand targeting.
 
 Both controls persist in local extension storage. Missing/invalid values default to off/automatic layout. Changing either control, profile or Quest mode ends an active immersive session before applying the new configuration. Opt-in alone does not present UI. The option is emulator configuration, not a privileged application permission.
 

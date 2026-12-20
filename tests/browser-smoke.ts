@@ -1,3 +1,4 @@
+import {handheldViews} from './handheld-views';
 import {runDeferredSessionRequest} from './session-request';
 import {startDeviceChangeProbe} from './events';
 import {runConformance} from './conformance';
@@ -929,6 +930,9 @@ try {
   await eventually(() => panel.evaluate(() => (document.querySelector('#domOverlayPreviewCheckbox') as HTMLInputElement | null)?.checked), value => value === true, 'preview opt-in restored after panel reload');
   await page.reload();
   assert.equal(await page.locator('[popover]').count(), 0, 'opt-in alone does not present an overlay after page reload');
+  await cdp.send('Emulation.setDeviceMetricsOverride', {width: 800, height: 640, deviceScaleFactor: 2, mobile: false});
+  await handheldViews(page);
+  await cdp.send('Emulation.setDeviceMetricsOverride', {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
   // The Three.js probe is restored by the existing page init script.
   console.log('Checking public Android interactive DOM overlay preview');
   const overlayPreviews = [await runDOMOverlayPreview(page, true, stopWorker)];

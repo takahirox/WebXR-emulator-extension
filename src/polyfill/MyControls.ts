@@ -40,6 +40,8 @@ export default class MyControls extends EventDispatcher<{change: {}}> {
   _panStart: Vector2;
   _panEnd: Vector2;
 
+  private readonly events = new AbortController();
+
   constructor(object: Object3D, domElement: HTMLElement) {
     super();
     this.object = object;
@@ -87,7 +89,7 @@ export default class MyControls extends EventDispatcher<{change: {}}> {
           this._panEnd.copy(this._panStart);
           break;
       }
-    }, false);
+    }, {signal: this.events.signal});
 
     domElement.addEventListener('mouseup', event => {
       if (!this.enabled || this.state === STATE.NONE) {
@@ -107,7 +109,7 @@ export default class MyControls extends EventDispatcher<{change: {}}> {
       // A quick drag can finish between animation frames; apply its final delta.
       this.update();
       this.state = STATE.NONE;
-    }, false);
+    }, {signal: this.events.signal});
 
     domElement.addEventListener('mousemove', event => {
       if (!this.enabled || this.state === STATE.NONE) {
@@ -124,7 +126,7 @@ export default class MyControls extends EventDispatcher<{change: {}}> {
           this._panEnd.copy(getMouseOnScreen(event));
           break;
       }
-    }, false);
+    }, {signal: this.events.signal});
 
     domElement.addEventListener('wheel', event => {
       if (!this.enabled) {
@@ -148,7 +150,7 @@ export default class MyControls extends EventDispatcher<{change: {}}> {
           break;
       }
       this.forwardCamera();
-    }, false);
+    }, {signal: this.events.signal});
 
     const vector2 = new Vector2();
     const getMouseOnScreen = (event: MouseEvent) => {
@@ -213,7 +215,8 @@ export default class MyControls extends EventDispatcher<{change: {}}> {
   }
 
   dispose() {
-    // @TODO: Implement
+    this.enabled = false;
+    this.events.abort();
   }
 
   get enabled() {

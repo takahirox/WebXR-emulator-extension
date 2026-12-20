@@ -391,7 +391,14 @@
         current = { revision, state };
         postMessage({ action: 'device-session-state', requestId: discovery.requestId, documentId, revision, state });
     });
+    const roomRequests = new Set();
+    function cancelRoomRequests() {
+        for (const request of roomRequests)
+            request.abort();
+        roomRequests.clear();
+    }
     window.addEventListener('pagehide', () => {
+        cancelRoomRequests();
         if (discovery && (current === null || current === void 0 ? void 0 : current.state.mode)) {
             postMessage({ action: 'device-session-state', requestId: discovery.requestId, documentId, revision: current.revision + 1,
                 state: { sessionId: current.state.sessionId, mode: null } });
@@ -431,6 +438,7 @@
         });
     }, false);
     window.addEventListener('device-leave-immersive', event => {
+        cancelRoomRequests();
         postMessage({
             action: 'device-leave-immersive'
         });
@@ -440,13 +448,17 @@
         const sessionId = (_a = event.detail) === null || _a === void 0 ? void 0 : _a.sessionId;
         if (!isIndex(sessionId) || !sessionId)
             return;
-        fetch(chrome.runtime.getURL('assets/hall_empty.glb')).then(response => {
-            return response.arrayBuffer();
-        }).then(buffer => {
-            dispatchCustomEvent('webxr-virtual-room-response', {
-                sessionId, buffer
-            });
-        });
+        const request = new AbortController();
+        roomRequests.add(request);
+        fetch(chrome.runtime.getURL('assets/hall_empty.glb'), { signal: request.signal })
+            .then(response => response.arrayBuffer())
+            .then(buffer => {
+            if (!request.signal.aborted)
+                dispatchCustomEvent('webxr-virtual-room-response', { sessionId, buffer });
+        })
+            .catch(error => { if (!request.signal.aborted)
+            console.error(error); })
+            .finally(() => roomRequests.delete(request));
     }, false);
     ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
         manager.loadFromStorage().then(() => {

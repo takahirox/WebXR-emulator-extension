@@ -62,20 +62,35 @@ export function unprojectRay(view: NonNullable<ReturnType<typeof rayProjection>>
   return {direction, depthScale};
 }
 
-// The existing handheld controls use the physical screen aspect and Y-down
-// gamepad axes. Keep that calibration separate from depth unprojection.
-export function tabletCoordinates(view: ReadonlyMat4, position: ReadonlyVec3, orientation: ReadonlyQuat,
-  width: number, height: number) {
-  const pointer = mat4.fromRotationTranslation(mat4.create(), orientation, position);
-  mat4.multiply(pointer, view, pointer);
-  const x = pointer[12] / (width * 0.5), y = pointer[13] / (height * 0.5);
-  return {x, y, touching: Math.abs(x) <= 1 && Math.abs(y) <= 1 && pointer[14] >= 0 && pointer[14] <= 0.01};
+interface Rectangle {left: number; top: number; width: number; height: number}
+
+// Fit in CSS first. Round the two edges independently in the actual drawing
+// buffer, including when a fractional DPR has truncated its dimensions.
+export function fitView(rect: Rectangle, width: number, height: number, bufferWidth: number, bufferHeight: number) {
+  if (![rect.width, rect.height, width, height, bufferWidth, bufferHeight].every(n => n > 0 && Number.isFinite(n))) return null;
+  const scale = Math.min(rect.width / width, rect.height / height);
+  const w = width * scale, h = height * scale;
+  const dx = (rect.width - w) / 2, dy = (rect.height - h) / 2;
+  const left = Math.round(dx * bufferWidth / rect.width), right = Math.round((dx + w) * bufferWidth / rect.width);
+  const top = Math.round(dy * bufferHeight / rect.height), bottom = Math.round((dy + h) * bufferHeight / rect.height);
+  if (right <= left || bottom <= top) return null;
+  return {left: rect.left + dx, top: rect.top + dy, width: w, height: h,
+    viewport: {x: left, y: bufferHeight - bottom, width: right - left, height: bottom - top}};
 }
 
-export function tabletRay(world: ReadonlyMat4, axisX: number, axisY: number, width: number, height: number) {
-  const x = axisX * width / height, y = -axisY;
-  const direction = vec3.normalize(vec3.create(), [x, y, -1]);
-  const rotation = quat.rotationTo(quat.create(), [0, 0, -1], direction);
-  const ray = mat4.fromRotationTranslation(mat4.create(), rotation, [x * 0.1, y * 0.1, -0.1]);
-  return applyOffset(world, ray);
+export function contactUV(rect: Rectangle, x: number, y: number) {
+  const u = (x - rect.left) / rect.width, v = (y - rect.top) / rect.height;
+  return u >= 0 && u < 1 && v >= 0 && v < 1 ? {u, v} : null;
+}
+
+// Screen axes are in [-1,1] with Y down. Preserve the historical origin on
+// z = -0.1 along the optical ray. The phone body never calibrates this ray.
+export function tabletRay(world: ReadonlyMat4, inverseProjection: ReadonlyMat4, axisX: number, axisY: number) {
+  const point = vec3.transformMat4(vec3.create(), [axisX, -axisY, -1], inverseProjection);
+  const origin = vec3.scale(vec3.create(), point, -0.1 / point[2]);
+  const [x, y, z] = vec3.normalize(point, point);
+  // Shortest rotation from -Z, without rotationTo's near-parallel snap.
+  const rotation = quat.fromValues(y, -x, 0, 1 - z);
+  quat.normalize(rotation, rotation);
+  return applyOffset(world, mat4.fromRotationTranslation(mat4.create(), rotation, origin));
 }

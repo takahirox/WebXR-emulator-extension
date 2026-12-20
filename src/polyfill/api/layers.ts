@@ -65,7 +65,7 @@ export class XRWebGLLayer extends XRLayer implements BaseLayer {
   get _presentationCanvas() { return webglStorage.get(this)?.canvas ?? this.context.canvas; }
   _clear() { webglStorage.get(this)?.clear(); }
   _activate(active: boolean) { const storage = webglStorage.get(this); if (storage) storage.active = active && storage.alive; }
-  _present(force = false) { webglStorage.get(this)?.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
+  _present(force = false) { return webglStorage.get(this)?.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
   _dispose() {
     webglStorage.get(this)?.dispose(); this._session._webglLayers.delete(this);
     this.context.canvas.removeEventListener('webglcontextlost', this.lost);

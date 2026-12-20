@@ -518,9 +518,18 @@ class XRSession extends SessionBase {
       this.presentation = this.renderState.baseLayer ?? this.renderState.layers?.[0]?._binding._presentation ?? null;
       if (this.presentation && this.presentation !== previous) { this.presentationChanged = true; this._device.onBaseLayerSet(this._id, this.presentation); }
     }
-    if (!this.presentation || this.presentation.context.isContextLost()) return;
+    if (!this.presentation) {
+      this.overlay?.update();
+      return;
+    }
+    if (this.presentation.context.isContextLost()) {
+      // A replacement submitted in the loss callback has already taken effect.
+      if (this._mode === 'immersive-ar') void this.end();
+      return;
+    }
     const steps = this._device.onFrameStart(this._id, time, {depthNear: this.renderState.depthNear,
       depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
+    if (this.ended) return;
     this._viewer._update();
     for (const step of steps) {
       this.#deliverInput(step, time);
@@ -545,7 +554,9 @@ class XRSession extends SessionBase {
       }
       if (!this.ended && !this.presentation.context.isContextLost()) {
         if (layers?.length) layers[0]._binding._compose(frame, layers);
-        this.presentation._present(this.presentationChanged); this.presentationChanged = false;
+        const submitted = this.presentation._present(this.presentationChanged);
+        this.presentationChanged = false;
+        if (this._mode === 'immersive-ar') this._device.presentAR(this._id, !!submitted);
       }
     } finally { frame._active = false; this.animationFrame = null; this.currentCallbacks = null; if (!this.ended) this._device.onFrameEnd(this._id); }
   };

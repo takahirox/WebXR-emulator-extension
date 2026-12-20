@@ -139,9 +139,9 @@ export class XRFramebuffer implements OpaqueFramebuffer {
   }
   present(stereo: boolean, force = false) {
     const gl = this.gl;
-    if (!this.alive || gl.isContextLost()) return;
+    if (!this.alive || gl.isContextLost()) return false;
     const update = force || this.dirty;
-    if (!update && stereo === this.lastStereo) return;
+    if (!update && stereo === this.lastStereo) return false;
     this.lastStereo = stereo; this.dirty = false;
     if (update) {
       preserve(gl, () => {
@@ -177,6 +177,7 @@ export class XRFramebuffer implements OpaqueFramebuffer {
       this.output.drawImage(this.canvas, 0, 0, Math.floor(width / 2), height, 0, 0, width, height);
       this.output.globalCompositeOperation = 'source-over';
     }
+    return true;
   }
   dispose() {
     if (!this.alive) return;
