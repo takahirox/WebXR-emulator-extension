@@ -27,7 +27,7 @@ export async function hapticCases(mode: SessionMode) {
     if (mode === 'inline' || s._device.handheld) {
       check(s.inputSources.length === 0, 'inline/idle phone has no controllers');
       if (mode !== 'inline') {
-        s._device.arScene.onTouch([0, 1.6, -0.2]); await frame(s);
+        s._device.arScene.onTouch(0.5, 0.5); await frame(s);
         check(s.inputSources.length === 1, 'phone touch exposes one transient source');
         for (const input of s.inputSources) check(input.gamepad === null, 'phone screen has no Gamepad');
         s._device.arScene.onRelease(); await frame(s);

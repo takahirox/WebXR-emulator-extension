@@ -1,3 +1,4 @@
+import {handheldViews} from './handheld-views';
 import assert from 'node:assert/strict';
 import {readFile, writeFile, mkdir} from 'node:fs/promises';
 import {launchFirefox, eventually} from './firefox-driver';
@@ -22,6 +23,18 @@ try {
   console.log('contract checks');
   const contract=report.contract=await runFirefoxContract(firefox,origin);
   console.log('contract',JSON.stringify(contract));
+  await configure(firefox, 'Generic Android Phone (ARCore)', 'immersive-ar');
+  for (const enabled of [true, false]) {
+    await firefox.panel(`const box=document.querySelector('#domOverlayPreviewCheckbox');
+      if (box.checked!==arguments[0]) box.click();`, [enabled]);
+    await eventually(() => firefox!.panel<boolean>(`return browser.storage.local.get('webxr-extension')
+      .then(r=>JSON.parse(r['webxr-extension']).domOverlayPreview)`), value => value === enabled, 'overlay setting');
+    if (enabled) {
+      await firefox.navigate(origin + '/csp');
+      await handheldViews(firefox);
+      report.handheldViews = 'passed';
+    }
+  }
   const results=report.results;
   for (const [profile, device, mode, app] of [
     ['quest-vr','Meta Quest 3','immersive-vr','/samples/immersive-vr-session.html'],

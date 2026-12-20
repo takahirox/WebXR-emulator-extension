@@ -59,10 +59,13 @@ try {
         // Hold the real packaged response across end and immediate re-entry.
         await page.evaluate(async () => {
           const w = window as any;
-          window.addEventListener('webxr-virtual-room-response', event => {
-            event.stopImmediatePropagation();
-            w.lateRoom = event.detail;
-          }, {capture: true, once: true});
+          const intercepted = new Promise<void>(resolve => {
+            window.addEventListener('webxr-virtual-room-response', event => {
+              event.stopImmediatePropagation();
+              w.lateRoom = event.detail;
+              resolve();
+            }, {capture: true, once: true});
+          });
           const first = await w.navigator.xr.requestSession('immersive-ar');
           w.oldId = w.projection.sessionId;
           for (const target of ['device', 'observer'] as const) {
@@ -72,6 +75,7 @@ try {
             }}));
           }
           w.moved = w.projection;
+          await intercepted; // Exit now aborts any unfinished extension fetch.
           await first.end();
           // GLTFLoader can parse a mesh primitive with no vertices.
           const json = new TextEncoder().encode(JSON.stringify({
@@ -188,8 +192,6 @@ try {
 
         await page.evaluate(() => {
           const w = window as any;
-          const {scene, tablet} = w.lifetimeSession._device.arScene;
-          w.gizmo = scene.children.find((child: any) => child.controls?.object === tablet).controls;
           w.legacyPhoneEvents = 0;
           window.addEventListener('device-input-pose', event => {
             if (event.detail.objectName === 'leftController') w.legacyPhoneEvents++;
@@ -203,7 +205,10 @@ try {
         const startDrag = async () => {
           await page.waitForFunction(() => (window as any).smoke.state.frames > 0);
           const point = await page.evaluate(() => {
-            const {tablet, camera, renderer} = (window as any).lifetimeSession._device.arScene;
+            const w = window as any;
+            const {scene, tablet, camera, renderer} = w.lifetimeSession._device.arScene;
+            // Each session now owns and releases its controls.
+            w.gizmo = scene.children.find((child: any) => child.controls?.object === tablet).controls;
             const p = tablet.position.clone().project(camera);
             const rect = renderer.domElement.getBoundingClientRect();
             return {x: rect.left + (1 + p.x) * rect.width / 2, y: rect.top + (1 - p.y) * rect.height / 2};

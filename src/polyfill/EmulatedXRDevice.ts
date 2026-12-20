@@ -1,4 +1,4 @@
-import {readCommand, readPose, type DeviceTool, type SessionState, type View} from '../types/session-bridge';
+import {readCommand, readPose, type SessionState} from '../types/session-bridge';
 import type { DeviceConfig, DeviceSize, SessionMode, EmulatedGamepad } from '../types/contracts';
 import type { PolyfillGlobal, BaseLayer, RenderState, Viewport } from '../types/polyfill';
 import {geometryAllocation, XRSpace} from './api/geometry';
@@ -15,7 +15,8 @@ import {
   mat4
 } from 'gl-matrix';
 import {applyOffset} from './math/transforms';
-import {eyeViewport, tabletCoordinates, tabletRay, viewerMatrices} from './math/views';
+import {eyeViewport, rayProjection, tabletRay, viewerMatrices} from './math/views';
+import type {SubmittedView} from './opaque-framebuffer';
 import {sampleController, sampleFrame, type PoseSample} from './simulation/frame';
 import {SessionInput} from './simulation/input';
 import ARScene from './ARScene';
@@ -145,24 +146,16 @@ export default class EmulatedXRDevice extends XRDevice {
   onBaseLayerSet(sessionId: number, layer: BaseLayer) {
     const session = this.sessions.get(sessionId)!;
 
-    // Remove old canvas first
-    if (session.immersive && session.baseLayer) {
-      this._removeBaseLayerCanvasFromDiv(sessionId);
-    }
-
+    if (session.immersive && !session.ar && session.baseLayer) this._removeBaseLayerCanvasFromDiv(sessionId);
     session.baseLayer = layer;
-    if (session.immersive && session.baseLayer) {
+    if (!session.immersive) return;
+    if (session.ar) {
+      // Keep the focused display attached across layer changes. The transfer
+      // canvas is texture storage and never needs to enter the document.
+      if (!this.div.isConnected) this.global.document.body.appendChild(this.div);
+      this.arScene!.setCanvas(layer._presentationCanvas);
+    } else {
       this._appendBaseLayerCanvasToDiv(sessionId);
-      if (session.ar) {
-        const canvas = session.baseLayer!._presentationCanvas;
-        this.arScene!.setCanvas(canvas);
-        if (canvas instanceof this.global.HTMLCanvasElement && canvas.parentElement) {
-          // Not sure why but this is necessary for Firefox.
-          // Otherwise, the canvas won't be rendered in AR scene.
-          // @TODO: Figure out the root issue and resolve.
-          canvas.parentElement.removeChild(canvas);
-        }
-      }
     }
   }
 
@@ -199,54 +192,42 @@ export default class EmulatedXRDevice extends XRDevice {
       }
     }
     if (mode === 'immersive-ar') {
-      if (!this.arScene) {
-        this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
-        this.arScene.onSceneToolUpdate = () => this.publishSession();
-        this.arScene!.onCameraPoseUpdate = (positionArray, quaternionArray) => {
-          this._updatePose(positionArray, quaternionArray);
-          this.arScene!.updateCameraTransform(positionArray, quaternionArray);
-          this._notifyPoseUpdate();
-        };
-        this.arScene!.onTabletPoseUpdate = (positionArray, quaternionArray) => {
-          const active = this.immersiveSession;
-          if (!active || active.ended || !active.ar) return;
-          // TransformControls also reports objectChange for a zero-delta move.
-          // Only a real edit should replace the session pose with a shared one.
-          const pose = this.tabletPose(active);
-          if (positionArray.every((value, i) => value === pose.position[i]) &&
-              quaternionArray.every((value, i) => value === pose.orientation[i])) return;
-          this._updateInputPose(positionArray, quaternionArray, 1);
-          this.arScene!.updateTabletTransform(positionArray, quaternionArray);
-          this._notifyInputPoseUpdate(1);
-        };
-      }
-      if (!this.room.hall) {
-        this.pendingRoom = session.id;
-        this.notify('webxr-virtual-room-request', {sessionId: session.id});
-      }
+      const scene = this.arScene = new ARScene(this.room, this.deviceSize, this.handheld, this.global);
+      scene.fitScreen(this.resolution);
+      scene.onControlsUpdate = () => this.publishSession();
+      scene.onCameraPoseUpdate = (position, quaternion) => {
+        this._updatePose(position, quaternion);
+        this._notifyPoseUpdate();
+      };
       const camera = this.cameraPose(session);
-      this.arScene.updateCameraTransform(camera.position, camera.orientation);
+      scene.updateCameraTransform(camera.position, camera.orientation);
       if (this.handheld) {
-        const scene = this.arScene;
-        if (scene.sceneTool !== 'translate') scene.setSceneTool('translate');
         const tablet = this.tabletPose(session);
         scene.updateTabletTransform(tablet.position, tablet.orientation);
-        scene.onTouch = position => {
-          if (session.ended || this.global.document.hidden) return;
-          const pointer = this.gamepads[0].pose;
-          this._updateInputPose(position, pointer.orientation, 0);
-          session.touching = true;
-          this.sampleTouch(session);
-          scene.updatePointerTransform(pointer.position, pointer.orientation);
-          this._notifyInputPoseUpdate(0);
+        scene.onDeviceMove = (position, orientation) => {
+          session.tabletPose = {position, orientation};
+          this.publishSession();
         };
-        scene.onRelease = reason => {
-          session.touching = false;
-          if (reason === 'cancel-all') session.input.cancelContacts();
-          else session.input.release(reason === 'cancel');
+        scene.onTabletPoseUpdate = (position, quaternion) => {
+          // Only real edits through the legacy handles update the shared pose.
+          const pose = this.tabletPose(session);
+          if (position.every((value, i) => value === pose.position[i]) &&
+              quaternion.every((value, i) => value === pose.orientation[i])) return;
+          this._updateInputPose(position, quaternion, 1);
+          this._notifyInputPoseUpdate(1);
+        };
+        scene.onTouch = (u, v) => {
+          if (session.ended || this.global.document.hidden) return;
+          session.input.touch(2 * u - 1, 2 * v - 1);
+        };
+        scene.onRelease = cancel => {
+          if (cancel) session.input.cancelContacts();
+          else session.input.release();
         };
       }
-      this.arScene!.inject(this.div);
+      scene.inject(this.div, () => this.endSession(session.id));
+      this.pendingRoom = session.id;
+      this.notify('webxr-virtual-room-request', {sessionId: session.id});
     }
     if (immersive) {
       this.dispatchEvent('@@webxr-polyfill/vr-present-start', session.id);
@@ -282,29 +263,20 @@ export default class EmulatedXRDevice extends XRDevice {
     return session.tabletPose ?? this.gamepads[1].pose;
   }
 
-  private sampleTouch(session: Session, sampledView?: mat4) {
-    if (!session.touching) return;
-    const tablet = this.tabletPose(session), pointer = this.gamepads[0].pose;
-    const view = sampledView ?? viewerMatrices(tablet.position, tablet.orientation, this.scale)?.view;
-    const contact = view && tabletCoordinates(view, pointer.position, pointer.orientation,
-      this.deviceSize.width, this.deviceSize.height);
-    if (contact?.touching) session.input.touch(contact.x, -contact.y);
-    else session.input.release();
-  }
-
   setInputHidden(sessionId: number, hidden: boolean) {
     const session = this.immersiveSession;
     if (session?.id !== sessionId) return;
     session.input.setHidden(hidden);
     if (hidden && this.handheld) {
-      this.arScene?.cancelTouch();
-      session.touching = false;
+      this.arScene?.controls?.cancel();
     }
   }
 
   onFrameStart(sessionId: number, time: number, renderState: RenderState): InputStep[] {
     const session = this.sessions.get(sessionId)!;
     const layer = session.baseLayer!;
+    if (session.ar) this.arScene?.updateControls(time);
+    if (session.ended) return [];
     // Only the legacy adapter knows that the phone occupies the second
     // controller slot and the headset controls the external camera.
     const viewer = this.handheld ? this.tabletPose(session) : this.cameraPose(session);
@@ -322,20 +294,36 @@ export default class EmulatedXRDevice extends XRDevice {
     }
 
     if (this.handheld) {
-      this.sampleTouch(session, session.matrices.view);
+      // Only use the current frame before the first submission. A singular
+      // submitted view cannot map new taps, even during a recovery frame.
+      const view = session.submitted === undefined ?
+        rayProjection(frame.projections.none!.matrix, session.matrices.world) : session.submitted;
+      if (!view) this.cancelScreenContacts(session);
       const {steps, commit} = session.input.sampleContacts();
-      session.commit = commit;
+      session.commit = () => {
+        commit();
+        // Input and animation callbacks can queue more taps before presentation.
+        if (!view) this.cancelScreenContacts(session);
+      };
       const batches: InputStep[] = [];
-      for (const {id, x, y, actions, retire} of steps) {
-        const ray = tabletRay(session.matrices.world, x, y, this.deviceSize.width, this.deviceSize.height);
-        const raw = session.screen ?? {handedness: 'none', targetRayMode: 'screen',
+      let screen = session.screen;
+      for (const {id, x, y, actions, retire, expose, cancelled} of steps) {
+        // Only exposed contacts survive cancellation. Keep their last valid
+        // ray through selectend and retire them via the usual delivery path.
+        const ray = view ? tabletRay(view.world, view.inverse, x, y) : screen!.ray;
+        const raw = screen ?? {handedness: 'none', targetRayMode: 'screen',
           profiles: ['generic-touchscreen'], gamepad: null, ray};
         raw.ray = ray;
-        session.screen = retire ? undefined : raw;
-        batches.push({sources: [{id, raw}], actions, retired: [], retireAfterActions: retire ? id : undefined});
+        screen = retire ? undefined : raw;
+        batches.push({sources: [{id, raw}], actions, retired: [], retireAfterActions: retire ? id : undefined,
+          cancelled, expose: () => {
+            if (!expose()) return false;
+            session.screen = retire ? undefined : raw;
+            if (retire) this.arScene!.released();
+            else this.arScene!.touched();
+            return true;
+          }});
       }
-      if (session.screen) this.arScene!.touched();
-      else this.arScene!.released();
       return batches;
     }
 
@@ -358,6 +346,20 @@ export default class EmulatedXRDevice extends XRDevice {
     if (!this.sessions.get(sessionId)?.ar) return;
     this._hitTest(sessionId, this.hitTestSources, this.hitTestResults);
     if (this.handheld) this._hitTest(sessionId, this.hitTestSourcesForTransientInput, this.hitTestResultsForTransientInput);
+  }
+
+  private cancelScreenContacts(session: Session) {
+    this.arScene?.controls?.cancelTouch();
+    session.input.cancelContacts();
+  }
+
+  presentAR(sessionId: number, submitted: boolean, projectionView?: SubmittedView) {
+    const session = this.sessions.get(sessionId);
+    if (!session?.ar || session.ended) return;
+    const world = projectionView?.world ?? session.matrices.world;
+    const projection = projectionView?.projection ?? session.frame?.projections.none?.matrix;
+    if (this.handheld && submitted && projection) session.submitted = rayProjection(projection, world);
+    this.arScene?.present(submitted, world, projection);
   }
 
   onFrameEnd(sessionId: number) {
@@ -393,10 +395,10 @@ export default class EmulatedXRDevice extends XRDevice {
       if (session.baseLayer) this._removeBaseLayerCanvasFromDiv(sessionId);
       if (session.ar && this.arScene) {
         this.pendingRoom = undefined;
-        if (!this.room.hall) this.room.hall = null; // Invalidate an in-flight parse.
         this.roomFrame = null;
-        this.arScene.eject();
-        this.arScene.releaseCanvas();
+        this.arScene.dispose();
+        this.arScene = null;
+        this.room = new VirtualRoom();
       }
       this.div.remove();
       this.immersiveSession = undefined;
@@ -611,7 +613,7 @@ export default class EmulatedXRDevice extends XRDevice {
     } else if (session.ar && this.arScene) {
       this.notifySession({sessionId, mode: 'immersive-ar', handheld: true,
         device: snapshot(this.tabletPose(session)), observer: camera,
-        view: session.view, deviceTool: session.deviceTool, sceneTool: this.arScene.sceneTool});
+        view: this.arScene.controls!.view, deviceTool: this.arScene.controls!.deviceTool, sceneTool: this.arScene.sceneTool});
     }
   }
 
@@ -707,11 +709,10 @@ export default class EmulatedXRDevice extends XRDevice {
       if (!session || session.ended || session.id !== sessionId || !command) return;
       if (!this.handheld && !('target' in command && command.target === 'device')) return;
 
-      // Presentation consumes the session preferences in the next migration
-      // step. Keep the current Scene pass and its existing controls here.
+      const controls = this.arScene?.controls;
       switch (command.kind) {
-        case 'view': session.view = command.view; break;
-        case 'device-tool': session.deviceTool = command.tool; break;
+        case 'view': controls?.setView(command.view); return;
+        case 'device-tool': controls?.setView(controls.view, command.tool); return;
         case 'scene-tool': this.arScene!.setSceneTool(command.tool); return;
         case 'reset':
         case 'pose': {
@@ -738,7 +739,6 @@ export default class EmulatedXRDevice extends XRDevice {
       for (const session of this.sessions.values()) {
         if (session.immersive && !session.ended) this.endSession(session.id);
       }
-      const wasHandheld = this.handheld;
       this.modes = config.modes || DEFAULT_MODES;
       this.features = config.features || [];
       this.domOverlayPreview = config.domOverlayPreview === true;
@@ -747,12 +747,6 @@ export default class EmulatedXRDevice extends XRDevice {
       this.emulationMode = config.emulationMode || (this.handheld ? 'immersive-ar' : 'immersive-vr');
       this.resolution = config.resolution || DEFAULT_RESOLUTION;
       this.deviceSize = config.size || DEFAULT_DEVICE_SIZE;
-      if (wasHandheld !== this.handheld && this.arScene) {
-        this.room.dispose();
-        this.room = new VirtualRoom();
-        this.arScene.dispose();
-        this.arScene = null;
-      }
       this._initializeControllers(config);
     });
 
@@ -807,14 +801,12 @@ class Session {
   // edit of that target or the end of this session.
   cameraPose?: PoseSample;
   tabletPose?: PoseSample;
-  view: View = 'scene';
-  deviceTool: DeviceTool = 'touch';
   readonly input = new SessionInput();
   matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1])!;
   frame?: ReturnType<typeof sampleFrame>;
+  submitted?: ReturnType<typeof rayProjection>;
   controllers: ReturnType<typeof sampleController>[] = [];
   screen?: ScreenInput;
-  touching = false;
   commit?: () => void;
   mode: SessionMode;
   immersive: boolean;

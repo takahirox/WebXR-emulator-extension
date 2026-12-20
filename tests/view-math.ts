@@ -5,7 +5,7 @@ import {test} from 'node:test';
 import {mat4, vec3} from 'gl-matrix';
 import ts from 'typescript';
 import {applyOffset, inverseRigidTransform, offsetBounds, relativeTransform, rigidTransform, transformComponents} from '../src/polyfill/math/transforms';
-import {eyeProjection, eyeViewport, quadProjection, rayProjection, tabletCoordinates, tabletRay, viewerMatrices, viewTransforms, unprojectRay} from '../src/polyfill/math/views';
+import {eyeProjection, eyeViewport, quadProjection, rayProjection, contactUV, fitView, tabletRay, viewerMatrices, viewTransforms, unprojectRay} from '../src/polyfill/math/views';
 
 function near(actual: ArrayLike<number>, expected: ArrayLike<number>, tolerance = 1e-6) {
   assert.equal(actual.length, expected.length);
@@ -115,15 +115,49 @@ test('quad projection applies the space, layer size and view before perspective 
   near(vec3.transformMat4(vec3.create(), [1, 1, 0], matrix), [1 / 3, 1 / 3, 0.5]);
 });
 
-test('legacy handheld contact, axis sign, physical aspect and ray origin remain unchanged', () => {
-  const contact = tabletCoordinates(identity, [0.0125, -0.025, 0.005], rotation, 0.05, 0.1);
-  assert(contact.touching);
-  near([contact.x, contact.y], [0.5, -0.5]);
-  assert(!tabletCoordinates(identity, [0, 0, 0.011], rotation, 0.05, 0.1).touching);
-  const tablet = mat4.fromTranslation(mat4.create(), [0, 1.6, -0.2]);
-  const ray = tabletRay(tablet, contact.x, -contact.y, 0.05, 0.1);
-  near(mat4.getTranslation(vec3.create(), ray), [0.025, 1.55, -0.3]);
-  near([-ray[8], -ray[9], -ray[10]], vec3.normalize(vec3.create(), [0.25, -0.5, -1]));
+test('handheld fit rejects bars and rounds shared edges once in bottom-left GL coordinates', () => {
+  const rect = {left: 29, top: 41, width: 800, height: 640};
+  assert.equal(fitView(rect, 0, 960, 1600, 1280), null);
+  assert.equal(fitView({...rect, height: 0}, 540, 960, 1600, 1280), null);
+  const fit = fitView(rect, 540, 960, 1600, 1280)!;
+  assert.deepEqual(fit, {left: 249, top: 41, width: 360, height: 640,
+    viewport: {x: 440, y: 0, width: 720, height: 1280}});
+  assert.deepEqual(contactUV(fit, 519, 521), {u: 0.75, v: 0.75});
+  const tall = fitView({...rect, width: 320, height: 901}, 540, 960, 320, 901)!;
+  assert.deepEqual(tall.viewport, {x: 0, y: 166, width: 320, height: 569});
+  for (const {left, top, width, height} of [fit, tall]) {
+    const content = {left, top, width, height};
+    assert.deepEqual(contactUV(content, left, top), {u: 0, v: 0});
+    assert.equal(contactUV(content, left - 0.1, top), null);
+    assert.equal(contactUV(content, left, top - 0.1), null);
+    assert.equal(contactUV(content, left + width, top), null);
+    assert.equal(contactUV(content, left, top + height), null);
+  }
+});
+
+test('rotated phone target ray intersects a known plane and reprojects within one output pixel', () => {
+  const phone = viewerMatrices([2, 1.6, -0.2], [0, Math.SQRT1_2, 0, Math.SQRT1_2], unit)!;
+  for (const [w, h, dpr, scale] of [[801, 641, 1, 1], [319, 901, 2, 0.5], [799, 581, 1.25, 0.317]]) {
+    const width = Math.floor(1080 * scale), height = Math.floor(1920 * scale);
+    const bw = Math.floor(w * dpr), bh = Math.floor(h * dpr);
+    const fit = fitView({left: 16.5, top: 20.25, width: w, height: h}, width, height, bw, bh)!;
+    const projection = eyeProjection('none', width, height, Math.PI / 2, 0.03, 50).matrix;
+    const inverse = mat4.invert(mat4.create(), projection)!;
+    for (const [u, v] of [[0.5, 0.5], [0, 0], [0.999, 0.001], [0.001, 0.999], [0.999, 0.999], [0.5005, 0.5]]) {
+      const x = fit.left + u * fit.width, y = fit.top + v * fit.height;
+      const uv = contactUV(fit, x, y)!;
+      const ray = tabletRay(phone.world, inverse, 2 * uv.u - 1, 2 * uv.v - 1);
+      const origin = mat4.getTranslation(vec3.create(), ray);
+      near([origin[0]], [1.9]);
+      const point = vec3.scaleAndAdd(vec3.create(), origin, [-ray[8], -ray[9], -ray[10]], origin[0] / ray[8]);
+      near([point[0]], [0]);
+      vec3.transformMat4(point, point, phone.view);
+      vec3.transformMat4(point, point, projection);
+      const viewport = fit.viewport;
+      near([viewport.x + (point[0] + 1) * viewport.width / 2, viewport.y + (1 + point[1]) * viewport.height / 2],
+        [(x - 16.5) * bw / w, bh - (y - 20.25) * bh / h], 1);
+    }
+  }
 });
 
 test('degenerate transforms, non-invertible projections and invalid ray coordinates have no numeric result', () => {

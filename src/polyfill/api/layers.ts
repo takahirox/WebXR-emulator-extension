@@ -1,8 +1,8 @@
 import {XRFramebuffer, convertWebGLLayerOptions} from '../xr-framebuffer';
-import {compositorOperation} from '../opaque-framebuffer';
+import {compositorColorMask, compositorOperation, releaseProjection, trackProjection, type SubmittedView} from '../opaque-framebuffer';
 import {mat4} from 'gl-matrix';
 import {eyeViewport, quadProjection} from '../math/views';
-import {XRSpace, XRRigidTransform, transformMatrix, transformObjects, XRView, XRViewport, viewState, projectionData, geometryAllocation, enumerableMembers, sessionObjects, frameObjects, compatibleContexts, invalidState, unsupported} from './geometry';
+import {XRReferenceSpace, XRSpace, XRRigidTransform, transformMatrix, transformObjects, XRView, XRViewport, viewState, projectionData, geometryAllocation, enumerableMembers, sessionObjects, frameObjects, compatibleContexts, invalidState, unsupported} from './geometry';
 import type {XRSession, XRFrame} from './runtime';
 import type {BaseLayer} from '../../types/polyfill';
 import type {XRLightProbe} from './sensing';
@@ -65,10 +65,11 @@ export class XRWebGLLayer extends XRLayer implements BaseLayer {
   get _presentationCanvas() { return webglStorage.get(this)?.canvas ?? this.context.canvas; }
   _clear() { webglStorage.get(this)?.clear(); }
   _activate(active: boolean) { const storage = webglStorage.get(this); if (storage) storage.active = active && storage.alive; }
-  _present(force = false) { webglStorage.get(this)?.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
+  _present(force = false) { return webglStorage.get(this)?.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
   _dispose() {
     webglStorage.get(this)?.dispose(); this._session._webglLayers.delete(this);
-    this.context.canvas.removeEventListener('webglcontextlost', this.lost);
+    this.context.canvas.removeEventListener('webglcontextlost', this.lost, true);
+    this.context.canvas.removeEventListener('webglcontextrestored', this.lost, true);
   }
   getViewport(view: XRView) {
     const allocate = interfaceBrands.layerViewports.get(this);
@@ -96,6 +97,7 @@ function validateLayerSpace(session: XRSession, space: XRSpace) {
   return space;
 }
 const projectionAllocation = Symbol();
+const projectionImages = new WeakMap<WebGLTexture, {writes: ReturnType<typeof trackProjection>; view?: SubmittedView}>();
 export class XRCompositionLayer extends XRLayer {
   declare readonly layout: string;
   declare blendTextureSourceAlpha: boolean;
@@ -129,7 +131,9 @@ export class XRCompositionLayer extends XRLayer {
   destroy() {
     if (this._destroyed) return;
     this._destroyed = true;
-    const gl = this._binding._gl2(); gl.deleteTexture(this._color); gl.deleteTexture(this._depth);
+    const gl = this._binding._gl2();
+    if (projectionImages.delete(this._color)) releaseProjection(gl, this._color);
+    gl.deleteTexture(this._color); gl.deleteTexture(this._depth);
     this._binding._session._removeLayer(this);
   }
   _allocate(width: number, height: number) {
@@ -208,11 +212,17 @@ export class XRWebGLBinding {
     _session._assertLive(); if (_session._mode === 'inline') invalidState('XRWebGLBinding requires an immersive session.');
     interfaceBrands.bindingSubImages.set(this, this.allocateViewSubImage.bind(this));
     this._presentation = new XRWebGLLayer(_session, _context, {antialias: false});
-    _session.addEventListener('end', () => {
-      for (const layer of this.layers) layer.destroy();
-      if (_context instanceof WebGL2RenderingContext) { _context.deleteFramebuffer(this.framebuffer); _context.deleteProgram(this.program); _context.deleteVertexArray(this.vao); }
-      this.layers.clear();
-    }, {once: true});
+    _session._webglBindings.add(this);
+  }
+  _dispose() {
+    for (const layer of this.layers) layer.destroy();
+    this.layers.clear();
+    const gl = this._context;
+    if (gl instanceof WebGL2RenderingContext) {
+      gl.deleteFramebuffer(this.framebuffer);
+      gl.deleteProgram(this.program);
+      gl.deleteVertexArray(this.vao);
+    }
   }
   _gl2(): GL { if (!(this._context instanceof WebGL2RenderingContext)) unsupported('Simulated composition layers require WebGL2.'); return this._context as GL; }
   private assert() { this._session._assertLive(); if (this._context.isContextLost()) invalidState('WebGL context is lost.'); }
@@ -232,7 +242,9 @@ export class XRWebGLBinding {
     this.validate(init);
     if (init.scaleFactor !== undefined && (!Number.isFinite(init.scaleFactor) || init.scaleFactor <= 0)) throw new TypeError('scaleFactor must be positive.');
     const layer = new XRProjectionLayer(this, {...init, layout: this._session._device.handheld ? 'mono' : 'stereo-left-right'});
-    this.initialize(layer); return layer;
+    this.initialize(layer);
+    if (this._session._device.handheld) projectionImages.set(layer._color, {writes: trackProjection(this._gl2(), layer._color, layer._width, layer._height)});
+    return layer;
   }
   createQuadLayer(init: LayerInit & {space: XRSpace}) {
     // XRLayerInit has a nullable depthFormat with no default depth texture.
@@ -259,6 +271,8 @@ export class XRWebGLBinding {
     this.allocate(layer);
     if (layer._needsClear || (layer._clearOnAccess && layer._lastClearFrame !== frame)) {
       this.clear(layer); layer._needsClear = false; layer._lastClearFrame = frame;
+      const image = projectionImages.get(layer._color);
+      if (image) image.writes.dirty = true;
     }
   }
   private allocate(layer: XRCompositionLayer) {
@@ -303,7 +317,7 @@ export class XRWebGLBinding {
     const gl = this._gl2();
     this.preserve(() => {
       this.framebuffer ??= gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-      gl.disable(gl.RASTERIZER_DISCARD); gl.disable(gl.SCISSOR_TEST); gl.colorMask(true, true, true, true); gl.depthMask(true); gl.clearColor(0, 0, 0, 0); gl.clearDepth(1);
+      gl.disable(gl.RASTERIZER_DISCARD); gl.disable(gl.SCISSOR_TEST); compositorColorMask(gl, true, true, true, true); gl.depthMask(true); gl.clearColor(0, 0, 0, 0); gl.clearDepth(1);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, layer._color, 0);
       // Detach both aspects when the shared FBO switches depth formats.
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, null, 0);
@@ -314,6 +328,21 @@ export class XRWebGLBinding {
   }
   _compose(frame: XRFrame, layers: readonly XRCompositionLayer[]) {
     const gl = this._gl2();
+    const pose = frame.getViewerPose(this._session._viewer)!;
+    // Resolve the handheld camera before drawing, even for quads underneath
+    // the projection. Recomposition alone does not submit a new color image.
+    let submitted: SubmittedView | undefined;
+    if (this._session._device.handheld) for (const layer of layers) {
+      if (layer._destroyed) continue;
+      const image = projectionImages.get(layer._color);
+      if (!image) continue;
+      const world = this._session._device.getBasePoseMatrix(this._session._id);
+      image.view = image.writes.consume({world, projection: projectionData(pose.views[0])}) ?? image.view;
+      // Only inspect pixels when a blended foreground could displace a
+      // retained camera. A transparent layer still has its own view for reuse.
+      if (layer.opacity > 0 && image.view &&
+          (!submitted || !layer.blendTextureSourceAlpha || image.writes.contributes())) submitted = image.view;
+    }
     webglStorage.get(this._presentation)!.dirty = true;
     this.preserve(() => {
       this.setupProgram(); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._presentation.framebuffer);
@@ -321,11 +350,10 @@ export class XRWebGLBinding {
       gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
       try {
         gl.useProgram(this.program); gl.bindVertexArray(this.vao);
-        gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.CULL_FACE); gl.colorMask(true, true, true, true);
+        gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.CULL_FACE); compositorColorMask(gl, true, true, true, true);
         for (const cap of [gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE]) gl.disable(cap);
         gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.activeTexture(gl.TEXTURE0); gl.bindSampler(0, null); gl.uniform1i(gl.getUniformLocation(this.program!, 'image'), 0);
-        const pose = frame.getViewerPose(this._session._viewer)!;
         for (const layer of layers) {
           if (layer._destroyed) continue;
           gl.bindTexture(gl.TEXTURE_2D, layer._color);
@@ -343,7 +371,11 @@ export class XRWebGLBinding {
             } else if (layer instanceof XRQuadLayer) {
               gl.enable(gl.CULL_FACE); gl.cullFace(gl.BACK); gl.frontFace(gl.CCW);
               const world = frame._world(layer.space); if (!world) continue;
-              matrix = quadProjection(projectionData(view), view._worldMatrix, world, transformMatrix(layer.transform), layer.width, layer.height);
+              // Viewer spaces already include the live viewer transform, so
+              // cancel it to keep viewer-relative quads attached to the screen.
+              const viewerRelative = layer.space instanceof XRReferenceSpace && layer.space._type === 'viewer';
+              const camera = submitted && !viewerRelative ? submitted.world : view._worldMatrix;
+              matrix = quadProjection(submitted?.projection ?? projectionData(view), camera, world, transformMatrix(layer.transform), layer.width, layer.height);
             }
             gl.uniform2f(gl.getUniformLocation(this.program!, 'alphaOptions'), layer.opacity, layer.blendTextureSourceAlpha ? 1 : 0);
             gl.uniformMatrix4fv(gl.getUniformLocation(this.program!, 'matrix'), false, matrix as Float32Array);
@@ -364,6 +396,7 @@ export class XRWebGLBinding {
       gl.uniform2f(gl.getUniformLocation(this.program!, 'alphaOptions'), 1, 1);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.drawBuffers([output]);
     });
+    return submitted;
   }
   private setupProgram() {
     if (this.program) return; const gl = this._gl2();
@@ -388,14 +421,14 @@ export class XRWebGLBinding {
     const enabled = [gl.BLEND, gl.DEPTH_TEST, gl.SCISSOR_TEST, gl.CULL_FACE, gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE].map(cap => [cap, gl.isEnabled(cap)] as const);
     gl.activeTexture(gl.TEXTURE0); const texture = gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null;
     const sampler = gl.getParameter(gl.SAMPLER_BINDING) as WebGLSampler | null;
-    try { compositorOperation(action); } finally {
+    try { compositorOperation(action, gl); } finally {
       gl.bindSampler(0, sampler); gl.bindTexture(gl.TEXTURE_2D, texture); gl.activeTexture(saved.get(gl.ACTIVE_TEXTURE) as number);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, saved.get(gl.DRAW_FRAMEBUFFER_BINDING) as WebGLFramebuffer | null);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, saved.get(gl.READ_FRAMEBUFFER_BINDING) as WebGLFramebuffer | null);
       gl.useProgram(saved.get(gl.CURRENT_PROGRAM) as WebGLProgram | null); gl.bindVertexArray(saved.get(gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null);
       const viewport = saved.get(gl.VIEWPORT) as Int32Array; gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
       const scissor = saved.get(gl.SCISSOR_BOX) as Int32Array; gl.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
-      const mask = saved.get(gl.COLOR_WRITEMASK) as boolean[]; gl.colorMask(mask[0], mask[1], mask[2], mask[3]); gl.depthMask(saved.get(gl.DEPTH_WRITEMASK) as boolean);
+      const mask = saved.get(gl.COLOR_WRITEMASK) as boolean[]; compositorColorMask(gl, mask[0], mask[1], mask[2], mask[3]); gl.depthMask(saved.get(gl.DEPTH_WRITEMASK) as boolean);
       const color = saved.get(gl.COLOR_CLEAR_VALUE) as Float32Array; gl.clearColor(color[0], color[1], color[2], color[3]); gl.clearDepth(saved.get(gl.DEPTH_CLEAR_VALUE) as number);
       gl.blendFuncSeparate(saved.get(gl.BLEND_SRC_RGB) as number, saved.get(gl.BLEND_DST_RGB) as number, saved.get(gl.BLEND_SRC_ALPHA) as number, saved.get(gl.BLEND_DST_ALPHA) as number);
       gl.blendEquationSeparate(saved.get(gl.BLEND_EQUATION_RGB) as number, saved.get(gl.BLEND_EQUATION_ALPHA) as number);

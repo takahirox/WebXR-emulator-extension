@@ -49,8 +49,8 @@ export class SessionInput {
     // Only starts already exposed to the application need a matching end.
     // A release may have cleared current without being sampled yet.
     this.current = undefined;
-    this.contacts = this.contacts.filter(contact => contact.exposed);
     for (const contact of this.contacts) contact.end = 'cancel';
+    this.contacts = this.contacts.filter(contact => contact.exposed);
   }
 
   button(slot: number, action: Action, pressed: boolean) {
@@ -113,8 +113,8 @@ export class SessionInput {
     const contact = this.current;
     if (!contact) return;
     this.current = undefined;
+    contact.end = cancelled ? 'cancel' : 'complete';
     if (cancelled && !contact.exposed) this.contacts.pop();
-    else contact.end = cancelled ? 'cancel' : 'complete';
   }
 
   sampleContacts() {
@@ -125,12 +125,17 @@ export class SessionInput {
       const {id, x, y, end} = contact;
       const actions: InputAction[] = [];
       if (!contact.exposed) actions.push({id, action: 'select', phase: 'start'});
-      contact.exposed = true;
-      if (end) {
-        actions.push({id, action: 'select', phase: end});
-        finished++;
-      }
-      return {id, x, y, actions, retire: Boolean(end)};
+      if (end) actions.push({id, action: 'select', phase: end});
+      // An earlier event can cancel this entire queue during delivery.
+      // Only count delivered contacts so commit preserves any fresh taps.
+      const cancelled = () => contact.end === 'cancel';
+      const expose = () => {
+        if (!contact.exposed && cancelled()) return false;
+        contact.exposed = true;
+        if (end) finished++;
+        return true;
+      };
+      return {id, x, y, actions, retire: Boolean(end), expose, cancelled};
     });
     // Never consume an edge queued by an event or animation callback.
     return {steps, commit: () => { this.contacts.splice(0, finished); }};

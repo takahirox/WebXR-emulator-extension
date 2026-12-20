@@ -1,4 +1,4 @@
-import {compositorOperation, ownFramebuffer, type OpaqueFramebuffer} from './opaque-framebuffer';
+import {compositorColorMask, compositorOperation, ownFramebuffer, type OpaqueFramebuffer} from './opaque-framebuffer';
 type GL = WebGLRenderingContext | WebGL2RenderingContext;
 export interface WebGLLayerOptions { alpha: boolean; antialias: boolean; depth: boolean; stencil: boolean; ignoreDepthValues: boolean; framebufferScaleFactor: number }
 export function convertWebGLLayerOptions(value: unknown): WebGLLayerOptions {
@@ -42,7 +42,7 @@ function preserve<T>(gl: GL, action: () => T): T {
       if (gl2) { gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, pack); gl2.bindBuffer(gl2.PIXEL_UNPACK_BUFFER, unpack); gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, read); }
       gl.bindFramebuffer(gl2 ? gl2.DRAW_FRAMEBUFFER : gl.FRAMEBUFFER, draw);
       gl.bindRenderbuffer(gl.RENDERBUFFER, renderbuffer); gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.colorMask(mask[0], mask[1], mask[2], mask[3]); gl.depthMask(depthMask);
+      compositorColorMask(gl, mask[0], mask[1], mask[2], mask[3]); gl.depthMask(depthMask);
       gl.stencilMaskSeparate(gl.FRONT, front); gl.stencilMaskSeparate(gl.BACK, back);
       gl.clearColor(color[0], color[1], color[2], color[3]); gl.clearDepth(depth); gl.clearStencil(stencil);
       for (const [cap, value] of enabled) value ? gl.enable(cap) : gl.disable(cap);
@@ -131,7 +131,7 @@ export class XRFramebuffer implements OpaqueFramebuffer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
       const drawBuffer = gl instanceof WebGL2RenderingContext ? gl.getParameter(gl.DRAW_BUFFER0) as number : 0;
       gl.disable(gl.SCISSOR_TEST); if (gl instanceof WebGL2RenderingContext) { gl.disable(gl.RASTERIZER_DISCARD); gl.drawBuffers([gl.COLOR_ATTACHMENT0]); }
-      gl.colorMask(true, true, true, true); gl.depthMask(true); gl.stencilMaskSeparate(gl.FRONT, 0xffffffff); gl.stencilMaskSeparate(gl.BACK, 0xffffffff);
+      compositorColorMask(gl, true, true, true, true); gl.depthMask(true); gl.stencilMaskSeparate(gl.FRONT, 0xffffffff); gl.stencilMaskSeparate(gl.BACK, 0xffffffff);
       gl.clearColor(0, 0, 0, 0); gl.clearDepth(1); gl.clearStencil(0);
       gl.clear(gl.COLOR_BUFFER_BIT | (this.options.depth || this.options.stencil ? gl.DEPTH_BUFFER_BIT : 0) | (this.options.stencil ? gl.STENCIL_BUFFER_BIT : 0));
       if (gl instanceof WebGL2RenderingContext) gl.drawBuffers([drawBuffer]);
@@ -139,9 +139,9 @@ export class XRFramebuffer implements OpaqueFramebuffer {
   }
   present(stereo: boolean, force = false) {
     const gl = this.gl;
-    if (!this.alive || gl.isContextLost()) return;
+    if (!this.alive || gl.isContextLost()) return false;
     const update = force || this.dirty;
-    if (!update && stereo === this.lastStereo) return;
+    if (!update && stereo === this.lastStereo) return false;
     this.lastStereo = stereo; this.dirty = false;
     if (update) {
       preserve(gl, () => {
@@ -177,6 +177,7 @@ export class XRFramebuffer implements OpaqueFramebuffer {
       this.output.drawImage(this.canvas, 0, 0, Math.floor(width / 2), height, 0, 0, width, height);
       this.output.globalCompositeOperation = 'source-over';
     }
+    return true;
   }
   dispose() {
     if (!this.alive) return;

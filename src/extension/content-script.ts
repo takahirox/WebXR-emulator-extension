@@ -95,7 +95,13 @@ window.addEventListener('device-session-state', event => {
   postMessage({action: 'device-session-state', requestId: discovery.requestId, documentId, revision, state});
 });
 
+const roomRequests = new Set<AbortController>();
+function cancelRoomRequests() {
+  for (const request of roomRequests) request.abort();
+  roomRequests.clear();
+}
 window.addEventListener('pagehide', () => {
+  cancelRoomRequests();
   if (discovery && current?.state.mode) {
     postMessage({action: 'device-session-state', requestId: discovery.requestId, documentId, revision: current.revision + 1,
       state: {sessionId: current.state.sessionId, mode: null}});
@@ -137,6 +143,7 @@ window.addEventListener('device-enter-immersive', event => {
 }, false);
 
 window.addEventListener('device-leave-immersive', event => {
+  cancelRoomRequests();
   postMessage({
     action: 'device-leave-immersive'
   });
@@ -148,13 +155,15 @@ window.addEventListener('device-leave-immersive', event => {
 window.addEventListener('webxr-virtual-room-request', event => {
   const sessionId = event.detail?.sessionId;
   if (!isIndex(sessionId) || !sessionId) return;
-  fetch(chrome.runtime.getURL('assets/hall_empty.glb')).then(response => {
-    return response.arrayBuffer();
-  }).then(buffer => {
-    dispatchCustomEvent('webxr-virtual-room-response', {
-      sessionId, buffer
-    });
-  });
+  const request = new AbortController();
+  roomRequests.add(request);
+  fetch(chrome.runtime.getURL('assets/hall_empty.glb'), {signal: request.signal})
+    .then(response => response.arrayBuffer())
+    .then(buffer => {
+      if (!request.signal.aborted) dispatchCustomEvent('webxr-virtual-room-response', {sessionId, buffer});
+    })
+    .catch(error => { if (!request.signal.aborted) console.error(error); })
+    .finally(() => roomRequests.delete(request));
 }, false);
 
 // No synchronous storage and fetch APIs so reluctantly

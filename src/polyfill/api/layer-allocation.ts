@@ -9,7 +9,7 @@ export function createLayerAllocations(sessions: WeakSet<object>) {
   const gl1Attributes = typeof WebGLRenderingContext === 'undefined' ? null : WebGLRenderingContext.prototype.getContextAttributes;
   const gl2Attributes = typeof WebGL2RenderingContext === 'undefined' ? null : WebGL2RenderingContext.prototype.getContextAttributes;
   class WebGLLayerAllocation extends EventTarget {
-    readonly lost = () => (this as unknown as XRWebGLLayer)._dispose();
+    readonly lost = () => this._session._onLayerLost(this as unknown as XRWebGLLayer);
     constructor(readonly _session: XRSession, readonly context: WebGLRenderingContext | WebGL2RenderingContext, storage: XRFramebuffer | null) {
       super();
       if (!sessions.has(_session)) throw new TypeError('Expected XRSession.');
@@ -24,7 +24,9 @@ export function createLayerAllocations(sessions: WeakSet<object>) {
         if (!storage) throw new TypeError('Expected layer framebuffer storage.');
         storage.active = _session._inAnimationCallback;
         _session._webglLayers.add(this as unknown as XRWebGLLayer);
-        context.canvas.addEventListener('webglcontextlost', this.lost);
+        context.canvas.addEventListener('webglcontextlost', this.lost, true);
+        // A restored context cannot reuse the layer's original framebuffer.
+        context.canvas.addEventListener('webglcontextrestored', this.lost, true);
       }
       webgl.add(this);
     }

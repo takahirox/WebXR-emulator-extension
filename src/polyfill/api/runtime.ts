@@ -16,7 +16,7 @@ import {convertHitTestOptions, convertTransientHitTestOptions, hitTestAllocation
 import {SourceGamepad, controllerName, type DeviceInput, type InputStep} from '../device-adapter';
 import type {XRSpace, XRReferenceSpace, XRBoundedReferenceSpace, XRRigidTransform, XRPose, XRViewerPose, XRView} from './geometry';
 import {HALL_PLAY_AREA} from '../virtual-play-area';
-import type {XRCompositionLayer, XRProjectionLayer, XRWebGLLayer} from './layers';
+import type {XRCompositionLayer, XRProjectionLayer, XRWebGLBinding, XRWebGLLayer} from './layers';
 import type {XRAnchor, XRAnchorSet, XRHand, XRJointSpace, XRJointPose, XRLightProbe, XRLightEstimate, XRCPUDepthInformation} from './sensing';
 import {interfaceValue, interfaceSequence, float32Output} from './bulk-input';
 import {interfaceBrands, brandHost, initializeHandBackend} from './interface-brand';
@@ -132,6 +132,11 @@ class XRSystem extends XREventTarget {
     systemDevices.set(this, devicePromise);
     window.addEventListener('webxr-device', () => this._emit(new Event('devicechange')));
     window.addEventListener('webxr-exit-immersive', () => { void this.immersive?.end(); });
+    // Hidden tabs can suspend RAF. Reuse the active session's lifetime check
+    // if the application also prevented delivery of webglcontextlost.
+    window.addEventListener('webxr-extension-check', () => {
+      if (document.hidden) this.immersive?._checkPresentationLoss();
+    });
   }
   isSessionSupported(value?: unknown) {
     return new Promise<boolean>((resolve) => {
@@ -219,6 +224,7 @@ class XRSession extends SessionBase {
   private currentCallbacks: Map<number, Callback> | null = null;
   private animationFrame: XRFrame | null = null;
   readonly _webglLayers = new Set<XRWebGLLayer>();
+  readonly _webglBindings = new Set<XRWebGLBinding>();
   _inAnimationCallback = false;
   private pendingRenderState: XRRenderState | null = null;
   private presentation: XRWebGLLayer | null = null;
@@ -421,6 +427,34 @@ class XRSession extends SessionBase {
     if (!state.layers?.includes(layer)) return;
     this.pendingRenderState = new XRRenderState({...state, layers: state.layers.filter(entry => entry !== layer)});
   }
+  private presentationFor(state: XRRenderState) {
+    return state.baseLayer ?? state.layers?.[0]?._binding._presentation ?? null;
+  }
+  _checkPresentationLoss(checkLayer = true) {
+    if (this.ended || this._mode !== 'immersive-ar') return;
+    // The preview belongs to the session. Replacing an application layer
+    // cannot recover its renderer, even if the loss event was intercepted.
+    if (this._device.arScene?.renderer.getContext().isContextLost()) {
+      void this.end();
+      return;
+    }
+    if (!checkLayer) return;
+    const layer = this.presentation ?? this.presentationFor(this.pendingRenderState ?? this.renderState);
+    if (layer && this._webglLayers.has(layer) && layer.context.isContextLost()) this._onLayerLost(layer);
+  }
+  _onLayerLost(layer: XRWebGLLayer) {
+    layer._dispose();
+    if (this._mode !== 'immersive-ar' || (this.presentation !== layer &&
+        this.presentationFor(this.pendingRenderState ?? this.renderState) !== layer)) return;
+    // Loss listeners can run on either side of the layer's own listener.
+    // Only a live replacement can continue presenting, even in a hidden tab
+    // where the next frame may never run or the lost context may recover.
+    setTimeout(() => {
+      if (this.ended) return;
+      const next = this.presentationFor(this.pendingRenderState ?? this.renderState);
+      if (!next || !this._webglLayers.has(next) || next.context.isContextLost()) void this.end();
+    }, 0);
+  }
   requestAnimationFrame(callback: Callback) { if (typeof callback !== 'function') throw new TypeError('Expected callback.'); if (this.ended) return 0; const id = ++this.nextCallback; this.callbacks.set(id, callback); return id; }
   cancelAnimationFrame(id: number) { this.callbacks.delete(id); this.currentCallbacks?.delete(id); }
   async end() {
@@ -432,6 +466,8 @@ class XRSession extends SessionBase {
     this.overlay?.dispose(); this.overlay = null;
     this.endedValue = true;
     for (const cancel of this.pendingReferenceRequests) cancel();
+    for (const binding of this._webglBindings) binding._dispose();
+    this._webglBindings.clear();
     for (const layer of this._webglLayers) layer._dispose();
     this._device.cancelAnimationFrame(this.frameHandle);
     this._device.removeEventListener('@@webxr-polyfill/vr-present-end', this.endListener);
@@ -467,6 +503,7 @@ class XRSession extends SessionBase {
     try { this._emit(new XRInputSourceEvent(type, {frame, inputSource})); } finally { frame._active = false; }
   }
   #deliverInput(step: InputStep, time: number) {
+    if (step.expose && !step.expose()) return;
     const removed: XRInputSource[] = [], added: XRInputSource[] = [];
     for (const id of step.retired) {
       const source = this.inputWrappers.get(id)!;
@@ -492,7 +529,7 @@ class XRSession extends SessionBase {
       const source = this.inputWrappers.get(id)!;
       // A completed action keeps its paired end and identity even if the
       // select/squeeze listener synchronously shuts down this session.
-      if (phase === 'complete') this.emitInput(action, source, time);
+      if (phase === 'complete' && !step.cancelled?.()) this.emitInput(action, source, time);
       this.emitInput(action + (phase === 'start' ? 'start' : 'end'), source, time);
     }
     if (this.ended || step.retireAfterActions === undefined) return;
@@ -503,6 +540,9 @@ class XRSession extends SessionBase {
     this._emit(new XRInputSourcesChangeEvent('inputsourceschange', {session: this, added: [], removed: [source]}));
   }
   private tick = (time: number) => {
+    if (this.ended) return;
+    // Check the previous layer before a pending empty state can hide its loss.
+    this._checkPresentationLoss(!!this.pendingRenderState && !!this.presentation);
     if (this.ended) return;
     this.frameHandle = this._device.requestAnimationFrame(this.tick);
     if (this.visibility === 'hidden' || this.immersiveSuppressed) return;
@@ -515,12 +555,24 @@ class XRSession extends SessionBase {
         inlineVerticalFieldOfView: state.inlineVerticalFieldOfView === null ? null : Math.max(minimumInlineFov, Math.min(maximumInlineFov, state.inlineVerticalFieldOfView)),
       });
       this.pendingRenderState = null;
-      this.presentation = this.renderState.baseLayer ?? this.renderState.layers?.[0]?._binding._presentation ?? null;
+      this.presentation = this.presentationFor(this.renderState);
       if (this.presentation && this.presentation !== previous) { this.presentationChanged = true; this._device.onBaseLayerSet(this._id, this.presentation); }
     }
-    if (!this.presentation || this.presentation.context.isContextLost()) return;
+    if (!this.presentation) {
+      this.overlay?.update();
+      return;
+    }
+    if (this._mode === 'immersive-ar' && !this._webglLayers.has(this.presentation)) {
+      void this.end();
+      return;
+    }
+    if (this.presentation.context.isContextLost()) {
+      if (this._mode === 'immersive-ar') this._onLayerLost(this.presentation);
+      return;
+    }
     const steps = this._device.onFrameStart(this._id, time, {depthNear: this.renderState.depthNear,
       depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
+    if (this.ended) return;
     this._viewer._update();
     for (const step of steps) {
       this.#deliverInput(step, time);
@@ -544,8 +596,10 @@ class XRSession extends SessionBase {
         finally { this._inAnimationCallback = false; for (const layer of this._webglLayers) layer._activate(false); }
       }
       if (!this.ended && !this.presentation.context.isContextLost()) {
-        if (layers?.length) layers[0]._binding._compose(frame, layers);
-        this.presentation._present(this.presentationChanged); this.presentationChanged = false;
+        const projectionView = layers?.length ? layers[0]._binding._compose(frame, layers) : undefined;
+        const submitted = this.presentation._present(this.presentationChanged);
+        this.presentationChanged = false;
+        if (this._mode === 'immersive-ar') this._device.presentAR(this._id, !!submitted, projectionView);
       }
     } finally { frame._active = false; this.animationFrame = null; this.currentCallbacks = null; if (!this.ended) this._device.onFrameEnd(this._id); }
   };

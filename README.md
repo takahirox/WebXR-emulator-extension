@@ -111,7 +111,14 @@ WebXR emulator extension also supports AR. You can test WebXR AR application on 
 
 ### How to control
 
-You can control the observer camera (view) and virtual phone in the application window. The WebXR viewer pose follows the phone, while the observer camera lets you inspect it from outside.
+Android AR starts in **Scene**. The WebXR viewer pose follows the phone. The observer camera lets you inspect it from outside. Focus the preview canvas and press **V** to switch between Scene and Device without leaving the XR session.
+
+In **Device**, press **T** for Touch or **M** for Move device. Returning to Device restores the last tool.
+
+- **Touch** sends a primary click or drag inside the fitted image to the app. Arrow keys position a contact and Space presses or releases it.
+- **Move device** turns the phone on drag. Shift-drag translates it and the wheel moves it forward or back. Use the arrow keys to turn, W/S to move forward or back, A/D to strafe and Q/E to lower or raise the phone. Hold Shift for slower keyboard movement.
+
+**Scene controls**
 
 | user action | camera/phone control |
 |----|----|
@@ -136,7 +143,7 @@ You can still control the camera and phone in the devtool panel similar to VR.
 
 For contributions and AI-assisted work, follow the [development flow](docs/development-flow.md) and [review and merge guidelines](docs/review-guidelines.md). The default integration branch is `dev`; newly authored collaboration content uses [English](docs/development-flow.md#collaboration-language).
 
-The [Android AR architecture decision and prototype](docs/ar-architecture.md) describe the proposed Device and Scene views and the work remaining for [#71](https://github.com/takahirox/WebXR-emulator-extension/issues/71). The [AR controls above](#how-to-control) describe the current extension.
+The [Android AR architecture decision](docs/ar-architecture.md) describes the view contract, shared renderer and implementation sequence.
 
 Use the [Issue template](.github/ISSUE_TEMPLATE/issue.md) and [PR template](.github/pull_request_template.md). AI contributors should start with [AGENTS.md](AGENTS.md).
 
@@ -212,7 +219,7 @@ const session = await navigator.xr.requestSession('immersive-ar', {
 console.log(session.enabledFeatures, session.domOverlayState); // preview: {type: 'screen'}
 ```
 
-The emulator displays the **original live root**, retaining its DOM parent, listeners, control values and ordinary event propagation. Use native desktop mouse/keyboard actions for buttons, checkboxes, input, focus and scrolling. Android projects suitable roots onto the moving virtual phone screen; roots containing fixed-position descendants and `document.body` use a readable **flat desktop fallback**. For small UI or other complex layouts, choose **Android layout → Flat desktop panel** in DevTools; this also persists locally and ends an active session when changed. Quest MR always shows one flat foreground panel over its desktop preview. This panel is not placed separately in each eye. Root percentages use the preview's dimensions; viewport units/media queries and native control popups still use the desktop viewport.
+The emulator displays the **original live root**, retaining its DOM parent, listeners, control values and ordinary event propagation. Use native desktop mouse/keyboard actions for buttons, checkboxes, input, focus and scrolling. Android fits suitable roots to the Device image or projects them onto the moving phone in Scene. Roots containing fixed-position descendants and `document.body` use a readable **flat desktop fallback**. For small UI or other complex layouts, choose **Android layout → Flat desktop panel** in DevTools; this also persists locally and ends an active session when changed. Quest MR always shows one flat foreground panel over its desktop preview. This panel is not placed separately in each eye. Root percentages use the preview's dimensions; viewport units/media queries and native control popups still use the desktop viewport.
 
 This is an **emulator-only preview, not native WebXR DOM Overlay conformance**. There is no `:xr-overlay` matching, UA overlay stylesheet/isolation, `beforexrselect`, XR-derived DOM event, controller/hand ray targeting, or headset-accurate stereo/depth composition. Existing XR input outside the panel keeps its normal emulator behavior; DOM actions do not create XR input sources. Browser iframe/sandbox/shadow boundaries remain in force: no origin access, synthetic events or privileged forwarding is added. Arbitrary custom elements, closed shadows and iframe controls are not validated preview targets. Complex CSS, custom popover backdrops and apps showing UI only with `:xr-overlay` can need app-side layout changes; full CSS semantics are not promised.
 

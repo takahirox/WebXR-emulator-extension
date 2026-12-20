@@ -1,3 +1,4 @@
+import {handheldViews} from './handheld-views';
 import {runDeferredSessionRequest} from './session-request';
 import {startDeviceChangeProbe} from './events';
 import {runConformance} from './conformance';
@@ -825,6 +826,22 @@ try {
     r.state.mode && r.state.handheld), 'live phone route');
   const phoneRoute = phoneReplies.reverse().find(r => r.frameId === 0 && r.state.mode)!;
   assert(phoneRoute.state.mode && phoneRoute.state.handheld && phoneRoute.state.sceneTool === 'translate');
+  // A false delivery result would disconnect this live frame in SessionBridge.
+  let revision = phoneRoute.revision;
+  for (const [command, view] of [
+    [{kind: 'view', view: 'scene'}, 'scene'],
+    [{kind: 'device-tool', tool: 'touch'}, 'scene'],
+    [{kind: 'view', view: 'device'}, 'device'],
+    [{kind: 'view', view: 'device'}, 'device'],
+    [{kind: 'view', view: 'scene'}, 'scene'],
+  ] as const) {
+    assert.equal(await sendCommand(phoneRoute, command), true, JSON.stringify(command));
+    const reply = await eventually(async () => (await readStatuses()).find(r =>
+      r.documentId === phoneRoute.documentId && r.revision > revision &&
+      r.state.sessionId === phoneRoute.state.sessionId && r.state.mode && r.state.handheld &&
+      r.state.view === view && r.state.deviceTool === 'touch'), Boolean, 'fresh phone state after ' + JSON.stringify(command));
+    revision = reply!.revision;
+  }
   assert.equal(await sendCommand(phoneRoute, {...move, pose: {...move.pose, position: [0.125, 1.6, -0.2]}}), true);
   await page.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.viewerPosition[0] === 0.125);
   assert.equal(await sendCommand(phoneRoute, {kind: 'scene-tool', tool: 'rotate'}), true);
@@ -929,6 +946,9 @@ try {
   await eventually(() => panel.evaluate(() => (document.querySelector('#domOverlayPreviewCheckbox') as HTMLInputElement | null)?.checked), value => value === true, 'preview opt-in restored after panel reload');
   await page.reload();
   assert.equal(await page.locator('[popover]').count(), 0, 'opt-in alone does not present an overlay after page reload');
+  await cdp.send('Emulation.setDeviceMetricsOverride', {width: 800, height: 640, deviceScaleFactor: 2, mobile: false});
+  await handheldViews(page);
+  await cdp.send('Emulation.setDeviceMetricsOverride', {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false});
   // The Three.js probe is restored by the existing page init script.
   console.log('Checking public Android interactive DOM overlay preview');
   const overlayPreviews = [await runDOMOverlayPreview(page, true, stopWorker)];
