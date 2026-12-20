@@ -64,14 +64,18 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
       if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
       if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE) continue;
       if (!blit && (nativeGetParameter.call(gl, gl.RASTERIZER_DISCARD) || !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean))) continue;
-      // The scissor clips clears and blits as well as draws. An empty
-      // intersection leaves the old pixels and their camera intact.
+      // Only draws use the viewport. The scissor clips all three operations.
+      // An empty intersection leaves the old pixels and their camera intact.
       let left = 0, bottom = 0, right = target.width, top = target.height;
       if (blit) {
         left = Math.max(left, Math.min(args[4], args[6]));
         right = Math.min(right, Math.max(args[4], args[6]));
         bottom = Math.max(bottom, Math.min(args[5], args[7]));
         top = Math.min(top, Math.max(args[5], args[7]));
+      } else if (!name.startsWith('clear')) {
+        const [x, y, width, height] = nativeGetParameter.call(gl, gl.VIEWPORT);
+        left = Math.max(left, x); right = Math.min(right, x + width);
+        bottom = Math.max(bottom, y); top = Math.min(top, y + height);
       }
       if (nativeGetParameter.call(gl, gl.SCISSOR_TEST)) {
         const [x, y, width, height] = nativeGetParameter.call(gl, gl.SCISSOR_BOX);

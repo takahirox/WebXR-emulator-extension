@@ -333,7 +333,9 @@ export class XRWebGLBinding {
         image.view = {world, projection: projectionData(pose.views[0])};
         image.writes.dirty = false;
       }
-      submitted ??= image.view;
+      // Keep hidden images current for later reuse, but only a visible
+      // projection can supply the camera for this composition.
+      if (layer.opacity > 0) submitted ??= image.view;
     }
     webglStorage.get(this._presentation)!.dirty = true;
     this.preserve(() => {
