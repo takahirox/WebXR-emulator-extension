@@ -28362,7 +28362,22 @@ void main() {
 	            return { kind, target, pose };
 	    }
 	}
-	function readDiagnostics(value) {
+	function inRange(value, maximum) {
+	    return typeof value === 'number' && value >= 0 && value <= maximum;
+	}
+	function readHaptic(value) {
+	    if (!record(value))
+	        return;
+	    const { objectName, sessionId, sourceId, state, startDelay, duration, strongMagnitude, weakMagnitude } = value;
+	    if ((objectName !== 'leftController' && objectName !== 'rightController') ||
+	        !isIndex(sessionId) || !sessionId || !isIndex(sourceId) || !sourceId ||
+	        (state !== 'idle' && state !== 'delayed' && state !== 'playing') ||
+	        !inRange(startDelay, 5000) || !inRange(duration, 5000 - startDelay) ||
+	        !inRange(strongMagnitude, 1) || !inRange(weakMagnitude, 1))
+	        return;
+	    return { objectName, sessionId, sourceId, state, startDelay, duration, strongMagnitude, weakMagnitude };
+	}
+	function readDiagnostics(value, sessionId) {
 	    if (!record(value))
 	        return;
 	    const { frame, hall, features, inputs, buttons } = value;
@@ -28379,7 +28394,33 @@ void main() {
 	            return;
 	        names.push(name);
 	    }
-	    return { frame, hall, features: names, inputs, buttons };
+	    const diagnostics = { frame, hall, features: names, inputs, buttons };
+	    const effects = value.haptics;
+	    if (effects !== undefined) {
+	        if (!Array.isArray(effects))
+	            return;
+	        const count = effects.length;
+	        if (!isIndex(count) || count > 2)
+	            return;
+	        diagnostics.haptics = [];
+	        for (let i = 0; i < count; i++) {
+	            const entry = effects[i];
+	            const effect = readHaptic(entry);
+	            if (!effect || effect.sessionId !== sessionId || effect.state === 'idle')
+	                return;
+	            const remaining = entry.remaining;
+	            if (!inRange(remaining, effect.startDelay + effect.duration) || !remaining)
+	                return;
+	            diagnostics.haptics.push({ ...effect, remaining });
+	        }
+	    }
+	    return diagnostics;
+	}
+	function readOverlay(value) {
+	    const { domOverlayPreview, domOverlayPreviewFlat } = value;
+	    if (typeof domOverlayPreview === 'boolean' && typeof domOverlayPreviewFlat === 'boolean') {
+	        return { domOverlayPreview, domOverlayPreviewFlat };
+	    }
 	}
 	function readState(value) {
 	    if (!record(value))
@@ -28394,18 +28435,22 @@ void main() {
 	        if (!record(profile))
 	            return;
 	        const { handheld, mode: configuredMode, stereoEffect } = profile;
-	        if (typeof handheld !== 'boolean' || typeof stereoEffect !== 'boolean' ||
+	        const overlay = readOverlay(profile);
+	        if (!overlay || typeof handheld !== 'boolean' || typeof stereoEffect !== 'boolean' ||
 	            (configuredMode !== 'immersive-ar' && (handheld || configuredMode !== 'immersive-vr')))
 	            return;
-	        return { sessionId, mode, profile: { handheld, mode: configuredMode, stereoEffect } };
+	        return { sessionId, mode, profile: { ...overlay, handheld, mode: configuredMode, stereoEffect } };
 	    }
 	    if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr'))
 	        return;
 	    const raw = value.diagnostics;
-	    const diagnostics = readDiagnostics(raw);
+	    const diagnostics = readDiagnostics(raw, sessionId);
 	    if (raw !== undefined && !diagnostics)
 	        return;
-	    const info = diagnostics ? { diagnostics } : {};
+	    const overlay = readOverlay(value);
+	    if (!overlay)
+	        return;
+	    const info = diagnostics ? { ...overlay, diagnostics } : overlay;
 	    const device = readPose(value.device);
 	    if (!device)
 	        return;
@@ -28449,11 +28494,7 @@ void main() {
 	        case 'webxr-startup':
 	        case 'device-enter-immersive':
 	        case 'device-leave-immersive': return true;
-	        case 'device-haptics': return isController(value.objectName) &&
-	            ['idle', 'delayed', 'playing'].includes(value.state) &&
-	            ['sessionId', 'sourceId'].every(key => Number.isSafeInteger(value[key]) && value[key] > 0) &&
-	            ['duration', 'startDelay', 'strongMagnitude', 'weakMagnitude'].every(key => typeof value[key] === 'number' && Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= (key.endsWith('Magnitude') ? 1 : 5000)) &&
-	            value.duration + value.startDelay <= 5000;
+	        case 'device-haptics': return !!readHaptic(value);
 	        case 'device-pose': return !!readPose(value);
 	        case 'device-input-pose': return !!readPose(value) && isController(value.objectName);
 	        default: return false;
@@ -28517,8 +28558,7 @@ void main() {
 	                this.changed();
 	            }, 1000);
 	        }
-	        else
-	            this.changed();
+	        this.changed();
 	        sendRuntimeMessage({ source: 'panel', message: {
 	                action: 'webxr-session-query', tabId: this.tabId, requestId: this.requestId
 	            } });
@@ -28621,10 +28661,20 @@ void main() {
 	    const sessions = new SessionBridge(tabId, update);
 	    function update() {
 	        var _a, _b, _c, _d;
-	        if (sessions.rediscovering)
-	            return;
 	        const live = sessions.current;
 	        const phone = (_a = live === null || live === void 0 ? void 0 : live.handheld) !== null && _a !== void 0 ? _a : false;
+	        frames.disabled = sessions.rediscovering;
+	        target.disabled = sessions.rediscovering;
+	        element('exitButton').disabled = !live;
+	        element('inspect').disabled = !live;
+	        element('trackedInputs').disabled = !live || phone;
+	        element('handheld').disabled = !live || !phone;
+	        element('applyPose').disabled = !live;
+	        element('resetSelected').disabled = !live;
+	        if (sessions.rediscovering) {
+	            show('sessionStatus', 'Reconnecting…');
+	            return;
+	        }
 	        const ids = sessions.activeFrames;
 	        const identity = live ? sessions.frameId + '/' + sessions.documentId + '/' + live.sessionId : '';
 	        if (identity !== displayedSession) {
@@ -28648,13 +28698,7 @@ void main() {
 	        }
 	        frames.value = String((_b = sessions.frameId) !== null && _b !== void 0 ? _b : '');
 	        element('frameLabel').hidden = !choose && ids.length < 2;
-	        element('exitButton').disabled = !live;
-	        element('inspect').disabled = !live;
-	        element('trackedInputs').disabled = !live || phone;
-	        element('handheld').disabled = !live || !phone;
 	        element('poseFields').disabled = !live;
-	        element('applyPose').disabled = !live;
-	        element('resetSelected').disabled = !live;
 	        const handheld = (live === null || live === void 0 ? void 0 : live.handheld) ? live : undefined;
 	        const scene = (handheld === null || handheld === void 0 ? void 0 : handheld.view) === 'scene';
 	        const move = (handheld === null || handheld === void 0 ? void 0 : handheld.deviceTool) === 'move';
@@ -28721,6 +28765,8 @@ void main() {
 	        input.oninput = () => { draft = true; axes[0].setCustomValidity(''); };
 	    element('poseForm').onsubmit = event => {
 	        event.preventDefault();
+	        if (!sessions.current)
+	            return;
 	        const [x, y, z, rx, ry, rz] = axes.map(input => input.valueAsNumber);
 	        const pose = { position: [x, y, z], quaternion: new Quaternion().setFromEuler(new Euler(rx, ry, rz)).toArray() };
 	        if (sessions.send({ kind: 'pose', target: poseTarget(), pose }))
@@ -28764,22 +28810,25 @@ void main() {
 	            (entry.startDelay ? ` · delay ${entry.startDelay} ms` : '') + ` (frame ${entry.frameId})`).join('\n') : 'Haptics: idle';
 	    }
 	}
-	function clearHaptics(frameId) {
-	    for (const [key, entry] of hapticEntries)
-	        if (frameId === undefined || entry.frameId === frameId) {
-	            clearTimeout(entry.timer);
-	            hapticEntries.delete(key);
-	        }
+	function clearHaptics(frameId, sessionId) {
+	    for (const [key, entry] of hapticEntries) {
+	        if (frameId !== undefined && entry.frameId !== frameId)
+	            continue;
+	        if (sessionId !== undefined && entry.sessionId !== sessionId)
+	            continue;
+	        clearTimeout(entry.timer);
+	        hapticEntries.delete(key);
+	    }
 	    renderHaptics();
 	}
-	function updateHaptics(message, frameId) {
+	function updateHaptics(message, frameId, remaining = message.startDelay + message.duration) {
 	    const key = `${frameId}:${message.sessionId}:${message.sourceId}`;
 	    const previous = hapticEntries.get(key);
 	    if (previous)
 	        clearTimeout(previous.timer);
 	    hapticEntries.delete(key);
 	    if (message.state !== 'idle') {
-	        const timer = window.setTimeout(() => { hapticEntries.delete(key); renderHaptics(); }, message.startDelay + message.duration + 250);
+	        const timer = window.setTimeout(() => { hapticEntries.delete(key); renderHaptics(); }, remaining + 250);
 	        if (hapticEntries.size >= 32) {
 	            const oldest = hapticEntries.keys().next().value;
 	            clearTimeout(hapticEntries.get(oldest).timer);
@@ -28806,7 +28855,7 @@ void main() {
 	});
 	window.addEventListener('pagehide', () => sessions.disconnect());
 	chrome.runtime.onMessage.addListener((envelope, sender) => {
-	    var _a, _b, _c;
+	    var _a, _b, _c, _d;
 	    if (!fromBackground(sender) || (envelope === null || envelope === void 0 ? void 0 : envelope.source) !== 'background')
 	        return;
 	    const message = envelope.message;
@@ -28822,9 +28871,14 @@ void main() {
 	            if (selected === undefined || !isIndex(message.frameId))
 	                break;
 	            const { frameId, state } = message;
+	            const effects = (_a = state.diagnostics) === null || _a === void 0 ? void 0 : _a.haptics;
+	            if (effects || !state.mode)
+	                clearHaptics(frameId, state.sessionId);
+	            for (const effect of effects !== null && effects !== void 0 ? effects : [])
+	                updateHaptics(effect, frameId, effect.remaining);
 	            if (frameId === 0 && sessions.idleProfile)
 	                reconcileProfile === null || reconcileProfile === void 0 ? void 0 : reconcileProfile();
-	            const handheld = state.mode ? state.handheld : (_a = state.profile) === null || _a === void 0 ? void 0 : _a.handheld;
+	            const handheld = state.mode ? state.handheld : (_b = state.profile) === null || _b === void 0 ? void 0 : _b.handheld;
 	            if (pendingPoses.delete(frameId) && handheld === states.handheld)
 	                notifyPoses(frameId);
 	            if (!selected)
@@ -28839,7 +28893,7 @@ void main() {
 	            break;
 	        }
 	        case 'device-haptics':
-	            updateHaptics(message, (_b = message.frameId) !== null && _b !== void 0 ? _b : 0);
+	            updateHaptics(message, (_c = message.frameId) !== null && _c !== void 0 ? _c : 0);
 	            break;
 	        case 'device-enter-immersive':
 	            if (!isIndex(message.frameId))
@@ -28848,7 +28902,7 @@ void main() {
 	            pendingPoses.add(message.frameId);
 	            break;
 	        case 'webxr-startup':
-	            clearHaptics((_c = message.frameId) !== null && _c !== void 0 ? _c : 0);
+	            clearHaptics((_d = message.frameId) !== null && _d !== void 0 ? _d : 0);
 	            if (!sessions.current && !sessions.rediscovering && isIndex(message.frameId))
 	                pendingPoses.add(message.frameId);
 	            sessions.refresh();
@@ -29535,9 +29589,6 @@ void main() {
 	    overlayCheckbox.addEventListener('change', onChange);
 	    overlayLayout.addEventListener('change', onChange);
 	    manager.loadFromStorage().then(() => {
-	        overlayCheckbox.checked = manager.domOverlayPreview;
-	        overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
-	        stereoCheckbox.checked = manager.stereoEffect;
 	        reconcileProfile = () => {
 	            var _a;
 	            const profile = (_a = sessions.current) !== null && _a !== void 0 ? _a : sessions.idleProfile;
@@ -29551,10 +29602,14 @@ void main() {
 	                    manager.updateQuestMode(profile.mode);
 	                if ('stereoEffect' in profile)
 	                    manager.updateStereoEffect(profile.stereoEffect);
+	                manager.updateDOMOverlayPreview(profile.domOverlayPreview);
+	                manager.updateDOMOverlayPreviewFlat(profile.domOverlayPreviewFlat);
 	            }
 	            deviceSelect.value = manager.deviceKey;
 	            questModeSelect.value = manager.questMode;
 	            stereoCheckbox.checked = manager.stereoEffect;
+	            overlayCheckbox.checked = manager.domOverlayPreview;
+	            overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
 	            if (!assetGeneration || previousKey !== manager.deviceKey) {
 	                updateAssetNodes(manager.deviceDefinition);
 	            }

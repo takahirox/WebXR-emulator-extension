@@ -11,7 +11,8 @@ import * as realmEnvironment from './environment';
 import type {EnvironmentTracker} from './environment';
 import * as realmEvents from './events';
 import * as realmSessionInit from './session-init';
-import type {SessionMode} from '../../types/contracts';
+import type {HapticState, SessionMode} from '../../types/contracts';
+import type {HapticSnapshot} from '../../types/session-bridge';
 import {convertHitTestOptions, convertTransientHitTestOptions, hitTestAllocation} from './hit-test-options';
 import {SourceGamepad, controllerName, type DeviceInput, type InputStep} from '../device-adapter';
 import type {XRSpace, XRReferenceSpace, XRBoundedReferenceSpace, XRRigidTransform, XRPose, XRViewerPose, XRView} from './geometry';
@@ -65,6 +66,18 @@ function createRuntime(document: Document, bindings: RuntimeBindings) {
 // Backend permission is module-private, separate from the publicly reachable
 // shared interface constructors and from diagnostic properties on their objects.
 const allocateHaptics = createHaptics(window);
+const now = window.performance.now.bind(window.performance);
+const activeHaptics = new Map<number, HapticState & {expires: number}>();
+function snapshotHaptics(sessionId: number) {
+  const effects: HapticSnapshot[] = [];
+  const time = now();
+  for (const {expires, ...effect} of activeHaptics.values()) {
+    if (effect.sessionId === sessionId && expires > time) {
+      effects.push({...effect, remaining: Math.ceil(expires - time)});
+    }
+  }
+  return effects;
+}
 const retireHaptics = new WeakMap<XRInputSource, () => void>();
 const sourceHaptics = new WeakMap<XRInputSource, {cancel: () => void}>();
 const systemDevices = new WeakMap<XRSystem, Promise<EmulatedXRDevice>>();
@@ -792,6 +805,10 @@ class XRInputSource extends InputSourceBase {
       ? allocateHaptics(() => !retired && !session.ended && active() && session.visibilityState !== 'hidden', (state, teardown) => {
         const detail = {...state, sessionId: session._id, sourceId,
           objectName: controllerName(this.handednessValue === 'left' ? 1 : 0)};
+        // Keep the current phase private. Never replay a public event or
+        // extend a phase's lifetime when the Inspector requests a snapshot.
+        if (state.state === 'idle') activeHaptics.delete(sourceId);
+        else activeHaptics.set(sourceId, {...detail, expires: now() + state.startDelay + state.duration});
         // Diagnostics must not invoke page listeners inside actuator mutation:
         // reentrant play/reset calls could otherwise strand a replaced Promise.
         const publish = () => {
@@ -859,7 +876,7 @@ enumerableMembers(XRSession.prototype, ['requestHitTestSource', 'requestHitTestS
   const device = new Promise<EmulatedXRDevice>(resolve => {
     const init = (event: WindowEventMap['webxr-device-init']) => {
       window.removeEventListener('webxr-device-init', init);
-      resolve(new EmulatedXRDevice(window, {...event.detail.deviceDefinition, stereoEffect: event.detail.stereoEffect}));
+      resolve(new EmulatedXRDevice(window, {...event.detail.deviceDefinition, stereoEffect: event.detail.stereoEffect}, snapshotHaptics));
     };
     window.addEventListener('webxr-device-init', init);
   });

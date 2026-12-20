@@ -82,6 +82,18 @@ async function observeHaptics(evaluate: (script: string) => Promise<any>, panel:
     assert.equal(observation.other, stage.name === 'frames' ? 'playing' : 'idle');
   }
   panelObservations.push({stage:stage.name,...observation});
+  if (stage.name === 'delayed' || stage.name === 'playing') {
+    // The application keeps the same effect running throughout discovery and
+    // inspection. Its next phase (preemption or completion) must still arrive.
+    await panel('document.body.dataset.reloading="true"; location.reload();');
+    const recovered = () => panel(`return !document.body?.dataset.reloading &&
+      document.getElementById('leftControllerHaptics')?.textContent`);
+    await eventually(recovered, text => text === observation.text, 'rediscover ' + stage.name + ' effect', 4000);
+    await panel(`document.getElementById('inspector').open=true;
+      document.getElementById('leftControllerHaptics').textContent='';
+      document.getElementById('inspect').click();`);
+    await eventually(recovered, text => text === observation.text, 'inspect ' + stage.name + ' effect', 4000);
+  }
   if (capture && ['playing','right','frames'].includes(stage.name)) await capture(stage.side + '-' + stage.name);
   if (stage.name === 'frame-removed') assert.equal(observation.other, 'playing');
   if (['tab-routing','settings'].includes(stage.name)) {

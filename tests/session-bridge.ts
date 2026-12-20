@@ -6,7 +6,8 @@ import {isDeviceMessage, isPanelMessage, type RuntimeMessage} from '../src/types
 import {bridgeId, readCommand, readState} from '../src/types/session-bridge';
 
 const pose = {position: [1, 2, 3], quaternion: [0, 0, 0, 1]};
-const state = {sessionId: 3, mode: 'immersive-ar', handheld: true, view: 'scene',
+const overlay = {domOverlayPreview: true, domOverlayPreviewFlat: false};
+const state = {...overlay, sessionId: 3, mode: 'immersive-ar', handheld: true, view: 'scene',
   deviceTool: 'touch', sceneTool: 'translate', device: pose, observer: pose} as const;
 const status = {action: 'device-session-state', tabId: 11, frameId: 4, requestId: bridgeId(),
   documentId: bridgeId(), revision: 2, state} as const;
@@ -29,7 +30,8 @@ test('project only bounded commands and plain finite state, ignoring page routin
     assert.equal(readCommand({kind: 'pose', target: 'device', pose: invalid}), undefined);
     assert.equal(isDeviceMessage({...status, state: {...state, observer: invalid}}), false);
   }
-  for (const invalid of [{mode: 'inline'}, {sessionId: 0}, {view: 'bad'}, {deviceTool: 7}, {sceneTool: 'move'}]) {
+  for (const invalid of [{mode: 'inline'}, {sessionId: 0}, {view: 'bad'}, {deviceTool: 7}, {sceneTool: 'move'},
+    {domOverlayPreview: 1}, {domOverlayPreviewFlat: 'false'}]) {
     assert.equal(readState({...state, ...invalid}), undefined);
   }
 });
@@ -46,17 +48,29 @@ test('diagnostics copy bounded primitive snapshots and discard page routing clai
   }
 });
 
+test('only bounded active haptics from the reported session cross the bridge', () => {
+  const effect = {objectName: 'leftController', sessionId: 3, sourceId: 4, state: 'delayed',
+    startDelay: 500, duration: 4500, remaining: 4650, strongMagnitude: 0.8, weakMagnitude: 0.4};
+  const read = (haptics: unknown) => readState({...state, handheld: false, stereoEffect: true, controllers: [],
+    diagnostics: {frame: 1, hall: 'off', features: [], inputs: 2, buttons: 0, haptics}});
+  assert.deepEqual(read([{...effect, frameId: 99}])?.diagnostics?.haptics, [effect]);
+  assert.equal(read([effect, effect, effect]), undefined);
+  for (const patch of [{sessionId: 2}, {state: 'idle'}, {remaining: NaN}, {remaining: 5001}, {duration: 4501}]) {
+    assert.equal(read([{...effect, ...patch}]), undefined);
+  }
+});
+
 test('discovery validates the idle profile and headset stereo setting', () => {
   const idle = {sessionId: 0, mode: null};
-  const profile = {handheld: true, mode: 'immersive-ar', stereoEffect: false};
+  const profile = {...overlay, handheld: true, mode: 'immersive-ar', stereoEffect: false};
   assert.deepEqual(readState({...idle, profile: {...profile, frameId: 7}}), {...idle, profile});
-  for (const bad of [{handheld: 1}, {mode: 'immersive-vr'}, {stereoEffect: 'true'}]) {
+  for (const bad of [{handheld: 1}, {mode: 'immersive-vr'}, {stereoEffect: 'true'}, {domOverlayPreviewFlat: 1}]) {
     assert.equal(readState({...idle, profile: {...profile, ...bad}}), undefined);
   }
 });
 
 test('headset status snapshots at most two validated controller poses in slot order', () => {
-  const headset = {sessionId: 1, mode: 'immersive-vr', handheld: false, stereoEffect: true, device: pose};
+  const headset = {...overlay, sessionId: 1, mode: 'immersive-vr', handheld: false, stereoEffect: true, device: pose};
   assert.equal(readState({...headset, stereoEffect: 1, controllers: []}), undefined);
   const right = {...pose, position: [0.75, 1.5, -1]}, left = {...pose, position: [-0.625, 1.5, -1]};
   const controllers = [right, left];
@@ -143,9 +157,9 @@ test('rediscovery waits for the selected document and retires a missing frame', 
   const sibling = {...next, frameId: 5, documentId: bridgeId()};
   panel.receive(sibling);
   assert(!panel.send(command));
-  assert.deepEqual(displayed, [undefined, status.documentId]);
+  assert.deepEqual(displayed, [undefined, status.documentId, undefined]);
   panel.receive(next);
-  assert.deepEqual(displayed, [undefined, status.documentId, status.documentId]);
+  assert.deepEqual(displayed, [undefined, status.documentId, undefined, status.documentId]);
   const missing = discover();
   panel.receive({...sibling, requestId: missing.requestId});
   t.mock.timers.tick(1000);

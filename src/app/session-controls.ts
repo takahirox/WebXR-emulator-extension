@@ -38,9 +38,21 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
   const sessions = new SessionBridge(tabId, update);
 
   function update() {
-    if (sessions.rediscovering) return;
     const live = sessions.current;
     const phone = live?.handheld ?? false;
+    frames.disabled = sessions.rediscovering;
+    target.disabled = sessions.rediscovering;
+    element<HTMLButtonElement>('exitButton').disabled = !live;
+    element<HTMLButtonElement>('inspect').disabled = !live;
+    element<HTMLFieldSetElement>('trackedInputs').disabled = !live || phone;
+    element<HTMLFieldSetElement>('handheld').disabled = !live || !phone;
+    element<HTMLButtonElement>('applyPose').disabled = !live;
+    element<HTMLButtonElement>('resetSelected').disabled = !live;
+    // Keep the draft editable and focused until its document answers.
+    if (sessions.rediscovering) {
+      show('sessionStatus', 'Reconnecting…');
+      return;
+    }
     const ids = sessions.activeFrames;
     const identity = live ? sessions.frameId + '/' + sessions.documentId + '/' + live.sessionId : '';
     if (identity !== displayedSession) {
@@ -62,13 +74,7 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
     }
     frames.value = String(sessions.frameId ?? '');
     element('frameLabel').hidden = !choose && ids.length < 2;
-    element<HTMLButtonElement>('exitButton').disabled = !live;
-    element<HTMLButtonElement>('inspect').disabled = !live;
-    element<HTMLFieldSetElement>('trackedInputs').disabled = !live || phone;
-    element<HTMLFieldSetElement>('handheld').disabled = !live || !phone;
     element<HTMLFieldSetElement>('poseFields').disabled = !live;
-    element<HTMLButtonElement>('applyPose').disabled = !live;
-    element<HTMLButtonElement>('resetSelected').disabled = !live;
     const handheld = live?.handheld ? live : undefined;
     const scene = handheld?.view === 'scene';
     const move = handheld?.deviceTool === 'move';
@@ -130,6 +136,7 @@ export function sessionControls(tabId: number, setButtons: (buttons: number) => 
   for (const input of axes) input.oninput = () => { draft = true; axes[0].setCustomValidity(''); };
   element('poseForm').onsubmit = event => {
     event.preventDefault();
+    if (!sessions.current) return;
     const [x, y, z, rx, ry, rz] = axes.map(input => input.valueAsNumber);
     const pose = {position: [x, y, z], quaternion: new Quaternion().setFromEuler(new Euler(rx, ry, rz)).toArray()};
     if (sessions.send({kind: 'pose', target: poseTarget(), pose})) draft = false;

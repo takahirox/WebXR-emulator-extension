@@ -31919,8 +31919,9 @@ void main() {
       }
   }
   class EmulatedXRDevice extends DeviceAdapter {
-      constructor(global, config = {}) {
+      constructor(global, config, snapshotHaptics) {
           super(global);
+          this.snapshotHaptics = snapshotHaptics;
           this.domOverlayPreview = false;
           this.domOverlayPreviewFlat = false;
           this.room = new VirtualRoom();
@@ -32409,8 +32410,9 @@ void main() {
       }
       publishSession(discovery = false) {
           const session = this.immersiveSession;
+          const overlay = { domOverlayPreview: this.domOverlayPreview, domOverlayPreviewFlat: this.domOverlayPreviewFlat };
           if (!session || session.ended) {
-              const profile = discovery ? { handheld: this.handheld, mode: this.emulationMode,
+              const profile = discovery ? { ...overlay, handheld: this.handheld, mode: this.emulationMode,
                   stereoEffect: this.stereoEffectEnabled } : undefined;
               this.notifySession({ mode: null, sessionId: this.lastImmersiveId, profile });
               return;
@@ -32426,12 +32428,14 @@ void main() {
               buttons: this.handheld ? 0 : this.gamepads.reduce((bits, pad, slot) => { var _a, _b; return bits | (Number(pad.buttons[0].pressed) << (2 * slot)) | (Number((_b = (_a = pad.buttons[1]) === null || _a === void 0 ? void 0 : _a.pressed) !== null && _b !== void 0 ? _b : false) << (2 * slot + 1)); }, 0)
           };
           if (!this.handheld) {
-              this.notifySession({ sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
+              if (discovery)
+                  diagnostics.haptics = this.snapshotHaptics(sessionId);
+              this.notifySession({ ...overlay, sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
                   handheld: false, stereoEffect: this.stereoEffectEnabled, device: camera,
                   controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose)) });
           }
           else if (session.ar && this.arScene) {
-              this.notifySession({ sessionId, diagnostics, mode: 'immersive-ar', handheld: true,
+              this.notifySession({ ...overlay, sessionId, diagnostics, mode: 'immersive-ar', handheld: true,
                   device: snapshot(this.tabletPose(session)), observer: camera,
                   view: this.arScene.controls.view, deviceTool: this.arScene.controls.deviceTool, sceneTool: this.arScene.sceneTool });
           }
@@ -32531,7 +32535,7 @@ void main() {
               if (command.kind === 'end-session')
                   return this.endSession(session.id);
               if (command.kind === 'inspect')
-                  return this.publishSession();
+                  return this.publishSession(true);
               if (!this.handheld && !('target' in command && command.target === 'device'))
                   return;
               const controls = (_c = this.arScene) === null || _c === void 0 ? void 0 : _c.controls;
@@ -33168,6 +33172,18 @@ void main() {
       const handBackends = new WeakMap();
       const sourceBackends = new WeakMap();
       const allocateHaptics = createHaptics(window);
+      const now = window.performance.now.bind(window.performance);
+      const activeHaptics = new Map();
+      function snapshotHaptics(sessionId) {
+          const effects = [];
+          const time = now();
+          for (const { expires, ...effect } of activeHaptics.values()) {
+              if (effect.sessionId === sessionId && expires > time) {
+                  effects.push({ ...effect, remaining: Math.ceil(expires - time) });
+              }
+          }
+          return effects;
+      }
       const retireHaptics = new WeakMap();
       const sourceHaptics = new WeakMap();
       const systemDevices = new WeakMap();
@@ -34040,6 +34056,10 @@ void main() {
                   ? allocateHaptics(() => !retired && !session.ended && active() && session.visibilityState !== 'hidden', (state, teardown) => {
                       const detail = { ...state, sessionId: session._id, sourceId,
                           objectName: controllerName(this.handednessValue === 'left' ? 1 : 0) };
+                      if (state.state === 'idle')
+                          activeHaptics.delete(sourceId);
+                      else
+                          activeHaptics.set(sourceId, { ...detail, expires: now() + state.startDelay + state.duration });
                       const publish = () => {
                           if (retired && detail.state !== 'idle')
                               return;
@@ -34100,7 +34120,7 @@ void main() {
       const device = new Promise(resolve => {
           const init = (event) => {
               window.removeEventListener('webxr-device-init', init);
-              resolve(new EmulatedXRDevice(window, { ...event.detail.deviceDefinition, stereoEffect: event.detail.stereoEffect }));
+              resolve(new EmulatedXRDevice(window, { ...event.detail.deviceDefinition, stereoEffect: event.detail.stereoEffect }, snapshotHaptics));
           };
           window.addEventListener('webxr-device-init', init);
       });

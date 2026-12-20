@@ -25,13 +25,15 @@ function renderHaptics() {
       (entry.startDelay ? ` · delay ${entry.startDelay} ms` : '') + ` (frame ${entry.frameId})`).join('\n') : 'Haptics: idle';
   }
 }
-function clearHaptics(frameId?: number) {
-  for (const [key, entry] of hapticEntries) if (frameId === undefined || entry.frameId === frameId) {
+function clearHaptics(frameId?: number, sessionId?: number) {
+  for (const [key, entry] of hapticEntries) {
+    if (frameId !== undefined && entry.frameId !== frameId) continue;
+    if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
     clearTimeout(entry.timer); hapticEntries.delete(key);
   }
   renderHaptics();
 }
-function updateHaptics(message: HapticState, frameId: number) {
+function updateHaptics(message: HapticState, frameId: number, remaining = message.startDelay + message.duration) {
   const key = `${frameId}:${message.sessionId}:${message.sourceId}`;
   const previous = hapticEntries.get(key);
   if (previous) clearTimeout(previous.timer);
@@ -39,7 +41,7 @@ function updateHaptics(message: HapticState, frameId: number) {
   if (message.state !== 'idle') {
     // Bounded fallback clears feedback if a frame or extension disappears
     // before its final notification. No perpetual animation or UI work.
-    const timer = window.setTimeout(() => { hapticEntries.delete(key); renderHaptics(); }, message.startDelay + message.duration + 250);
+    const timer = window.setTimeout(() => { hapticEntries.delete(key); renderHaptics(); }, remaining + 250);
     // Bound page-controlled diagnostics, including forged source identifiers.
     if (hapticEntries.size >= 32) {
       const oldest = hapticEntries.keys().next().value!;
@@ -84,6 +86,9 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
       const selected = sessions.receive(message);
       if (selected === undefined || !isIndex(message.frameId)) break;
       const {frameId, state} = message;
+      const effects = state.diagnostics?.haptics;
+      if (effects || !state.mode) clearHaptics(frameId, state.sessionId);
+      for (const effect of effects ?? []) updateHaptics(effect, frameId, effect.remaining);
       if (frameId === 0 && sessions.idleProfile) reconcileProfile?.();
       // Wait for the document's validated profile before sending any legacy
       // transforms. A sibling with a different profile keeps its own defaults.
@@ -944,10 +949,6 @@ ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
   // load configuration and then load assets
 
   manager.loadFromStorage().then(() => {
-    overlayCheckbox.checked = manager.domOverlayPreview;
-    overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
-    stereoCheckbox.checked = manager.stereoEffect;
-
     // Storage is shared across tabs. Reconcile this panel's local selection
     // in either discovery order, without persisting it or reconfiguring the page.
     reconcileProfile = () => {
@@ -959,10 +960,14 @@ ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
         if (key) manager.updateDeviceKey(key);
         if (!profile.handheld) manager.updateQuestMode(profile.mode);
         if ('stereoEffect' in profile) manager.updateStereoEffect(profile.stereoEffect);
+        manager.updateDOMOverlayPreview(profile.domOverlayPreview);
+        manager.updateDOMOverlayPreviewFlat(profile.domOverlayPreviewFlat);
       }
       deviceSelect.value = manager.deviceKey;
       questModeSelect.value = manager.questMode;
       stereoCheckbox.checked = manager.stereoEffect;
+      overlayCheckbox.checked = manager.domOverlayPreview;
+      overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
       if (!assetGeneration || previousKey !== manager.deviceKey) {
         updateAssetNodes(manager.deviceDefinition);
       } else {
