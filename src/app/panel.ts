@@ -7,7 +7,7 @@ import type { Capabilities, DeviceDefinition, ControllerName, Pose } from '../ty
 import ConfigurationManager from '../ConfigurationManager';
 import type { ExtensionMessage, RuntimeMessage } from '../types/contracts';
 import {isDeviceMessage, type HapticState} from '../types/contracts';
-import {SessionBridge} from './session-bridge';
+import {sessionControls} from './session-controls';
 import {isIndex} from '../types/session-bridge';
 import { fromBackground, sendRuntimeMessage } from '../extension/messaging';
 const tabId = chrome.devtools.inspectedWindow.tabId;
@@ -49,7 +49,7 @@ function updateHaptics(message: HapticState, frameId: number) {
   }
   renderHaptics();
 }
-const sessions = new SessionBridge(tabId);
+const {sessions, configure} = sessionControls(tabId, syncButtons);
 type Transform = Pick<THREE.Object3D, 'position' | 'quaternion'>;
 // A restored node displays one frame's pose. Keep its previous transform for
 // startup handshakes until a legacy edit or reset replaces the shared pose.
@@ -133,7 +133,6 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
       break;
   }
 });
-sessions.refresh();
 
 // send message to contentScript via background
 
@@ -196,14 +195,6 @@ const notifyPoses = (frameId?: number) => {
     }
   }
 };
-
-const notifyExitImmersive = () => {
-  postMessage({
-    action: 'webxr-exit-immersive'
-  });
-};
-
-//
 
 const DEVICE = {
   HEADSET: '0',
@@ -293,23 +284,14 @@ renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(1, 1);
 document.getElementById('renderComponent')!.appendChild(renderer.domElement);
 
-// Canvas size relying on browser's flexbox
-// then waiting for the flex box determines the size.
-const onResize = () => {
-  const div = document.getElementById('renderComponent')!;
-  renderer.setSize(1, 1);
-  // Not sure if 1ms is long enough but seems working fine for now.
-  setTimeout(() => {
-    const width = div.offsetWidth;
-    const height = div.offsetHeight;
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
-    renderer.setSize(width, height);
-    render();
-  }, 1);
-};
-
-onResize();
+new ResizeObserver(([entry]) => {
+  const {width, height} = entry.contentRect;
+  if (!width || !height) return;
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+  renderer.setSize(width, height);
+  render();
+}).observe(document.getElementById('renderComponent')!);
 
 // scene, camera, light, grid
 
@@ -532,13 +514,11 @@ const loadControllersAsset = (loadRight: boolean, loadLeft: boolean, handheld: b
         notifyInputPoseChange(key, parent);
       };
 
-      const checkboxId = key === DEVICE.RIGHT_CONTROLLER ?
-        'rightControllerCheckbox' : 'leftControllerCheckbox';
-
       const controls = createTransformControls(parent, onChange);
       scene.add(controls.getHelper());
       transformControls[key] = controls;
       updateControllerPropertyComponent(key);
+      updateControllerColor(key);
     };
 
     if (loadRight) {
@@ -562,9 +542,7 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
   document.getElementById('rightControllerTitle')!.textContent = handheld ? 'Touch pointer (virtual)' : 'Right controller';
   document.getElementById('leftControllerTitle')!.textContent = handheld ? 'Phone' : 'Left controller';
   document.getElementById('questModeLabel')!.style.display = handheld ? 'none' : '';
-  document.getElementById('modeHelp')!.textContent = handheld
-    ? 'Phone AR: move the phone and observer camera. Right-click the phone screen in the page to touch.'
-    : 'Choose VR or MR, then start that session in the page. Changing mode ends the active session.';
+  configure(handheld, handheld || deviceDefinition.emulationMode === 'immersive-ar');
 
   // Reset input feedback before replacing device assets.
   if (assetNodes[DEVICE.RIGHT_CONTROLLER]) {
@@ -674,7 +652,6 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
     document.getElementById('resetPoseButton')!.style.display = '';
   }
 
-  onResize();
   render();
 };
 
@@ -814,42 +791,8 @@ const updateTriggerButtonColor = (key: string, buttonKey: number, pressed: boole
   buttonId += 'Button';
   const button = document.getElementById(buttonId)!;
   button.classList.toggle('pressed', pressed);
+  button.setAttribute('aria-pressed', String(pressed));
 };
-
-// Show/Hide device property component
-
-for (const component of document.querySelectorAll<HTMLElement>('.device-property-component')) {
-  // Expects device-property-component class has a title-bar class element and
-  // a device-property-content class element as children
-  const title = component.querySelector<HTMLElement>('.title-bar')!;
-  const content = component.querySelector<HTMLElement>('.device-property-content')!;
-  const icon = title.getElementsByClassName('icon')[0];
-  title.addEventListener('click', event => {
-    if (content.style.display === 'none') {
-      icon.innerHTML = '&#9660;';
-      content.style.display = 'flex';
-    } else {
-      icon.innerHTML = '&#9654;';
-      content.style.display = 'none';
-    }
-  });
-}
-
-document.getElementById('devicePropertiesExpandIcon')!.addEventListener('click', event => {
-  const component = document.getElementById('devicePropertiesComponent')!;
-  if (component.style.display === 'none') {
-    component.style.display = 'flex';
-    (event.currentTarget as HTMLElement).innerHTML = '&#9660;';
-  } else {
-    component.style.display = 'none';
-    (event.currentTarget as HTMLElement).innerHTML = '&#9654;';
-  }
-  onResize();
-}, false);
-
-window.addEventListener('resize', event => {
-  onResize();
-}, false);
 
 const toggleControlMode = (key: string) => {
   const controls = transformControls[key];
@@ -872,12 +815,24 @@ const toggleControlMode = (key: string) => {
   render();
 };
 
+function syncButtons(bits: number) {
+  for (const [slot, key] of [DEVICE.RIGHT_CONTROLLER, DEVICE.LEFT_CONTROLLER].entries()) {
+    for (const button of [BUTTON.SELECT, BUTTON.SQUEEZE]) {
+      const pressed = !!(bits & (1 << (2 * slot + button)));
+      if (states.buttonPressed[key][button] === pressed) continue;
+      states.buttonPressed[key][button] = pressed;
+      updateTriggerButtonColor(key, button, pressed);
+      if (assetNodes[key]) updateControllerColor(key);
+    }
+  }
+}
+
 const toggleButtonPressed = (key: string, buttonKey: number) => {
   states.buttonPressed[key][buttonKey] = !states.buttonPressed[key][buttonKey];
   const pressed = states.buttonPressed[key][buttonKey];
   notifyInputButtonPressed(key, buttonKey, pressed);
   updateTriggerButtonColor(key, buttonKey, pressed);
-  updateControllerColor(key);
+  if (assetNodes[key]) updateControllerColor(key);
 };
 
 document.getElementById('rightSelectButton')!.addEventListener('click', event => {
@@ -922,19 +877,15 @@ document.getElementById('resetPoseButton')!.addEventListener('click', event => {
   render();
 }, false);
 
-document.getElementById('exitButton')!.addEventListener('click', event => {
-  notifyExitImmersive();
-}, false);
-
 // copy values to clipboard on click
 const onTransformFieldClick = (event: Event) => {
   const el = event.currentTarget as HTMLElement;
-  navigator.clipboard.writeText(el.innerHTML.split(' ').join(', '));
+  navigator.clipboard.writeText(el.textContent!.split(' ').join(', '));
 }
 
 for (const field of document.querySelectorAll<HTMLElement>('.value')) {
   field.addEventListener('click', onTransformFieldClick, false);
-  field.title = 'Click to copy to clipboard';
+  field.title = 'Copy to clipboard';
 }
 
 // setup configurations and start
@@ -942,6 +893,7 @@ for (const field of document.querySelectorAll<HTMLElement>('.value')) {
 // 2. set up dom elements from it
 // 3. load configuration from storage and load assets
 
+sessions.refresh();
 ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
   const deviceSelect = document.getElementById('deviceSelect') as HTMLSelectElement;
   const overlayLayout = document.getElementById('domOverlayPreviewLayout') as HTMLSelectElement;

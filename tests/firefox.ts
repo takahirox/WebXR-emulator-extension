@@ -1,3 +1,4 @@
+import {firefoxPanel} from './panel-controls';
 import {handheldViews} from './handheld-views';
 import assert from 'node:assert/strict';
 import {readFile, writeFile, mkdir} from 'node:fs/promises';
@@ -5,7 +6,7 @@ import {launchFirefox, eventually} from './firefox-driver';
 
 import {serveFirefoxFixtures} from './firefox-upstream';
 import {runFirefoxContract, configure, panelPose, activate} from './firefox-contract';
-import {observeXR, applicationPixels, presentedPixels} from './firefox-observation';
+import {projectedPhonePoint, observeXR, applicationPixels, presentedPixels} from './firefox-observation';
 const {origin, server, provenance} = await serveFirefoxFixtures();
 const report: Record<string, any> = {status:'running',startedAt:new Date().toISOString(),results:[]};
 await mkdir('test-results',{recursive:true});
@@ -19,6 +20,7 @@ try {
   await firefox.navigate(origin + '/csp');
   console.log('startup', await firefox.evaluate('return window.smoke?.state'));
   await firefox.openPanel();
+  await firefoxPanel(firefox);
   console.log('panel',await firefox.panel(`return {url:location.href, tab:window.chrome.devtools.inspectedWindow.tabId, probe:!!window.firefoxScenes?.length};`));
   console.log('contract checks');
   const contract=report.contract=await runFirefoxContract(firefox,origin);
@@ -66,9 +68,12 @@ try {
       assert.equal(observed.type,'success','observe the original Rapier dependency in the application realm');
     }
     if(profile==='android-ar') {
+      await firefox.panel(`document.querySelector('#sceneView').click()`);
+      await eventually(() => firefox!.evaluate('return window.firefoxSession._device.arScene.controls.view'),
+        view => view === 'scene', 'observer view before projected phone input', 5000);
       assert.equal(await firefox.panel(`let moved=0;window.firefoxScenes[0].scene.traverse(o=>{const c=o.controls;if(!c?.object||c.getHelper()!==o||c.object.children[0]?.geometry?.type!=='BoxGeometry'||c.object.position.z>=0)return;c.object.position.set(0,1.6,-0.075);c.dispatchEvent({type:'change'});moved++;});return moved;`),1,'move actual phone for a legible presented view');
       await new Promise(resolve=>setTimeout(resolve,100));
-      const point=await firefox.evaluate<{x:number;y:number}>(`let result;for(const e of window.firefoxScenes){if(!e.renderer)continue;e.scene.traverse(o=>{if(o.material?.customProgramCacheKey()!=='ar-screen-composite-v1')return;const box=o.geometry.boundingBox || (o.geometry.computeBoundingBox(),o.geometry.boundingBox);const p=e.camera.position.clone().set(box.min.x+(box.max.x-box.min.x)*0.3,box.min.y+(box.max.y-box.min.y)*0.65,0);o.localToWorld(p).project(e.camera);const r=e.renderer.domElement.getBoundingClientRect();result={x:Math.round(r.left+(p.x+1)*r.width/2),y:Math.round(r.top+(1-p.y)*r.height/2)};});}return result;`);
+      const point = await firefox.evaluate<{x: number; y: number}>(projectedPhonePoint, [0.3, 0.65]);
       assert(point,'phone screen in actual rendered scene');
       await firefox.request('POST','/actions',{actions:[{type:'pointer',id:'mouse',parameters:{pointerType:'mouse'},actions:[{type:'pointerMove',duration:100,origin:'viewport',...point},{type:'pointerDown',button:2},{type:'pause',duration:150},{type:'pointerUp',button:2}]}]});
     } else {

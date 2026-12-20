@@ -34,6 +34,18 @@ test('project only bounded commands and plain finite state, ignoring page routin
   }
 });
 
+test('diagnostics copy bounded primitive snapshots and discard page routing claims', () => {
+  const diagnostics = {frame: 42, hall: 'ready', features: ['hit-test'], inputs: 1, buttons: 0};
+  assert.deepEqual(readState({...state, diagnostics: {...diagnostics, tabId: 4}}), {...state, diagnostics});
+  for (const invalid of [{frame: -1}, {hall: 'bogus'}, {features: ['<html>']}, {inputs: 3},
+    {buttons: 16}, {features: Array(33).fill('hit-test')}, {features: ['x'.repeat(49)]}]) {
+    assert.equal(readState({...state, diagnostics: {...diagnostics, ...invalid}}), undefined);
+  }
+  for (const kind of ['end-session', 'inspect']) {
+    assert.deepEqual(readCommand({kind, frameId: 2}), {kind});
+  }
+});
+
 test('headset status snapshots at most two validated controller poses in slot order', () => {
   const headset = {sessionId: 1, mode: 'immersive-vr', handheld: false, device: pose};
   const right = {...pose, position: [0.75, 1.5, -1]}, left = {...pose, position: [-0.625, 1.5, -1]};
@@ -87,6 +99,8 @@ test('panel targets a selected live frame, rejects stale replies and disables co
   assert.deepEqual(panel.current, {...second.state, view: 'device'});
   panel.receive({...second, revision: 5, state: {sessionId: 1, mode: null}});
   panel.receive({...second, revision: 6});
+  panel.receive({...first, revision: 3});
+  assert.deepEqual(panel.activeFrames, [4], 'the sibling remains available for explicit selection');
   assert(!panel.send(command));
   assert(panel.select(4));
   panel.receive({...first, revision: 5, state: {...state, sessionId: 2}});

@@ -1,3 +1,17 @@
+// The full-screen Device quad shares the phone material. After switching to
+// Scene, project the current phone mesh through its observer camera directly.
+export const projectedPhonePoint = `
+  const {camera, screen, renderer, controls} = window.firefoxSession._device.arScene;
+  if (controls.view !== 'scene') throw Error('Expected Scene for projected input');
+  screen.geometry.computeBoundingBox();
+  const {min,max} = screen.geometry.boundingBox;
+  const p = camera.position.clone().set(
+    min.x + (max.x - min.x) * arguments[0], min.y + (max.y - min.y) * arguments[1], 0);
+  screen.localToWorld(p).project(camera);
+  const r = renderer.domElement.getBoundingClientRect();
+  return {x: Math.round(r.left + (1 + p.x) * r.width / 2), y: Math.round(r.top + (1 - p.y) * r.height / 2)};
+`;
+
 /** Observation only. All wrapped calls keep their receiver, arguments, return
  * value and exceptions. No capabilities, requests or input are replaced. */
 export function observeXR() {

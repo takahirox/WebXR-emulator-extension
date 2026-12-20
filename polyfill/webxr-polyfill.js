@@ -3633,6 +3633,8 @@ function WebXRPolyfillInjection() {
       if (!record(value))
           return;
       const { kind, view, tool, target } = value;
+      if (kind === 'inspect' || kind === 'end-session')
+          return { kind };
       if (kind === 'view' && isView(view))
           return { kind, view };
       if (kind === 'device-tool' && isDeviceTool(tool))
@@ -28327,7 +28329,7 @@ void main() {
           this.ar = ar;
           this.observer = observer;
           this.handles = handles;
-          this.view = 'scene';
+          this.view = 'device';
           this.deviceTool = 'touch';
           this.sceneTool = 'translate';
           this.keyboardTouch = false;
@@ -28339,6 +28341,7 @@ void main() {
           this.picker = new Raycaster();
           this.canvas = this.ar.renderer.domElement;
           const canvas = this.canvas;
+          this.sync();
           canvas.tabIndex = 0;
           canvas.setAttribute('aria-label', 'Android AR preview. V switches view, T selects Touch, M selects Move device.');
           const capture = { signal, capture: true };
@@ -28572,7 +28575,7 @@ void main() {
               event.preventDefault();
               return;
           }
-          if (this.canvas.ownerDocument.hidden || this.canvas.ownerDocument.activeElement !== this.canvas || event.isComposing ||
+          if (event.defaultPrevented || event.target !== this.canvas || this.canvas.ownerDocument.hidden || this.canvas.ownerDocument.activeElement !== this.canvas || event.isComposing ||
               event.ctrlKey || event.metaKey || event.altKey || this.canvas.isContentEditable)
               return;
           if (code === 'KeyV' || code === 'KeyT' || code === 'KeyM') {
@@ -32110,6 +32113,7 @@ void main() {
           const mode = !session.immersive ? 'inline' : this.handheld ? 'mono' : 'stereo';
           const frame = sampleFrame(time, mode, viewer, this.scale, { ...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight });
           session.frame = frame;
+          session.frameNumber++;
           if (session.ar)
               this.roomFrame = this.room.frame(time);
           if (frame.matrices)
@@ -32412,12 +32416,19 @@ void main() {
           const sessionId = session.id;
           const snapshot = ({ position, orientation }) => ({ position: Array.from(position), quaternion: Array.from(orientation) });
           const camera = snapshot(this.cameraPose(session));
+          const diagnostics = {
+              frame: session.frameNumber,
+              features: [...session.enabledFeatures],
+              hall: !session.ar ? 'off' : this.room.hall ? 'ready' : session.roomError ? 'error' : 'loading',
+              inputs: this.handheld ? Number(!!session.screen) : this.gamepadInputSources.filter(input => input.active).length,
+              buttons: this.handheld ? 0 : this.gamepads.reduce((bits, pad, slot) => { var _a, _b; return bits | (Number(pad.buttons[0].pressed) << (2 * slot)) | (Number((_b = (_a = pad.buttons[1]) === null || _a === void 0 ? void 0 : _a.pressed) !== null && _b !== void 0 ? _b : false) << (2 * slot + 1)); }, 0)
+          };
           if (!this.handheld) {
-              this.notifySession({ sessionId, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
+              this.notifySession({ sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
                   handheld: false, device: camera, controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose)) });
           }
           else if (session.ar && this.arScene) {
-              this.notifySession({ sessionId, mode: 'immersive-ar', handheld: true,
+              this.notifySession({ sessionId, diagnostics, mode: 'immersive-ar', handheld: true,
                   device: snapshot(this.tabletPose(session)), observer: camera,
                   view: this.arScene.controls.view, deviceTool: this.arScene.controls.deviceTool, sceneTool: this.arScene.sceneTool });
           }
@@ -32514,6 +32525,10 @@ void main() {
               const session = this.immersiveSession;
               if (!session || session.ended || session.id !== sessionId || !command)
                   return;
+              if (command.kind === 'end-session')
+                  return this.endSession(session.id);
+              if (command.kind === 'inspect')
+                  return this.publishSession();
               if (!this.handheld && !('target' in command && command.target === 'device'))
                   return;
               const controls = (_c = this.arScene) === null || _c === void 0 ? void 0 : _c.controls;
@@ -32596,26 +32611,36 @@ void main() {
                   return;
               const { objectName, buttonIndex, pressed } = event.detail;
               const slot = controllerSlot(objectName);
-              if (slot >= 0)
+              if (slot >= 0) {
                   this._updateInputButtonPressed(pressed, slot, buttonIndex);
+                  if (this.immersiveSession)
+                      this.publishSession();
+              }
           });
           this.global.addEventListener('webxr-stereo-effect', event => {
               this._updateStereoEffect(event.detail.enabled);
           });
           this.global.addEventListener('webxr-virtual-room-response', async (event) => {
-              var _a, _b, _c;
+              var _a;
               const { sessionId, buffer } = (_a = event.detail) !== null && _a !== void 0 ? _a : {};
-              if (!this.pendingRoom || sessionId !== this.pendingRoom || ((_b = this.immersiveSession) === null || _b === void 0 ? void 0 : _b.ended) ||
-                  ((_c = this.immersiveSession) === null || _c === void 0 ? void 0 : _c.id) !== sessionId || !isRoomBuffer(buffer))
+              const session = this.immersiveSession;
+              if (!session || session.ended || sessionId !== this.pendingRoom || session.id !== sessionId)
                   return;
-              if (await this.room.load(buffer, 'initial') && this.pendingRoom === sessionId)
+              const loaded = isRoomBuffer(buffer) && await this.room.load(buffer, 'initial');
+              if (session.ended || this.pendingRoom !== sessionId)
+                  return;
+              if (loaded)
                   this.pendingRoom = undefined;
+              session.roomError = !loaded;
+              this.publishSession();
           });
       }
   }
   let SESSION_ID = 0;
   class Session {
       constructor(mode, enabledFeatures) {
+          this.frameNumber = 0;
+          this.roomError = false;
           this.input = new SessionInput();
           this.matrices = viewerMatrices([0, 0, 0], [0, 0, 0, 1], [1, 1, 1]);
           this.controllers = [];

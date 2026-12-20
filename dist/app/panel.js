@@ -28344,6 +28344,8 @@ void main() {
 	    if (!record(value))
 	        return;
 	    const { kind, view, tool, target } = value;
+	    if (kind === 'inspect' || kind === 'end-session')
+	        return { kind };
 	    if (kind === 'view' && isView(view))
 	        return { kind, view };
 	    if (kind === 'device-tool' && isDeviceTool(tool))
@@ -28360,6 +28362,25 @@ void main() {
 	            return { kind, target, pose };
 	    }
 	}
+	function readDiagnostics(value) {
+	    if (!record(value))
+	        return;
+	    const { frame, hall, features, inputs, buttons } = value;
+	    if (!isIndex(frame) || !isIndex(inputs) || inputs > 2 || !isIndex(buttons) || buttons > 15 ||
+	        (hall !== 'loading' && hall !== 'ready' && hall !== 'error' && hall !== 'off') || !Array.isArray(features))
+	        return;
+	    const count = features.length;
+	    if (!isIndex(count) || count > 32)
+	        return;
+	    const names = [];
+	    for (let index = 0; index < count; index++) {
+	        const name = features[index];
+	        if (typeof name !== 'string' || !/^[a-z0-9-]{1,48}$/.test(name))
+	            return;
+	        names.push(name);
+	    }
+	    return { frame, hall, features: names, inputs, buttons };
+	}
 	function readState(value) {
 	    if (!record(value))
 	        return;
@@ -28370,6 +28391,11 @@ void main() {
 	        return { sessionId, mode };
 	    if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr'))
 	        return;
+	    const raw = value.diagnostics;
+	    const diagnostics = readDiagnostics(raw);
+	    if (raw !== undefined && !diagnostics)
+	        return;
+	    const info = diagnostics ? { diagnostics } : {};
 	    const device = readPose(value.device);
 	    if (!device)
 	        return;
@@ -28387,13 +28413,13 @@ void main() {
 	                return;
 	            controllers.push(pose);
 	        }
-	        return { sessionId, mode, handheld, device, controllers };
+	        return { ...info, sessionId, mode, handheld, device, controllers };
 	    }
 	    const { view, deviceTool, sceneTool } = value;
 	    const observer = readPose(value.observer);
 	    if (mode === 'immersive-ar' && handheld === true && observer &&
 	        isView(view) && isDeviceTool(deviceTool) && isSceneTool(sceneTool)) {
-	        return { sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool };
+	        return { ...info, sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool };
 	    }
 	}
 
@@ -28440,18 +28466,30 @@ void main() {
 	}
 
 	class SessionBridge {
-	    constructor(tabId) {
+	    constructor(tabId, changed = () => { }) {
 	        this.tabId = tabId;
+	        this.changed = changed;
 	        this.frames = new Map();
 	    }
+	    get activeFrames() {
+	        return [...this.frames].filter(([, frame]) => frame.state.mode).map(([id]) => id);
+	    }
+	    get frameId() { return this.selected; }
+	    get connected() { return this.frames.size > 0; }
 	    disconnect() {
 	        this.frames.clear();
 	        this.selected = undefined;
+	        this.preferred = undefined;
 	        this.requestId = undefined;
+	        this.changed();
 	    }
 	    refresh() {
+	        var _a;
 	        this.frames.clear();
+	        this.preferred = (_a = this.selected) !== null && _a !== void 0 ? _a : this.preferred;
+	        this.selected = undefined;
 	        this.requestId = bridgeId();
+	        this.changed();
 	        sendRuntimeMessage({ source: 'panel', message: {
 	                action: 'webxr-session-query', tabId: this.tabId, requestId: this.requestId
 	            } });
@@ -28465,19 +28503,23 @@ void main() {
 	        if (previous && (previous.documentId !== message.documentId || !advances(previous, message)))
 	            return;
 	        this.frames.set(frameId, message);
-	        if (state.mode && this.selected === undefined)
+	        if (state.mode && ((this.selected === undefined && !(previous === null || previous === void 0 ? void 0 : previous.state.mode)) || this.preferred === frameId))
 	            this.selected = frameId;
-	        if (this.selected !== frameId)
-	            return false;
-	        if (!state.mode)
+	        if (this.preferred === frameId)
+	            this.preferred = undefined;
+	        const selected = this.selected === frameId;
+	        if (selected && !state.mode)
 	            this.selected = undefined;
-	        return true;
+	        this.changed();
+	        return selected;
 	    }
 	    select(frameId) {
 	        var _a;
 	        if (!((_a = this.frames.get(frameId)) === null || _a === void 0 ? void 0 : _a.state.mode))
 	            return false;
+	        this.preferred = undefined;
 	        this.selected = frameId;
+	        this.changed();
 	        return true;
 	    }
 	    get current() {
@@ -28492,7 +28534,7 @@ void main() {
 	        const command = readCommand(value);
 	        const frameId = this.selected, state = this.current;
 	        if (!command || !state || frameId === undefined ||
-	            (!state.handheld && !('target' in command && command.target === 'device')))
+	            (!state.handheld && command.kind !== 'inspect' && command.kind !== 'end-session' && !('target' in command && command.target === 'device')))
 	            return false;
 	        const frame = this.frames.get(frameId);
 	        const { requestId, documentId } = frame;
@@ -28504,10 +28546,168 @@ void main() {
 	                this.frames.set(frameId, { ...frame, state: { mode: null, sessionId: state.sessionId } });
 	                if (this.selected === frameId)
 	                    this.selected = undefined;
+	                this.changed();
 	            }
 	        });
 	        return true;
 	    }
+	}
+
+	function element(id) {
+	    return document.getElementById(id);
+	}
+	function show(id, text) {
+	    const node = element(id);
+	    if (node.textContent !== text)
+	        node.textContent = text;
+	}
+	function components(pose) {
+	    const { x, y, z } = new Euler().setFromQuaternion(new Quaternion().fromArray(pose.quaternion));
+	    return [...Array.from(pose.position), x, y, z];
+	}
+	function sessionControls(tabId, setButtons) {
+	    const frames = element('frameSelect');
+	    const target = element('poseTarget');
+	    const inspector = element('inspector');
+	    const radios = document.querySelectorAll('input[type=radio]');
+	    const axes = ['X', 'Y', 'Z', 'RX', 'RY', 'RZ'].map((axis, i) => {
+	        const label = document.createElement('label');
+	        const input = document.createElement('input');
+	        input.type = 'number';
+	        input.step = 'any';
+	        input.required = true;
+	        input.id = 'pose' + axis;
+	        label.append(axis + (i < 3 ? ' (m)' : ' (rad)'), input);
+	        element('axes').append(label);
+	        return input;
+	    });
+	    let phone = false;
+	    let draft = false;
+	    let displayedSession = '';
+	    const sessions = new SessionBridge(tabId, update);
+	    function update() {
+	        var _a, _b, _c;
+	        const state = sessions.current;
+	        const live = (state === null || state === void 0 ? void 0 : state.handheld) === phone ? state : undefined;
+	        const ids = sessions.activeFrames;
+	        const identity = live ? sessions.frameId + '/' + live.sessionId : '';
+	        if (identity !== displayedSession) {
+	            draft = false;
+	            target.value = 'device';
+	            displayedSession = identity;
+	        }
+	        const choose = ids.length > 0 && sessions.frameId === undefined;
+	        const options = ids.map(String);
+	        if (choose)
+	            options.unshift('');
+	        if (Array.from(frames.options, o => o.value).join() !== options.join()) {
+	            frames.replaceChildren(...options.map(id => new Option(id === '0' ? 'Top' : id || 'Select frame', id)));
+	        }
+	        frames.value = String((_a = sessions.frameId) !== null && _a !== void 0 ? _a : '');
+	        element('frameLabel').hidden = !choose && ids.length < 2;
+	        element('exitButton').disabled = !state;
+	        element('inspect').disabled = !live;
+	        element('trackedInputs').disabled = !live || phone;
+	        element('handheld').disabled = !live || !phone;
+	        element('poseFields').disabled = !live;
+	        element('applyPose').disabled = !live;
+	        element('resetSelected').disabled = !live;
+	        const handheld = (live === null || live === void 0 ? void 0 : live.handheld) ? live : undefined;
+	        const scene = (handheld === null || handheld === void 0 ? void 0 : handheld.view) === 'scene';
+	        const move = (handheld === null || handheld === void 0 ? void 0 : handheld.deviceTool) === 'move';
+	        const description = scene ? 'Scene · ' + handheld.sceneTool : 'Device · ' + (move ? 'Move device' : 'Touch');
+	        show('sessionStatus', state ? state.mode + (handheld ? ' · ' + description : '') :
+	            choose ? 'Select an active frame' : sessions.connected ? 'No immersive session' : 'Disconnected');
+	        element('sceneTools').hidden = !scene;
+	        element('sceneTools').disabled = !scene;
+	        element('deviceTools').hidden = scene;
+	        element('deviceTools').disabled = scene;
+	        for (const radio of radios) {
+	            const selected = radio.name === 'view' ? handheld === null || handheld === void 0 ? void 0 : handheld.view :
+	                radio.name === 'device-tool' ? handheld === null || handheld === void 0 ? void 0 : handheld.deviceTool : handheld === null || handheld === void 0 ? void 0 : handheld.sceneTool;
+	            radio.checked = radio.value === selected;
+	        }
+	        show('modeHelp', !live ? 'Start a session in the inspected page. Profile and mode changes end it.' :
+	            !phone ? 'Toggle select or squeeze to hold and release.' :
+	                scene ? 'Drag to orbit, right-drag to pan, wheel to zoom. Right-click the phone to touch.' :
+	                    move ? 'Drag to turn, Shift-drag to slide, wheel for depth. Focus preview for arrows, WASD and Q/E. Shift slows movement.' :
+	                        'Click or drag in the image. Focus preview for shortcuts, arrows and Space to touch.');
+	        if (!draft) {
+	            const pose = target.value === 'observer' ? handheld === null || handheld === void 0 ? void 0 : handheld.observer : live === null || live === void 0 ? void 0 : live.device;
+	            const values = pose && components(pose);
+	            axes.forEach((input, i) => {
+	                input.setCustomValidity('');
+	                const next = values ? String(values[i]) : '';
+	                if (input.value !== next)
+	                    input.value = next;
+	            });
+	        }
+	        const info = live === null || live === void 0 ? void 0 : live.diagnostics;
+	        show('hall', 'Hall · ' + ((_b = info === null || info === void 0 ? void 0 : info.hall) !== null && _b !== void 0 ? _b : 'waiting for AR'));
+	        const sensing = info === null || info === void 0 ? void 0 : info.features.filter(name => ['hit-test', 'plane-detection', 'mesh-detection',
+	            'depth-sensing', 'light-estimation', 'anchors'].includes(name));
+	        show('sensing', 'Sensing · ' + ((sensing === null || sensing === void 0 ? void 0 : sensing.join(', ')) || 'none enabled'));
+	        show('frameInfo', info ? 'Frame ' + sessions.frameId + ' · Session ' + live.sessionId + ' · XR frame ' + info.frame : '');
+	        show('features', info ? 'Features · ' + info.features.join(', ') : '');
+	        show('inputInfo', info ? 'Active inputs · ' + info.inputs + (phone ? ' screen' :
+	            info.features.includes('hand-tracking') ? ' hands' : ' controllers') : '');
+	        setButtons((_c = info === null || info === void 0 ? void 0 : info.buttons) !== null && _c !== void 0 ? _c : 0);
+	        if (live && inspector.open) {
+	            const describe = (label, pose) => {
+	                const values = components(pose).map(n => n.toFixed(3));
+	                return label + ' · ' + values.slice(0, 3).join(' ') + ' m · ' + values.slice(3).join(' ') + ' rad';
+	            };
+	            const poses = live.handheld ? [describe('Phone', live.device), describe('Observer', live.observer)] :
+	                [describe('Headset', live.device), ...live.controllers.map((pose, i) => describe(i ? 'Left' : 'Right', pose))];
+	            show('livePoses', poses.join('\n'));
+	        }
+	        else
+	            show('livePoses', '');
+	    }
+	    frames.onchange = () => sessions.select(Number(frames.value));
+	    for (const radio of radios)
+	        radio.onchange = () => {
+	            const command = readCommand({ kind: radio.name, view: radio.value, tool: radio.value });
+	            if (command)
+	                sessions.send(command);
+	            update();
+	        };
+	    const poseTarget = () => target.value === 'observer' ? 'observer' : 'device';
+	    target.onchange = () => { draft = false; update(); };
+	    for (const input of axes)
+	        input.oninput = () => { draft = true; axes[0].setCustomValidity(''); };
+	    element('poseForm').onsubmit = event => {
+	        event.preventDefault();
+	        const [x, y, z, rx, ry, rz] = axes.map(input => input.valueAsNumber);
+	        const pose = { position: [x, y, z], quaternion: new Quaternion().setFromEuler(new Euler(rx, ry, rz)).toArray() };
+	        if (sessions.send({ kind: 'pose', target: poseTarget(), pose }))
+	            draft = false;
+	        else {
+	            axes[0].setCustomValidity('Enter a finite pose within range.');
+	            axes[0].reportValidity();
+	        }
+	    };
+	    element('resetSelected').onclick = () => {
+	        draft = false;
+	        sessions.send({ kind: 'reset', target: poseTarget() });
+	    };
+	    element('exitButton').onclick = () => sessions.send({ kind: 'end-session' });
+	    element('inspect').onclick = () => sessions.send({ kind: 'inspect' });
+	    inspector.ontoggle = () => { if (inspector.open)
+	        sessions.send({ kind: 'inspect' }); };
+	    function configure(handheld, ar) {
+	        phone = handheld;
+	        element('environment').hidden = !ar;
+	        element('layoutLabel').hidden = !phone;
+	        element('handheld').hidden = !phone;
+	        element('trackedInputs').hidden = phone;
+	        element('haptics').hidden = phone;
+	        target.options[0].text = phone ? 'Phone' : 'Headset';
+	        target.options[1].hidden = !phone;
+	        target.options[1].disabled = !phone;
+	        update();
+	    }
+	    return { sessions, configure };
 	}
 
 	const tabId = chrome.devtools.inspectedWindow.tabId;
@@ -28546,7 +28746,7 @@ void main() {
 	    }
 	    renderHaptics();
 	}
-	const sessions = new SessionBridge(tabId);
+	const { sessions, configure } = sessionControls(tabId, syncButtons);
 	const panelPoses = new WeakMap();
 	function rememberPose(node, startup) {
 	    const displayed = { position: node.position.clone(), quaternion: node.quaternion.clone() };
@@ -28628,7 +28828,6 @@ void main() {
 	            break;
 	    }
 	});
-	sessions.refresh();
 	const postMessage = (message) => {
 	    sendRuntimeMessage({ source: 'panel', message: { ...message, tabId } });
 	};
@@ -28684,11 +28883,6 @@ void main() {
 	            notifyInputPoseChange(key, pose, frameId);
 	        }
 	    }
-	};
-	const notifyExitImmersive = () => {
-	    postMessage({
-	        action: 'webxr-exit-immersive'
-	    });
 	};
 	const DEVICE = {
 	    HEADSET: '0',
@@ -28761,19 +28955,15 @@ void main() {
 	renderer.setPixelRatio(window.devicePixelRatio);
 	renderer.setSize(1, 1);
 	document.getElementById('renderComponent').appendChild(renderer.domElement);
-	const onResize = () => {
-	    const div = document.getElementById('renderComponent');
-	    renderer.setSize(1, 1);
-	    setTimeout(() => {
-	        const width = div.offsetWidth;
-	        const height = div.offsetHeight;
-	        camera.aspect = width / height;
-	        camera.updateProjectionMatrix();
-	        renderer.setSize(width, height);
-	        render();
-	    }, 1);
-	};
-	onResize();
+	new ResizeObserver(([entry]) => {
+	    const { width, height } = entry.contentRect;
+	    if (!width || !height)
+	        return;
+	    camera.aspect = width / height;
+	    camera.updateProjectionMatrix();
+	    renderer.setSize(width, height);
+	    render();
+	}).observe(document.getElementById('renderComponent'));
 	const scene = new Scene();
 	scene.background = new Color(0xf3f3f3);
 	const camera = new PerspectiveCamera(45, 1 / 1, 0.1, 100);
@@ -28961,6 +29151,7 @@ void main() {
 	            scene.add(controls.getHelper());
 	            transformControls[key] = controls;
 	            updateControllerPropertyComponent(key);
+	            updateControllerColor(key);
 	        };
 	        if (loadRight) {
 	            setupController(DEVICE.RIGHT_CONTROLLER);
@@ -28980,9 +29171,7 @@ void main() {
 	    document.getElementById('rightControllerTitle').textContent = handheld ? 'Touch pointer (virtual)' : 'Right controller';
 	    document.getElementById('leftControllerTitle').textContent = handheld ? 'Phone' : 'Left controller';
 	    document.getElementById('questModeLabel').style.display = handheld ? 'none' : '';
-	    document.getElementById('modeHelp').textContent = handheld
-	        ? 'Phone AR: move the phone and observer camera. Right-click the phone screen in the page to touch.'
-	        : 'Choose VR or MR, then start that session in the page. Changing mode ends the active session.';
+	    configure(handheld, handheld || deviceDefinition.emulationMode === 'immersive-ar');
 	    if (assetNodes[DEVICE.RIGHT_CONTROLLER]) {
 	        states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SELECT] = false;
 	        states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SQUEEZE] = false;
@@ -29070,7 +29259,6 @@ void main() {
 	    if (hasHeadset || hasRightController || hasLeftController) {
 	        document.getElementById('resetPoseButton').style.display = '';
 	    }
-	    onResize();
 	    render();
 	};
 	const updateControllerColor = (key) => {
@@ -29183,37 +29371,8 @@ void main() {
 	    buttonId += 'Button';
 	    const button = document.getElementById(buttonId);
 	    button.classList.toggle('pressed', pressed);
+	    button.setAttribute('aria-pressed', String(pressed));
 	};
-	for (const component of document.querySelectorAll('.device-property-component')) {
-	    const title = component.querySelector('.title-bar');
-	    const content = component.querySelector('.device-property-content');
-	    const icon = title.getElementsByClassName('icon')[0];
-	    title.addEventListener('click', event => {
-	        if (content.style.display === 'none') {
-	            icon.innerHTML = '&#9660;';
-	            content.style.display = 'flex';
-	        }
-	        else {
-	            icon.innerHTML = '&#9654;';
-	            content.style.display = 'none';
-	        }
-	    });
-	}
-	document.getElementById('devicePropertiesExpandIcon').addEventListener('click', event => {
-	    const component = document.getElementById('devicePropertiesComponent');
-	    if (component.style.display === 'none') {
-	        component.style.display = 'flex';
-	        event.currentTarget.innerHTML = '&#9660;';
-	    }
-	    else {
-	        component.style.display = 'none';
-	        event.currentTarget.innerHTML = '&#9654;';
-	    }
-	    onResize();
-	}, false);
-	window.addEventListener('resize', event => {
-	    onResize();
-	}, false);
 	const toggleControlMode = (key) => {
 	    const controls = transformControls[key];
 	    if (!controls) {
@@ -29234,12 +29393,26 @@ void main() {
 	    setupTransformControlsMode(controls, deviceCapabilities[key === DEVICE.HEADSET ? key : DEVICE.CONTROLLER]);
 	    render();
 	};
+	function syncButtons(bits) {
+	    for (const [slot, key] of [DEVICE.RIGHT_CONTROLLER, DEVICE.LEFT_CONTROLLER].entries()) {
+	        for (const button of [BUTTON.SELECT, BUTTON.SQUEEZE]) {
+	            const pressed = !!(bits & (1 << (2 * slot + button)));
+	            if (states.buttonPressed[key][button] === pressed)
+	                continue;
+	            states.buttonPressed[key][button] = pressed;
+	            updateTriggerButtonColor(key, button, pressed);
+	            if (assetNodes[key])
+	                updateControllerColor(key);
+	        }
+	    }
+	}
 	const toggleButtonPressed = (key, buttonKey) => {
 	    states.buttonPressed[key][buttonKey] = !states.buttonPressed[key][buttonKey];
 	    const pressed = states.buttonPressed[key][buttonKey];
 	    notifyInputButtonPressed(key, buttonKey, pressed);
 	    updateTriggerButtonColor(key, buttonKey, pressed);
-	    updateControllerColor(key);
+	    if (assetNodes[key])
+	        updateControllerColor(key);
 	};
 	document.getElementById('rightSelectButton').addEventListener('click', event => {
 	    toggleButtonPressed(DEVICE.RIGHT_CONTROLLER, BUTTON.SELECT);
@@ -29275,17 +29448,15 @@ void main() {
 	    notifyPoses();
 	    render();
 	}, false);
-	document.getElementById('exitButton').addEventListener('click', event => {
-	    notifyExitImmersive();
-	}, false);
 	const onTransformFieldClick = (event) => {
 	    const el = event.currentTarget;
-	    navigator.clipboard.writeText(el.innerHTML.split(' ').join(', '));
+	    navigator.clipboard.writeText(el.textContent.split(' ').join(', '));
 	};
 	for (const field of document.querySelectorAll('.value')) {
 	    field.addEventListener('click', onTransformFieldClick, false);
-	    field.title = 'Click to copy to clipboard';
+	    field.title = 'Copy to clipboard';
 	}
+	sessions.refresh();
 	ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
 	    const deviceSelect = document.getElementById('deviceSelect');
 	    const overlayLayout = document.getElementById('domOverlayPreviewLayout');

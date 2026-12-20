@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {eventually} from './firefox-driver';
-import {observeXR,applicationPixels} from './firefox-observation';
+import {projectedPhonePoint, observeXR,applicationPixels} from './firefox-observation';
 import {panelPose} from './firefox-contract';
 
 export interface Driver {
@@ -118,7 +118,10 @@ export async function runPlaneApplications(driver:Driver) {
         await eventually(()=>driver.evaluate('return window.firefoxXR.events'),events=>events.includes('selectstart'),'panel selectstart');
         await driver.panel(`document.querySelector('#rightSelectButton').click()`);
       } else {
-        const point=await driver.evaluate(`let result;for(const e of window.firefoxScenes){if(!e.renderer)continue;e.scene.traverse(o=>{if(o.material?.customProgramCacheKey()!=='ar-screen-composite-v1')return;o.geometry.computeBoundingBox();const box=o.geometry.boundingBox;const p=e.camera.position.clone().set(box.min.x+(box.max.x-box.min.x)*0.5,box.min.y+(box.max.y-box.min.y)*0.5,0);o.localToWorld(p).project(e.camera);const r=e.renderer.domElement.getBoundingClientRect();result={x:Math.round(r.left+(p.x+1)*r.width/2),y:Math.round(r.top+(1-p.y)*r.height/2)};});}return result;`);
+        await driver.panel(`document.querySelector('#sceneView').click()`);
+        await eventually(() => driver.evaluate('return window.firefoxSession._device.arScene.controls.view'),
+          view => view === 'scene', 'observer view before projected phone input', 5000);
+        const point = await driver.evaluate(projectedPhonePoint, [0.5, 0.5]);
         assert(point,'phone display selected through real screen projection');await driver.phoneSelect(point);
       }
       await eventually(()=>driver.evaluate('return window.planeProbe.anchors[0]?.actual'),Boolean,'sample select-created anchor tracked');

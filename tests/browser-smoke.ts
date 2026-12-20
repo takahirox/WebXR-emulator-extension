@@ -1,3 +1,4 @@
+import {chromiumPanel} from './panel-controls';
 import {handheldViews} from './handheld-views';
 import {runDeferredSessionRequest} from './session-request';
 import {startDeviceChangeProbe} from './events';
@@ -162,6 +163,7 @@ try {
   assert.equal(await panel.evaluate(() => (document.querySelector('#deviceSelect') as HTMLSelectElement).value), 'Meta Quest 3');
   assert.deepEqual(await panel.evaluate(() => Array.from((document.querySelector('#deviceSelect') as HTMLSelectElement).options, option => option.text)), ['Meta Quest 3', 'Generic Android Phone (ARCore)']);
   assert.equal(await panel.evaluate(() => document.querySelectorAll('canvas').length), 1);
+  await chromiumPanel(page, panel, devtools, panelInfo!.targetId);
   await panel.evaluate(() => {
     const select = document.querySelector('#deviceSelect') as HTMLSelectElement;
     select.value = 'Meta Quest 3';
@@ -222,6 +224,7 @@ try {
   const {model} = await devtools.command<{model: {content: number[]; width: number; height: number}}>('DOM.getBoxModel', {backendNodeId});
   await panel.evaluate(() => {
     const {renderer, scene, camera} = (window as unknown as import('./browser-types').PanelProbeWindow).panelProbe!;
+    renderer.domElement.scrollIntoView({block: 'center'});
     camera.position.set(-6, 4, 8);
     camera.lookAt(0, 1.6, -0.5);
     renderer.render(scene, camera);
@@ -371,7 +374,8 @@ try {
   }, {sessionId: firstRoute.state.sessionId, command: rejected});
   const queried = await eventually(async () => (await readStatuses()).find(r =>
     r.frameId === firstRoute.frameId && r.revision > projected.revision), Boolean, 'fresh status after rejected pose');
-  assert.deepEqual(queried?.state, projected.state);
+  assert.deepEqual({...queried?.state, diagnostics: undefined}, {...projected.state, diagnostics: undefined});
+  assert(queried!.state.diagnostics!.frame >= projected.state.diagnostics!.frame);
   const beforeGizmo = await firstFrame.evaluate(() => (window as unknown as SmokeWindow).smoke.state.frames);
   assert.equal(await panel.evaluate(() => {
     const {scene} = (window as unknown as import('./browser-types').PanelProbeWindow).panelProbe!;
@@ -611,6 +615,8 @@ try {
   assert.deepEqual(await page.evaluate(() => (window as unknown as SmokeWindow).smoke.state.views.map(view => view.eye)), ['none']);
   assert.equal(await panel.evaluate(() => document.querySelector('#leftControllerTitle')?.textContent), 'Phone');
   assert.equal(await panel.evaluate(() => getComputedStyle(document.querySelector('#rightSelectButton')!).display), 'none');
+  await panel.evaluate(() => document.querySelector<HTMLInputElement>('#sceneView')!.click());
+  await eventually(() => panel.evaluate(() => document.querySelector<HTMLInputElement>('#sceneView')!.checked), Boolean, 'enter Scene for observer tests');
   const phonePanelScreenshot = await devtools.command<{data: string}>('Page.captureScreenshot', {format: 'png', clip: {x: model.content[0], y: model.content[1], width: model.width, height: model.height, scale: 1}});
   await writeFile(path.join(root, 'test-results/panel-phone.png'), Buffer.from(phonePanelScreenshot.data, 'base64'));
   const roomTextures = await page.evaluate(() => {

@@ -76,7 +76,7 @@ Stereo effect enables two side-by-side headset views in both Quest VR and MR. Di
 
 ### Simulated controller haptics
 
-Quest VR and MR tracked controllers expose a stable `inputSource.gamepad.vibrationActuator`. Applications can inspect vibration requests in DevTools → **WebXR**: each controller has its own highlighted haptics readout with delayed/playing state, independent strong/weak magnitudes and duration.
+Quest VR and MR tracked controllers expose a stable `inputSource.gamepad.vibrationActuator`. Applications can inspect vibration requests in DevTools → **WebXR** → **Inspector**. Each controller has its own highlighted haptics readout with delayed/playing state, independent strong/weak magnitudes and duration.
 
 ```js
 // After sources appear in an active Quest immersive-vr or immersive-ar session:
@@ -111,9 +111,9 @@ WebXR emulator extension also supports AR. You can test WebXR AR application on 
 
 ### How to control
 
-Android AR starts in **Scene**. The WebXR viewer pose follows the phone. The observer camera lets you inspect it from outside. Focus the preview canvas and press **V** to switch between Scene and Device without leaving the XR session.
+Android AR starts in **Device** with **Touch** selected. The WebXR viewer pose follows the phone. The observer camera lets you inspect it from outside. Focus the preview canvas and press **V** to switch between Scene and Device without leaving the XR session.
 
-In **Device**, press **T** for Touch or **M** for Move device. Returning to Device restores the last tool.
+Press **T** for Touch or **M** for Move device. Either shortcut opens Device. Switching back with **V** restores the previous Device tool. Shortcuts require focus on the preview canvas and ignore text entry, composition, browser modifiers and native overlay controls.
 
 - **Touch** sends a primary click or drag inside the fitted image to the app. Arrow keys position a contact and Space presses or releases it.
 - **Move device** turns the phone on drag. Shift-drag translates it and the wheel moves it forward or back. Use the arrow keys to turn, W/S to move forward or back, A/D to strafe and Q/E to lower or raise the phone. Hold Shift for slower keyboard movement.
@@ -131,13 +131,14 @@ In **Device**, press **T** for Touch or **M** for Move device. Returning to Devi
 
 ### How to control in the devtool panel
 
-You can still control the camera and phone in the devtool panel similar to VR.
+Choose a profile at the top of **WebXR**. Start the session in the application. The panel shows the live mode and an **Exit immersive** button. When several frames are presenting, choose a frame for session controls.
 
-| Devtool panel | AR virtual room |
-|----|----|
-| Observer camera | View |
-| Touch pointer (virtual) | Finger (not a physical controller) |
-| Phone | Phone |
+- **Device** switches Android views and tools, including the Scene phone gizmo. Choose Phone, Observer or the Quest headset as appropriate. Edit position in metres and XYZ rotation in radians, then use **Apply pose** or **Reset selected**. These changes last for the selected session. Quest also has stereo and controller controls.
+- **Environment** shows hall loading and enabled sensing features in Android AR and Quest MR. The optional [DOM Overlay Preview](#interactive-dom-overlay-preview-opt-in) uses native desktop input.
+- **3D pose editor** lets you drag models or reset all poses. These edits are shared across the inspected tab and set starting poses for later sessions while the panel is open.
+- Expand **Inspector** to check the selected frame, features, input and poses. Use **Refresh snapshot** for a new XR frame count and input sample. Quest haptic effects appear as they arrive, labeled by frame.
+
+Session controls are disabled without a live session. Reopening the panel retrieves the current view, tools and pose from the page. In narrow docks, scroll down to reach the other groups.
 
 ## For development
 
@@ -203,7 +204,7 @@ const shifted = space.getOffsetReferenceSpace(new XRRigidTransform({x: 0.5}));
 
 `boundsGeometry` is a stable frozen array of immutable `DOMPointReadOnly` vertices. Offset spaces remain bounded and apply the inverse cumulative offset to the native polygon, including rotations, without changing the source. Inline sessions and configurations without an authored region reject required requests and omit optional requests. The region is deterministic across viewer movement, restarts and these profile/mode changes. If the room is replaced, revalidate/author its matching boundary or disable `bounded-floor` in `src/devices.json`.
 
-For a developer visualization, serve the repository root over localhost (for example `python3 -m http.server 8000` after `npm ci`) and open [the floor-outline demo](http://localhost:8000/examples/bounded-floor.html) with the unpacked extension installed. Start the matching mode; move the Quest headset or Android left-controller/tablet pose to look down at the green outline. Exit with the panel's immersive-session control. The browser suite exercises this demo's renderer in all three immersive combinations, compares its vertices with the returned polygon and checks visible green pixels. `npm run test:environment` verifies complete floor coverage and a clear 1.8 m-high prism against the actual hall asset; this is a virtual geometry check only.
+For a developer visualization, serve the repository root over localhost (for example `python3 -m http.server 8000` after `npm ci`) and open [the floor-outline demo](http://localhost:8000/examples/bounded-floor.html) with the unpacked extension installed. Start the matching mode; move the Quest headset or Android phone pose to look down at the green outline. Exit with the panel's immersive-session control. The browser suite exercises this demo's renderer in all three immersive combinations, compares its vertices with the returned polygon and checks visible green pixels. `npm run test:environment` verifies complete floor coverage and a clear 1.8 m-high prism against the actual hall asset; this is a virtual geometry check only.
 
 CPU `depth-sensing` accepts `float32`, `unsigned-short` and `luminance-alpha`, choosing the first supported requested format. Sixteen-bit buffers contain millimeters (`rawValueToMeters=0.001`); zero means unknown, including distances outside the 16-bit range. GPU depth, marker/image tracking, persistent anchors, reflections, extra layer/texture variants, camera access, secondary views and WebGPU XR rendering remain unsupported. See the [status matrix and concrete blockers](docs/webxr-conformance.md#consolidated-triage-and-decisions-issue-19) for exact rejection/omission behavior and future prerequisites. `npm run test:environment` checks deterministic room fixtures; the browser and external sample suites exercise the new APIs through the unpacked extension.
 
