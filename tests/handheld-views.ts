@@ -160,6 +160,8 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
         // Retain a first projection at the initial pose underneath the visible one.
         const first = binding.getViewSubImage(hidden, pose.views[0]);
+        t.hiddenPose = t.pose;
+        t.hiddenProjection = t.projection;
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, first.colorTexture, 0);
         gl.clearColor(1, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
         hidden.opacity = 0;
@@ -308,8 +310,13 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   await checkPick('scene');
   const checkFrozenImage = async (quad = false) => {
     if (quad) await run(`t.command({kind:'pose',target:'device',pose:{position:[0.05,1.6,-0.2],quaternion:[0,0,0,1]}});
+      t.s.updateRenderState({depthNear:0.15});
       await t.next()`);
     const frozen = await run('t.pattern=t.freeze=true;await t.next();return t.pose');
+    if (quad) {
+      assert.notDeepEqual(frozen, await run('return t.hiddenPose'), 'the two projections retain distinct poses');
+      assert(await run('return t.frozenProjection[14]!==t.hiddenProjection[14]'), 'the two projections retain distinct depths');
+    }
     assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), frozen, 'camera follows the visible projection');
     await run(`t.command({kind:'pose',target:'device',pose:{position:[0.1,1.6,-0.2],quaternion:[0,0,0,1]}});
       t.s.updateRenderState({depthNear:0.2})`);
@@ -325,8 +332,8 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
       assert.deepEqual(await run('return (await t.pixels())[0]'), [255, 0, 0, 255], 'clipped draws preserve the red marker');
       assert.equal(await run('return t.gl.getError()'), 0, 'clipped draws are valid');
       assert.deepEqual(await run(`t.frozenViewer=t.frozenProjection=null;
-        t.s.requestAnimationFrame(() => t.drawTriangle(0,0));
-        return (await t.pixels())[0]`), [0, 255, 0, 255], 'in-bounds draw replaces the red marker');
+        t.s.requestAnimationFrame(() => t.drawTriangle(1,0));
+        return (await t.pixels())[0]`), [0, 255, 0, 255], 'a partially overlapping viewport replaces the red marker');
     } else await run('t.draw=true;t.frozenViewer=t.frozenProjection=null;await t.next()');
     assert(await run(`return t.pose.every((v,i)=>v===t.ar.tabletCamera.matrix.elements[i]) &&
       t.projection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])`), 'drawing again updates the submission');
