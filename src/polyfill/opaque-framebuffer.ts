@@ -179,8 +179,23 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     let pending = errors.get(gl);
     if (!pending) errors.set(gl, pending = new Set());
     // Preserve existing native error flags, including errors preceding this call.
-    for (let i = 0; i < 32; i++) { const value = nativeGetError.call(gl); if (!value) break; pending.add(value); }
+    let failed = false;
+    for (let i = 0; i < 32; i++) {
+      const value = nativeGetError.call(gl);
+      if (!value) break;
+      pending.add(value);
+      failed = true;
+    }
     if (error !== undefined) pending.add(error);
+    return failed;
+  };
+  // Isolate errors from this call without consuming the application's flags.
+  // A native exception also leaves the last accepted state intact.
+  const onSuccess = (gl: GL, commit: () => void) => {
+    queueError(gl);
+    return (returned: boolean) => {
+      if (!queueError(gl) && returned) commit();
+    };
   };
   prototype.getError = function(this: GL) {
     const pending = errors.get(this);
@@ -272,24 +287,22 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     if (transfers) {
       // A covered blit submits even identical colors, unless WebGL rejects
       // the transfer. Preserve earlier errors for the application's getError.
-      queueError(gl);
-      return (success = true) => {
-        const error = nativeGetError.call(gl);
-        if (error) queueError(gl, error);
-        else if (success) for (const target of transfers) target.dirty = true;
-      };
+      return onSuccess(gl, () => {
+        for (const target of transfers) target.dirty = true;
+      });
     }
     if (coverage) {
       gl.beginQuery(gl.ANY_SAMPLES_PASSED, coverage.query);
       return () => gl.endQuery(gl.ANY_SAMPLES_PASSED);
     }
   };
-  const wrap = (name: string, guard: (gl: GL, args: any[]) => number | undefined, fallback?: unknown, writes = false) => {
+  type Finish = (returned: boolean) => void;
+  const wrap = (name: string, guard: (gl: GL, args: any[]) => number | Finish | undefined, fallback?: unknown, writes = false) => {
     const original = prototype[name]; if (!original) return;
     prototype[name] = function(this: GL, ...args: any[]) {
-      const error = privileged ? undefined : guard(this, args);
-      if (error !== undefined) { queueError(this, error); return fallback; }
-      const finish = !privileged && writes ? markDraw(this, name, args) : undefined;
+      const check = privileged ? undefined : guard(this, args);
+      if (typeof check === 'number') { queueError(this, check); return fallback; }
+      const finish = !privileged && writes ? markDraw(this, name, args) : check;
       if (!finish) return original.apply(this, args);
       let success = false;
       try {
@@ -308,10 +321,13 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         const index = args[1] - gl.COLOR_ATTACHMENT0;
         const target = name === 'framebufferTexture2D' && args[4] === 0 && projections.get(gl)?.get(args[3]);
         let colors = targets.get(framebuffer);
-        if (target) {
-          if (!colors) targets.set(framebuffer, colors = new Map());
-          colors.set(index, args[3]);
-        } else colors?.delete(index);
+        if (!target && !colors?.has(index)) return;
+        return onSuccess(gl, () => {
+          if (target) {
+            if (!colors) targets.set(framebuffer, colors = new Map());
+            colors.set(index, args[3]);
+          } else colors?.delete(index);
+        });
       }
     }, name === 'getFramebufferAttachmentParameter' ? null : undefined);
   }
@@ -354,13 +370,26 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
       const width = source ? source.videoWidth ?? source.naturalWidth ?? source.displayWidth ?? source.width : args[index];
       const height = source ? source.videoHeight ?? source.naturalHeight ?? source.displayHeight ?? source.height : args[index + 1];
       const level = name.includes('Image') ? args[1] : 0;
-      if (allocate) {
-        let levels = storage.get(object);
-        if (!levels) storage.set(object, levels = new Map());
-        levels.set(level, {width, height});
+      const projection = level === 0 && width > 0 && height > 0 ? projections.get(gl)?.get(object) : undefined;
+      if (!allocate && !projection) return;
+      if (projection && name === 'copyTexSubImage2D') {
+        // WebGL can accept a copy whose entire source rectangle is clipped.
+        // For unknown read attachments fall back to observing actual changes.
+        const size = readSize(gl);
+        const x = args[4], y = args[5];
+        if (!size || x >= size.width || y >= size.height || x + width <= 0 || y + height <= 0) {
+          projection.beforeWrite();
+          return;
+        }
       }
-      const projection = projections.get(gl)?.get(object);
-      if (projection && level === 0 && width > 0 && height > 0) projection.dirty = true;
+      return onSuccess(gl, () => {
+        if (allocate) {
+          let levels = storage.get(object);
+          if (!levels) storage.set(object, levels = new Map());
+          levels.set(level, {width, height});
+        }
+        if (projection) projection.dirty = true;
+      });
     });
   }
   wrap('blitFramebuffer', gl => unavailable(bound(gl)) || unavailable(bound(gl, true)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
@@ -379,7 +408,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
           if (!privileged && attachment && bound(gl, targetRead(gl, args[0]))) { queueError(gl, gl.INVALID_OPERATION); return; }
           if (!privileged && !attachment && unavailable(bound(gl))) { queueError(gl, gl.INVALID_FRAMEBUFFER_OPERATION); return; }
           const finish = !privileged && !attachment ? markDraw(gl, key, args) : undefined;
-          try { return original.apply(extension, args); } finally { finish?.(); }
+          try { return original.apply(extension, args); } finally { finish?.(true); }
         };
       }
     }

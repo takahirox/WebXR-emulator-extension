@@ -134,6 +134,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       if (rejection === 'depth') { gl.disable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); }
       gl.useProgram(null);
     };
+    const replacement = gl.createTexture();
     t.writeProjection = (operation: string, empty: boolean) => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
       if (operation === 'triangle') {
@@ -153,6 +154,40 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         const x = empty ? width : 0;
         gl.blitFramebuffer(x, 0, x + width, height, x, 0, x + width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
         gl.deleteFramebuffer(read); gl.deleteRenderbuffer(color);
+      } else if (operation === 'immutable resize' || operation === 'copyTexSubImage2D') {
+        const read = gl.createFramebuffer(), texture = gl.createTexture();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, read);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 1, 1);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer);
+        const x = empty ? 2 : 0;
+        if (operation === 'immutable resize') {
+          // A rejected resize must not bring the out-of-bounds source pixel into range.
+          if (empty) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.blitFramebuffer(x, 0, x + 1, 1, 115, 700, 155, 740, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        } else {
+          gl.bindTexture(gl.TEXTURE_2D, t.image.colorTexture);
+          gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 135, 720, x, 0, 1, 1);
+        }
+        gl.deleteFramebuffer(read); gl.deleteTexture(texture);
+      } else if (operation === 'green upload') {
+        gl.bindTexture(gl.TEXTURE_2D, t.image.colorTexture);
+        // An unrelated, unread error must not prevent a valid same-color upload.
+        if (!empty) gl.enable(gl.TEXTURE_2D);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, empty ? layer.textureWidth : 135, 720, 1, 1,
+          gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 255, 0, 255]));
+      } else if (operation === 'clear after rejected attachment') {
+        if (empty) {
+          gl.bindTexture(gl.TEXTURE_2D, replacement);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_CUBE_MAP_POSITIVE_X, replacement, 0);
+        } else {
+          // No reattachment between the rejected mutation and the clear.
+          gl.enable(gl.SCISSOR_TEST); gl.scissor(115, 700, 40, 40);
+          gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+          gl.disable(gl.SCISSOR_TEST);
+        }
       } else if (operation.startsWith('blit')) {
         const read = gl.createFramebuffer(), texture = gl.createTexture();
         const array = operation === 'blit array';
@@ -200,7 +235,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       }
       gl.bindTexture(gl.TEXTURE_2D, null);
     };
-    ended.then(() => gl.deleteProgram(program));
+    ended.then(() => { gl.deleteTexture(replacement); gl.deleteProgram(program); });
   }
   const frame = (_: number, f: any) => {
     t.frames++;
@@ -552,11 +587,15 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   };
   await checkCamera('opaque foreground projection', false);
   let marker = [0, 255, 0, 255];
-  for (const [operation, x, depthNear, color] of [
+  for (const [operation, x, depthNear, color, emptyError, writeError] of [
+    ['immutable resize', 0.04, 0.2, [0, 255, 0, 255], 'INVALID_OPERATION'],
+    ['copyTexSubImage2D', 0.06, 0.25, [0, 255, 0, 255]],
+    ['green upload', 0.08, 0.3, [0, 255, 0, 255], 'INVALID_VALUE', 'INVALID_ENUM'],
     // Resolve the same full green image at a new pose and projection.
     ['resolve', 0.15, 0.2, [0, 255, 0, 255]],
     ['texSubImage2D', 0.18, 0.25, [255, 0, 0, 255]],
     ['blit scissored', -0.02, 0.3, [0, 0, 255, 255]],
+    ['clear after rejected attachment', 0.1, 0.15, [255, 0, 0, 255], 'INVALID_OPERATION'],
     ['triangle', 0.18, 0.2, [0, 255, 0, 255]],
     ['blit single pixel', 0.08, 0.25, [0, 255, 0, 255]],
     ['blitFramebuffer', 0.25, 0.3, [0, 0, 255, 255]],
@@ -571,14 +610,16 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
       if (!empty) marker = [...color];
       const label = (empty ? 'empty ' : 'successful ') + operation;
       const pixel = await run(`t.s.requestAnimationFrame(()=>t.writeProjection('${operation}',${empty}));return (await t.pixels())[0]`);
-      assert.equal(await run('return t.gl.getError()'), 0, label);
+      const error = (empty ? emptyError : writeError) ?? 'NO_ERROR';
+      assert.deepEqual(await run('return [t.gl.getError(),t.gl.getError()]'), [await run(`return t.gl.${error}`), 0], label);
       assert.deepEqual(pixel, marker, label + ' marker');
       if (operation === 'blit single pixel') {
         assert.deepEqual(await run('return t.destination'), empty ? [0, 255, 0, 255] : [0, 0, 255, 255], label);
       }
       if (!empty) await run('t.frozenViewer=t.frozenProjection=null');
       await checkCamera(label, empty);
-      if (operation === 'resolve' || operation === 'blit single pixel' || operation === 'blit array') await checkPick('scene');
+      // At x=0.25 the phone extends beyond the observer's viewport.
+      if (x !== 0.25) await checkPick('scene');
     }
     await view('device');
   }
