@@ -1,4 +1,4 @@
-import {readCommand, readPose, type Diagnostics, type SessionState} from '../types/session-bridge';
+import {readCommand, readPose, type Diagnostics, type HapticSnapshot, type SessionState} from '../types/session-bridge';
 import type { DeviceConfig, DeviceSize, ImmersiveMode, SessionMode, EmulatedGamepad } from '../types/contracts';
 import type { PolyfillGlobal, BaseLayer, RenderState, Viewport } from '../types/polyfill';
 import {geometryAllocation, XRSpace} from './api/geometry';
@@ -82,7 +82,7 @@ export default class EmulatedXRDevice extends XRDevice {
   hitTestResultsForTransientInput: Map<XRTransientInputHitTestSource, mat4[]>;
   // @TODO: write config parameter comment
 
-  constructor(global: PolyfillGlobal, config: DeviceConfig = {}) {
+  constructor(global: PolyfillGlobal, config: DeviceConfig, private snapshotHaptics: (sessionId: number) => HapticSnapshot[]) {
     super(global);
 
     this.sessions = new Map();
@@ -600,10 +600,11 @@ export default class EmulatedXRDevice extends XRDevice {
 
   private publishSession(discovery = false) {
     const session = this.immersiveSession;
+    const overlay = {domOverlayPreview: this.domOverlayPreview, domOverlayPreviewFlat: this.domOverlayPreviewFlat};
     if (!session || session.ended) {
       // A session can end midway through a profile change. Only report idle
       // configuration in response to discovery, outside that transition.
-      const profile = discovery ? {handheld: this.handheld, mode: this.emulationMode,
+      const profile = discovery ? {...overlay, handheld: this.handheld, mode: this.emulationMode,
         stereoEffect: this.stereoEffectEnabled} : undefined;
       this.notifySession({mode: null, sessionId: this.lastImmersiveId, profile});
       return;
@@ -623,11 +624,12 @@ export default class EmulatedXRDevice extends XRDevice {
         bits | (Number(pad.buttons[0].pressed) << (2 * slot)) | (Number(pad.buttons[1]?.pressed ?? false) << (2 * slot + 1)), 0)
     };
     if (!this.handheld) {
-      this.notifySession({sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
+      if (discovery) diagnostics.haptics = this.snapshotHaptics(sessionId);
+      this.notifySession({...overlay, sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
         handheld: false, stereoEffect: this.stereoEffectEnabled, device: camera,
         controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose))});
     } else if (session.ar && this.arScene) {
-      this.notifySession({sessionId, diagnostics, mode: 'immersive-ar', handheld: true,
+      this.notifySession({...overlay, sessionId, diagnostics, mode: 'immersive-ar', handheld: true,
         device: snapshot(this.tabletPose(session)), observer: camera,
         view: this.arScene.controls!.view, deviceTool: this.arScene.controls!.deviceTool, sceneTool: this.arScene.sceneTool});
     }
@@ -724,7 +726,7 @@ export default class EmulatedXRDevice extends XRDevice {
       const session = this.immersiveSession;
       if (!session || session.ended || session.id !== sessionId || !command) return;
       if (command.kind === 'end-session') return this.endSession(session.id);
-      if (command.kind === 'inspect') return this.publishSession();
+      if (command.kind === 'inspect') return this.publishSession(true);
       if (!this.handheld && !('target' in command && command.target === 'device')) return;
 
       const controls = this.arScene?.controls;

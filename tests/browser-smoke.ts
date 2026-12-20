@@ -857,6 +857,28 @@ try {
       JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string).deviceKey),
       value => value === key, 'second tab stores ' + key);
   };
+  const setSharedOverlay = async (enabled: boolean) => {
+    await settings.panel.evaluate(enabled => {
+      const preview = document.querySelector<HTMLInputElement>('#domOverlayPreviewCheckbox')!;
+      const layout = document.querySelector<HTMLSelectElement>('#domOverlayPreviewLayout')!;
+      if (preview.checked !== enabled) preview.click();
+      layout.value = enabled ? 'screen' : 'auto';
+      layout.dispatchEvent(new Event('change'));
+    }, enabled);
+    await eventually(() => settings.panel.evaluate(async () =>
+      JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string)),
+      config => config.domOverlayPreview === enabled && config.domOverlayPreviewFlat === enabled,
+      'second tab saves overlay preferences');
+  };
+  const checkLocalOverlay = async () => {
+    assert.deepEqual(await panel.evaluate(async () => {
+      const saved = JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string);
+      return [document.querySelector<HTMLInputElement>('#domOverlayPreviewCheckbox')!.checked,
+        document.querySelector<HTMLSelectElement>('#domOverlayPreviewLayout')!.value,
+        saved.domOverlayPreview, saved.domOverlayPreviewFlat];
+    }), [false, 'auto', true, true], 'the inspected page keeps its own preview and layout without changing storage');
+  };
+  await setSharedOverlay(true);
   await changeProfile('Meta Quest 3');
   await page.bringToFront();
   await panel.evaluate(() => { document.body.dataset.reloading = 'true'; location.reload(); });
@@ -865,6 +887,7 @@ try {
     document.querySelector('#sessionStatus')?.textContent?.includes('Scene')), Boolean, 'live Android Scene after reload');
   assert.equal(await panel.evaluate(() => document.querySelector<HTMLSelectElement>('#deviceSelect')!.value),
     'Generic Android Phone (ARCore)');
+  await checkLocalOverlay();
   assert(await panel.evaluate(() => document.querySelector('#sceneView')!.matches(':enabled:checked') &&
     document.querySelector('#poseX')!.matches(':enabled') && document.querySelector('#inspect')!.matches(':enabled') &&
     ['haptics', 'trackedInputs', 'questModeLabel', 'stereoEffectLabel'].every(id => document.getElementById(id)!.hidden) &&
@@ -892,12 +915,17 @@ try {
   assert.deepEqual(ar.errors, []);
   await page.evaluate(() => (window as unknown as SmokeWindow).smoke.stop());
   await page.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.ended);
-  console.log('Checking live Quest stereo and cross-tab profile changes on navigation');
-  await page.reload();
   const idleProfile = (key: string) => eventually(() => panel.evaluate(key =>
     document.querySelector<HTMLSelectElement>('#deviceSelect')?.value === key &&
     document.querySelector('#sessionStatus')?.textContent === 'No immersive session', key),
     Boolean, 'idle inspected document adopts ' + key);
+  await panel.evaluate(() => { document.body.dataset.reloading = 'true'; location.reload(); });
+  await eventually(() => panel.evaluate(() => !document.body?.dataset.reloading), Boolean, 'reload idle panel');
+  await idleProfile('Generic Android Phone (ARCore)');
+  await checkLocalOverlay();
+  await setSharedOverlay(false);
+  console.log('Checking live Quest stereo and cross-tab profile changes on navigation');
+  await page.reload();
   await idleProfile('Meta Quest 3');
   await page.evaluate(() => (window as unknown as SmokeWindow).smoke.start('immersive-vr'));
   await page.waitForFunction(() => (window as unknown as SmokeWindow).smoke.state.frames > 2);
@@ -970,11 +998,30 @@ try {
     input.focus();
     input.value = '1.234';
     input.dispatchEvent(new Event('input'));
+    // Delay only discovery triggered by iframe startup. The original query
+    // and its replies still go through the installed extension.
+    const send = chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage = ((...args: unknown[]) => {
+      if ((args[0] as {message?: {action: string}})?.message?.action !== 'webxr-session-query') {
+        return Reflect.apply(send, chrome.runtime, args);
+      }
+      chrome.runtime.sendMessage = send;
+      setTimeout(() => Reflect.apply(send, chrome.runtime, args), 600);
+    }) as typeof send;
   });
   const [phoneSibling] = await Promise.all([
     page.waitForEvent('framenavigated', frame => frame.url() === frameURLs[0]),
     addFrames([frameURLs[0]])
   ]);
+  await eventually(() => panel.evaluate(() =>
+    document.activeElement?.id === 'poseX' &&
+    ['exitButton', 'inspect', 'applyPose', 'resetSelected', 'deviceView', 'poseTarget', 'frameSelect']
+      .every(id => document.getElementById(id)!.matches(':disabled'))), Boolean, 'session actions disabled during rediscovery');
+  await panel.evaluate(() => {
+    document.querySelector<HTMLButtonElement>('#exitButton')!.click();
+    document.querySelector<HTMLFormElement>('#poseForm')!.requestSubmit();
+    if (!document.querySelector<HTMLInputElement>('#poseX')!.validity.valid) throw Error('valid draft rejected');
+  });
   await startFrame(phoneSibling, 'immersive-ar');
   await eventually(() => panel.evaluate(() => document.querySelectorAll('#frameSelect option').length),
     count => count === 2, 'both phone sessions discovered');
@@ -982,6 +1029,15 @@ try {
     document.querySelector<HTMLSelectElement>('#poseTarget')!.value,
     document.querySelector<HTMLInputElement>('#poseX')!.value, document.activeElement?.id
   ]), ['observer', '1.234', 'poseX'], 'iframe discovery preserves the focused Observer draft');
+  await panel.evaluate(() => document.querySelector<HTMLButtonElement>('#applyPose')!.click());
+  await eventually(readStatuses, replies => replies.some(r => r.frameId === 0 && r.state.mode &&
+    r.state.handheld && Math.abs(r.state.observer.position[0] - 1.234) < 0.00001), 'recovered route accepts the draft');
+  await panel.evaluate(() => {
+    const input = document.querySelector<HTMLInputElement>('#poseX')!;
+    input.focus();
+    input.value = '0.75';
+    input.dispatchEvent(new Event('input'));
+  });
   assert(await panel.evaluate(() => {
     const frames = document.querySelector<HTMLSelectElement>('#frameSelect')!;
     const target = document.querySelector<HTMLSelectElement>('#poseTarget')!;

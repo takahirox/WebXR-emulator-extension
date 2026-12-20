@@ -1,7 +1,7 @@
 import ConfigurationManager from '../ConfigurationManager';
 import type { ExtensionMessage, RuntimeMessage } from '../types/contracts';
-import { dispatchCustomEvent, isDeviceMessage, isPanelMessage } from '../types/contracts';
-import {advances, bridgeId, isIndex, readCommand, readPose, readState, type SessionProjection} from '../types/session-bridge';
+import { dispatchCustomEvent, isPanelMessage } from '../types/contracts';
+import {advances, bridgeId, isIndex, readCommand, readHaptic, readPose, readState, type SessionProjection} from '../types/session-bridge';
 import { fromBackground, sendRuntimeMessage } from './messaging';
 const postMessage = (message: ExtensionMessage) => sendRuntimeMessage({source: 'content', message});
 
@@ -114,13 +114,8 @@ window.addEventListener('pageshow', event => {
 });
 
 window.addEventListener('device-haptics', event => {
-  const detail = event.detail;
-  if (!isDeviceMessage({...detail, action: 'device-haptics'})) return;
-  // Copy only allowlisted primitive fields. Page data never selects tab/frame.
-  postMessage({action: 'device-haptics', objectName: detail.objectName,
-    sessionId: detail.sessionId, sourceId: detail.sourceId, state: detail.state,
-    startDelay: detail.startDelay, duration: detail.duration,
-    strongMagnitude: detail.strongMagnitude, weakMagnitude: detail.weakMagnitude});
+  const detail = readHaptic(event.detail);
+  if (detail) postMessage({action: 'device-haptics', ...detail});
 }, false);
 
 window.addEventListener('device-pose', event => {

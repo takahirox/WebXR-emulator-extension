@@ -52,7 +52,8 @@ export class SessionBridge {
         this.selected = this.activeFrames[0];
         this.changed();
       }, 1000);
-    } else this.changed();
+    }
+    this.changed();
     sendRuntimeMessage({source: 'panel', message: {
       action: 'webxr-session-query', tabId: this.tabId, requestId: this.requestId
     }});
