@@ -177,6 +177,12 @@ try {
           w.legacyCameraEvents = 0;
           window.addEventListener('device-pose', () => w.legacyCameraEvents++);
         });
+        const enterScene = () => page.evaluate(() => {
+          window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {
+            sessionId: (window as any).projection.sessionId, command: {kind: 'view', view: 'scene'}
+          }}));
+        });
+        await enterScene();
         // Click the scene away from the phone without moving the observer.
         await page.locator('div > canvas').click({position: {x: 10, y: 10}});
         assert.equal(await page.evaluate(() => (window as any).projection.observer.position[0]), 0.125);
@@ -184,7 +190,7 @@ try {
           const w = window as any;
           await w.smoke.stop();
           await w.smoke.start('immersive-ar');
-        });
+        }).then(enterScene);
         await restartPhone();
         assert.equal(await page.evaluate(() => (window as any).projection.observer.position[0]), 0,
           'a stationary click cannot persist the observer pose');
@@ -253,6 +259,7 @@ try {
         await page.evaluate(() => (window as any).smoke.stop());
         await page.mouse.up();
         await page.evaluate(() => (window as any).smoke.start('immersive-ar'));
+        await enterScene();
         await page.mouse.move(20, 20);
         assert.equal(await dragging(), false, 'session end cancels the active drag');
         assert.equal(await phoneX(), 0, 'hover after restart cannot drag the phone');

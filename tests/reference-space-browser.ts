@@ -74,7 +74,7 @@ async function observeHaptics(evaluate: (script: string) => Promise<any>, panel:
   const stage = await evaluate('return {name:window.hapticPanelStage,ack:window.hapticPanelAck,side:window.hapticPanelSide}');
   if (!stage.name || stage.name === stage.ack) return;
   const expected = ['right','frames','tab-routing','session-end','settings'].includes(stage.name) ? 'playing' : stage.name.startsWith('idle') || ['frame-removed','all-idle'].includes(stage.name) ? 'idle' : stage.name;
-  const observation = await panel(`const e=document.getElementById('${stage.side}ControllerHaptics');return {state:e.dataset.state,text:e.textContent,background:getComputedStyle(e).backgroundColor,other:document.getElementById('${stage.side === 'left' ? 'right' : 'left'}ControllerHaptics').dataset.state};`);
+  const observation = await panel(`document.getElementById("inspector").open=true;const e=document.getElementById('${stage.side}ControllerHaptics');return {state:e.dataset.state,text:e.textContent,background:getComputedStyle(e).backgroundColor,other:document.getElementById('${stage.side === 'left' ? 'right' : 'left'}ControllerHaptics').dataset.state};`);
   if (observation.state !== expected) return;
   if (expected !== 'idle') {
     assert(observation.text.includes(stage.side === 'left' ? 'strong 0.80 / weak 0.40' : 'strong 0.25 / weak 1.00'));

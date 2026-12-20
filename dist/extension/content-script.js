@@ -194,6 +194,8 @@
         if (!record(value))
             return;
         const { kind, view, tool, target } = value;
+        if (kind === 'inspect' || kind === 'end-session')
+            return { kind };
         if (kind === 'view' && isView(view))
             return { kind, view };
         if (kind === 'device-tool' && isDeviceTool(tool))
@@ -210,6 +212,25 @@
                 return { kind, target, pose };
         }
     }
+    function readDiagnostics(value) {
+        if (!record(value))
+            return;
+        const { frame, hall, features, inputs, buttons } = value;
+        if (!isIndex(frame) || !isIndex(inputs) || inputs > 2 || !isIndex(buttons) || buttons > 15 ||
+            (hall !== 'loading' && hall !== 'ready' && hall !== 'error' && hall !== 'off') || !Array.isArray(features))
+            return;
+        const count = features.length;
+        if (!isIndex(count) || count > 32)
+            return;
+        const names = [];
+        for (let index = 0; index < count; index++) {
+            const name = features[index];
+            if (typeof name !== 'string' || !/^[a-z0-9-]{1,48}$/.test(name))
+                return;
+            names.push(name);
+        }
+        return { frame, hall, features: names, inputs, buttons };
+    }
     function readState(value) {
         if (!record(value))
             return;
@@ -220,6 +241,11 @@
             return { sessionId, mode };
         if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr'))
             return;
+        const raw = value.diagnostics;
+        const diagnostics = readDiagnostics(raw);
+        if (raw !== undefined && !diagnostics)
+            return;
+        const info = diagnostics ? { diagnostics } : {};
         const device = readPose(value.device);
         if (!device)
             return;
@@ -237,13 +263,13 @@
                     return;
                 controllers.push(pose);
             }
-            return { sessionId, mode, handheld, device, controllers };
+            return { ...info, sessionId, mode, handheld, device, controllers };
         }
         const { view, deviceTool, sceneTool } = value;
         const observer = readPose(value.observer);
         if (mode === 'immersive-ar' && handheld === true && observer &&
             isView(view) && isDeviceTool(deviceTool) && isSceneTool(sceneTool)) {
-            return { sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool };
+            return { ...info, sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool };
         }
     }
 
@@ -451,13 +477,19 @@
         const request = new AbortController();
         roomRequests.add(request);
         fetch(chrome.runtime.getURL('assets/hall_empty.glb'), { signal: request.signal })
-            .then(response => response.arrayBuffer())
+            .then(response => {
+            if (!response.ok)
+                throw Error('Unable to load the virtual hall');
+            return response.arrayBuffer();
+        })
             .then(buffer => {
             if (!request.signal.aborted)
                 dispatchCustomEvent('webxr-virtual-room-response', { sessionId, buffer });
         })
-            .catch(error => { if (!request.signal.aborted)
-            console.error(error); })
+            .catch(() => {
+            if (!request.signal.aborted)
+                dispatchCustomEvent('webxr-virtual-room-response', { sessionId, buffer: new ArrayBuffer(0) });
+        })
             .finally(() => roomRequests.delete(request));
     }, false);
     ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {

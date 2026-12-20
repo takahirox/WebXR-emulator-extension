@@ -62,6 +62,7 @@ export async function runInputLifecycle(page: Page, mode: SessionMode, handheld:
     }
     async function setup(sessionMode: SessionMode, hands = false) {
       const session = await w.navigator.xr.requestSession(sessionMode, {requiredFeatures: hands ? ['hand-tracking'] : []});
+      if (session._device.handheld && session._mode !== 'inline') session._device.arScene!.controls!.setView('scene');
       const canvas = document.createElement('canvas'); document.body.append(canvas);
       const gl = canvas.getContext('webgl', {xrCompatible: true} as WebGLContextAttributes)!;
       // Reference-space resolution queues a task. Keep the first input sample

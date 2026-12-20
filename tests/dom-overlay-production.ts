@@ -47,6 +47,7 @@ export async function runDOMOverlayPreview(page: Page, phone: boolean, stopWorke
       const session = await w.navigator.xr.requestSession('immersive-ar', {
         [required ? 'requiredFeatures' : 'optionalFeatures']: ['dom-overlay'], domOverlay: {root},
       });
+      if (session._device.handheld && session._mode !== 'inline') session._device.arScene!.controls!.setView('scene');
       const canvas = document.createElement('canvas'); document.body.append(canvas);
       const gl = canvas.getContext('webgl')!; await gl.makeXRCompatible();
       session.updateRenderState({baseLayer: new w.XRWebGLLayer(session, gl)});

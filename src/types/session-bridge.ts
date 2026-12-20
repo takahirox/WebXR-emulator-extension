@@ -5,13 +5,22 @@ export type DeviceTool = 'touch' | 'move';
 export type SceneTool = 'translate' | 'rotate' | 'disabled';
 type PoseTarget = 'device' | 'observer';
 export type SessionCommand =
+  | {kind: 'inspect' | 'end-session'}
   | {kind: 'view'; view: View}
   | {kind: 'device-tool'; tool: DeviceTool}
   | {kind: 'scene-tool'; tool: SceneTool}
   | {kind: 'pose'; target: PoseTarget; pose: Pose}
   | {kind: 'reset'; target: PoseTarget};
 
-export type SessionState = {sessionId: number} & (
+export interface Diagnostics {
+  frame: number;
+  hall: 'loading' | 'ready' | 'error' | 'off';
+  features: string[];
+  inputs: number;
+  buttons: number;
+}
+
+export type SessionState = {sessionId: number; diagnostics?: Diagnostics} & (
   | {mode: null}
   | {mode: ImmersiveMode; handheld: false; device: Pose; controllers: Pose[]}
   | {mode: 'immersive-ar'; handheld: true; device: Pose; observer: Pose;
@@ -91,6 +100,7 @@ function isSceneTool(value: unknown): value is SceneTool { return value === 'tra
 export function readCommand(value: unknown): SessionCommand | undefined {
   if (!record(value)) return;
   const {kind, view, tool, target} = value;
+  if (kind === 'inspect' || kind === 'end-session') return {kind};
   if (kind === 'view' && isView(view)) return {kind, view};
   if (kind === 'device-tool' && isDeviceTool(tool)) return {kind, tool};
   if (kind === 'scene-tool' && isSceneTool(tool)) return {kind, tool};
@@ -102,12 +112,33 @@ export function readCommand(value: unknown): SessionCommand | undefined {
   }
 }
 
+// Bound both array traversal and string sizes at the page boundary.
+function readDiagnostics(value: unknown): Diagnostics | undefined {
+  if (!record(value)) return;
+  const {frame, hall, features, inputs, buttons} = value;
+  if (!isIndex(frame) || !isIndex(inputs) || inputs > 2 || !isIndex(buttons) || buttons > 15 ||
+      (hall !== 'loading' && hall !== 'ready' && hall !== 'error' && hall !== 'off') || !Array.isArray(features)) return;
+  const count = features.length;
+  if (!isIndex(count) || count > 32) return;
+  const names: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const name = features[index];
+    if (typeof name !== 'string' || !/^[a-z0-9-]{1,48}$/.test(name)) return;
+    names.push(name);
+  }
+  return {frame, hall, features: names, inputs, buttons};
+}
+
 export function readState(value: unknown): SessionState | undefined {
   if (!record(value)) return;
   const {sessionId, mode, handheld} = value;
   if (!isIndex(sessionId)) return;
   if (mode === null) return {sessionId, mode};
   if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr')) return;
+  const raw = value.diagnostics;
+  const diagnostics = readDiagnostics(raw);
+  if (raw !== undefined && !diagnostics) return;
+  const info = diagnostics ? {diagnostics} : {};
   const device = readPose(value.device);
   if (!device) return;
   if (handheld === false) {
@@ -121,12 +152,12 @@ export function readState(value: unknown): SessionState | undefined {
       if (!pose) return;
       controllers.push(pose);
     }
-    return {sessionId, mode, handheld, device, controllers};
+    return {...info, sessionId, mode, handheld, device, controllers};
   }
   const {view, deviceTool, sceneTool} = value;
   const observer = readPose(value.observer);
   if (mode === 'immersive-ar' && handheld === true && observer &&
       isView(view) && isDeviceTool(deviceTool) && isSceneTool(sceneTool)) {
-    return {sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool};
+    return {...info, sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool};
   }
 }

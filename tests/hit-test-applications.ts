@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {eventually} from './firefox-driver';
-import {observeXR, applicationPixels, presentedPixels} from './firefox-observation';
+import {projectedPhonePoint, observeXR, applicationPixels, presentedPixels} from './firefox-observation';
 import {panelPose} from './firefox-contract';
 import type {Driver} from './plane-applications';
 
@@ -75,7 +75,7 @@ async function observeTransient() {
   const other = child.contentWindow as any;
   const source = await session.requestHitTestSourceForTransientInput({profile: {toString: () => 'generic-touchscreen'}});
   const unmatched = await session.requestHitTestSourceForTransientInput({profile: 'unmatched-profile'});
-  const t = w.hitTouch = {trace: [] as any[], errors: [] as string[], assertions: 0, running: true, cancelNext: false, cancelled: false, laterInvalid: 0, retained: null as any, source, unmatched};
+  const t = w.hitTouch = {trace: [] as any[], errors: [] as string[], assertions: 0, pending: 0, cancelNext: false, cancelled: false, laterInvalid: 0, retained: null as any, source, unmatched};
   const identities = new WeakMap<object, number>(); let next = 0;
   function check(v: unknown, label: string) { if (!v) throw new Error(label); t.assertions++; }
   const callback = (_time: number, f: any) => {
@@ -120,9 +120,9 @@ async function observeTransient() {
       }
       if (t.retained) check(t.retained.group.inputSource === t.retained.input && t.retained.group.results === t.retained.results && Object.isFrozen(t.retained.results), 'retained transient data stable through release');
     } catch (e) { t.errors.push(String(e)); }
-    if (t.running && !session.ended) session.requestAnimationFrame(callback);
+    if (!session.ended) t.pending = session.requestAnimationFrame(callback);
   };
-  session.requestAnimationFrame(callback);
+  t.pending = session.requestAnimationFrame(callback);
 }
 
 export async function runHitTestApplications(driver: Driver) {
@@ -144,6 +144,11 @@ export async function runHitTestApplications(driver: Driver) {
     }
     await driver.clickEntry();
     await eventually(() => driver.evaluate('return {frames:window.hitProbe.frames,reticle:window.hitProbe.reticle,last:window.hitProbe.last,errors:window.hitProbe.errors}'), v => v.frames >= 30 && v.reticle && v.last?.room, 'visible hit-test reticle', 60000);
+    if (profile === 'android') {
+      await driver.panel(`document.querySelector('#sceneView').click()`);
+      await eventually(() => driver.evaluate('return window.firefoxSession._device.arScene.controls.view'),
+        view => view === 'scene', 'observer view before projected phone input', 5000);
+    }
     const snapshot = () => driver.evaluate(`const p=window.hitProbe;return {frames:p.frames,last:p.last,reticle:p.reticle,placements:p.placements,select:p.select,errors:p.errors};`);
     const before = await snapshot(); assert.deepEqual(before.errors, []); assert(before.last.error < 1e-4);
     assert(Math.hypot(...before.reticle.map((v: number, i: number) => v - before.last.local[i])) < 1e-4, 'reticle matches actual hit pose');
@@ -155,7 +160,7 @@ export async function runHitTestApplications(driver: Driver) {
     const captures: string[] = [];
     async function capture(label: string) { const file = `test-results/hit-test-${driver.browser}-${profile}-${app}-${label}.png`; await writeFile(file, await driver.screenshot()); captures.push(file); }
     await capture('reticle');
-    async function phonePoint(u = 0.5, v = 0.5) { return driver.evaluate<{x: number; y: number}>(`let result;for(const e of window.firefoxScenes){if(!e.renderer)continue;e.scene.traverse(o=>{if(o.material?.customProgramCacheKey()!=='ar-screen-composite-v1')return;o.geometry.computeBoundingBox();const box=o.geometry.boundingBox,p=e.camera.position.clone().set(box.min.x+(box.max.x-box.min.x)*arguments[0],box.min.y+(box.max.y-box.min.y)*arguments[1],0);o.localToWorld(p).project(e.camera);const r=e.renderer.domElement.getBoundingClientRect();result={x:Math.round(r.left+(p.x+1)*r.width/2),y:Math.round(r.top+(1-p.y)*r.height/2)};});}return result;`, [u, v]); }
+    const phonePoint = (u = 0.5, v = 0.5) => driver.evaluate<{x: number; y: number}>(projectedPhonePoint, [u, v]);
     if (profile === 'quest') {
       await driver.panel(`document.querySelector('#rightSelectButton').click()`);
       await eventually(() => driver.evaluate('return window.firefoxXR.events'), v => v.includes('selectstart'), 'genuine panel press');
@@ -201,7 +206,12 @@ export async function runHitTestApplications(driver: Driver) {
       await eventually(() => driver.evaluate('return window.hitTouch.trace'), v => v.some((r: any) => r.id > first[0].id) && v.at(-1)?.groups === 0, 'reacquisition supplies fresh group input identity');
       await driver.evaluate('window.hitTouch.cancelNext=true'); await driver.phoneSelect(p);
       await eventually(() => driver.evaluate('return window.hitTouch.laterInvalid'), v => v > 2, 'cancellation later frame missing');
-      transient = await driver.evaluate('const t=window.hitTouch;t.running=false;t.unmatched.cancel();return {trace:t.trace,errors:t.errors,assertions:t.assertions,cancelled:t.cancelled,laterInvalid:t.laterInvalid};');
+      // Stop sampling before retiring the unmatched source. An already queued
+      // callback can otherwise read it during WebDriver result serialization.
+      transient = await driver.evaluate(`const t=window.hitTouch;
+        window.firefoxSession.cancelAnimationFrame(t.pending);
+        t.unmatched.cancel();
+        return {trace:t.trace,errors:t.errors,assertions:t.assertions,cancelled:t.cancelled,laterInvalid:t.laterInvalid};`);
       assert.deepEqual(transient.errors, []); assert(transient.cancelled);
     }
     const state = await driver.evaluate(`const s=window.firefoxSession;window.hitOld=s;window.hitOldSources=window.hitProbe.sources.filter(r=>r.session===s).map(r=>r.source);window.hitOldLayer=s.renderState.baseLayer??s.renderState.layers[0]._binding._presentation;return {requests:window.firefoxXR.requests.map(([mode,o])=>({mode,requiredFeatures:o?.requiredFeatures,optionalFeatures:o?.optionalFeatures})),enabled:[...s.enabledFeatures],views:window.firefoxXR.views,frames:window.firefoxXR.frames,sourceCount:s._hitSources.size};`);

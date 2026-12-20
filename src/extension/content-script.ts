@@ -158,11 +158,16 @@ window.addEventListener('webxr-virtual-room-request', event => {
   const request = new AbortController();
   roomRequests.add(request);
   fetch(chrome.runtime.getURL('assets/hall_empty.glb'), {signal: request.signal})
-    .then(response => response.arrayBuffer())
+    .then(response => {
+      if (!response.ok) throw Error('Unable to load the virtual hall');
+      return response.arrayBuffer();
+    })
     .then(buffer => {
       if (!request.signal.aborted) dispatchCustomEvent('webxr-virtual-room-response', {sessionId, buffer});
     })
-    .catch(error => { if (!request.signal.aborted) console.error(error); })
+    .catch(() => {
+      if (!request.signal.aborted) dispatchCustomEvent('webxr-virtual-room-response', {sessionId, buffer: new ArrayBuffer(0)});
+    })
     .finally(() => roomRequests.delete(request));
 }, false);
 
