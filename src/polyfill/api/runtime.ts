@@ -132,6 +132,11 @@ class XRSystem extends XREventTarget {
     systemDevices.set(this, devicePromise);
     window.addEventListener('webxr-device', () => this._emit(new Event('devicechange')));
     window.addEventListener('webxr-exit-immersive', () => { void this.immersive?.end(); });
+    // Hidden tabs can suspend RAF. Reuse the active session's lifetime check
+    // if the application also prevented delivery of webglcontextlost.
+    window.addEventListener('webxr-extension-check', () => {
+      if (document.hidden) this.immersive?._checkPresentationLoss();
+    });
   }
   isSessionSupported(value?: unknown) {
     return new Promise<boolean>((resolve) => {
@@ -425,7 +430,13 @@ class XRSession extends SessionBase {
   private presentationFor(state: XRRenderState) {
     return state.baseLayer ?? state.layers?.[0]?._binding._presentation ?? null;
   }
+  _checkPresentationLoss() {
+    if (this._mode !== 'immersive-ar') return;
+    const layer = this.presentation ?? this.presentationFor(this.pendingRenderState ?? this.renderState);
+    if (layer && this._webglLayers.has(layer) && layer.context.isContextLost()) this._onLayerLost(layer);
+  }
   _onLayerLost(layer: XRWebGLLayer) {
+    layer._dispose();
     if (this._mode !== 'immersive-ar' || (this.presentation !== layer &&
         this.presentationFor(this.pendingRenderState ?? this.renderState) !== layer)) return;
     // Loss listeners can run on either side of the layer's own listener.
@@ -526,6 +537,8 @@ class XRSession extends SessionBase {
     this.frameHandle = this._device.requestAnimationFrame(this.tick);
     if (this.visibility === 'hidden' || this.immersiveSuppressed) return;
     if (this.pendingRenderState) {
+      // Check the previous layer before an empty state can hide its loss.
+      if (this.presentation) this._checkPresentationLoss();
       const previous = this.presentation;
       const state = this.pendingRenderState;
       this.activeRenderState = new XRRenderState({...state,
@@ -545,7 +558,10 @@ class XRSession extends SessionBase {
       void this.end();
       return;
     }
-    if (this.presentation.context.isContextLost()) return;
+    if (this.presentation.context.isContextLost()) {
+      if (this._mode === 'immersive-ar') this._onLayerLost(this.presentation);
+      return;
+    }
     const steps = this._device.onFrameStart(this._id, time, {depthNear: this.renderState.depthNear,
       depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: this.renderState.inlineVerticalFieldOfView ?? Math.PI / 2});
     if (this.ended) return;

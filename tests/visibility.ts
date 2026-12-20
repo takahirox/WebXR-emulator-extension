@@ -272,11 +272,17 @@ export async function visibilityCases(mode: SessionMode) {
         let disposals = 0, endEvents = 0;
         renderer.dispose = function() { disposals++; return dispose.call(this); };
         current.session.addEventListener('end', () => endEvents++);
-        // Run once before the layer's loss listener and once after it.
-        current.canvas.addEventListener('webglcontextlost', () => current.session.updateRenderState(state),
-          {once: true, capture: 'layers' in state});
+        // Exercise both normal delivery and a stopped event with RAF suspended.
+        const hidden = 'layers' in state;
+        if (hidden) await nativeVisibility('hidden');
+        const target = hidden ? window : current.canvas;
+        target.addEventListener('webglcontextlost', event => {
+          if (hidden) { event.preventDefault(); event.stopImmediatePropagation(); }
+          current.session.updateRenderState(state);
+        }, {once: true, capture: hidden});
         current.gl.getExtension('WEBGL_lose_context')!.loseContext();
         await waitFor(() => endEvents === 1, 'shutdown after loss with ' + label);
+        if (hidden) await nativeVisibility('visible');
         check(current.session.ended && !renderer.domElement.isConnected && !current.session._device.arScene &&
           !current.session._webglLayers.size && !attached.has(current.session.visibilityListener),
           'empty state releases presentation and listeners ' + label);

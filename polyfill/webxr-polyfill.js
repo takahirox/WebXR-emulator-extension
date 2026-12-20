@@ -8,6 +8,19 @@ function WebXRPolyfillInjection() {
 
   const owners = new WeakMap();
   const indexedBuffers = new WeakMap();
+  function rememberIndexedBuffers(gl, extension) {
+      if (indexedBuffers.get(gl) === extension)
+          return;
+      indexedBuffers.set(gl, extension);
+      const forget = () => {
+          gl.canvas.removeEventListener('webglcontextlost', forget, true);
+          gl.canvas.removeEventListener('webglcontextrestored', forget, true);
+          if (indexedBuffers.get(gl) === extension)
+              indexedBuffers.delete(gl);
+      };
+      gl.canvas.addEventListener('webglcontextlost', forget, true);
+      gl.canvas.addEventListener('webglcontextrestored', forget, true);
+  }
   function compositorColorMask(gl, r, g, b, a) {
       const indexed = indexedBuffers.get(gl);
       if (indexed)
@@ -450,10 +463,10 @@ function WebXRPolyfillInjection() {
       const patched = new WeakSet();
       prototype.getExtension = function (name) {
           const extension = getExtension.call(this, name);
+          if (extension === null || extension === void 0 ? void 0 : extension.colorMaskiOES)
+              rememberIndexedBuffers(this, extension);
           if (extension && !patched.has(extension)) {
               patched.add(extension);
-              if (extension.colorMaskiOES)
-                  indexedBuffers.set(this, extension);
               for (const key of new Set([...Object.getOwnPropertyNames(extension), ...Object.getOwnPropertyNames(Object.getPrototypeOf(extension))])) {
                   const attachment = /^framebufferTexture/.test(key);
                   if (!attachment && !/^(drawArrays|drawElements|multiDraw)/.test(key))
@@ -1368,11 +1381,7 @@ function WebXRPolyfillInjection() {
               super();
               this._session = _session;
               this.context = context;
-              this.lost = () => {
-                  const layer = this;
-                  layer._dispose();
-                  this._session._onLayerLost(layer);
-              };
+              this.lost = () => this._session._onLayerLost(this);
               if (!sessions.has(_session))
                   throw new TypeError('Expected XRSession.');
               try {
@@ -1391,7 +1400,8 @@ function WebXRPolyfillInjection() {
                       throw new TypeError('Expected layer framebuffer storage.');
                   storage.active = _session._inAnimationCallback;
                   _session._webglLayers.add(this);
-                  context.canvas.addEventListener('webglcontextlost', this.lost);
+                  context.canvas.addEventListener('webglcontextlost', this.lost, true);
+                  context.canvas.addEventListener('webglcontextrestored', this.lost, true);
               }
               webgl.add(this);
           }
@@ -2610,7 +2620,8 @@ function WebXRPolyfillInjection() {
           var _a;
           (_a = webglStorage.get(this)) === null || _a === void 0 ? void 0 : _a.dispose();
           this._session._webglLayers.delete(this);
-          this.context.canvas.removeEventListener('webglcontextlost', this.lost);
+          this.context.canvas.removeEventListener('webglcontextlost', this.lost, true);
+          this.context.canvas.removeEventListener('webglcontextrestored', this.lost, true);
       }
       getViewport(view) {
           const allocate = interfaceBrands.layerViewports.get(this);
@@ -33195,6 +33206,11 @@ void main() {
               systemDevices.set(this, devicePromise);
               window.addEventListener('webxr-device', () => this._emit(new Event('devicechange')));
               window.addEventListener('webxr-exit-immersive', () => { var _a; void ((_a = this.immersive) === null || _a === void 0 ? void 0 : _a.end()); });
+              window.addEventListener('webxr-extension-check', () => {
+                  var _a;
+                  if (document.hidden)
+                      (_a = this.immersive) === null || _a === void 0 ? void 0 : _a._checkPresentationLoss();
+              });
           }
           isSessionSupported(value) {
               return new Promise((resolve) => {
@@ -33265,6 +33281,8 @@ void main() {
                   if (this.visibility === 'hidden' || this.immersiveSuppressed)
                       return;
                   if (this.pendingRenderState) {
+                      if (this.presentation)
+                          this._checkPresentationLoss();
                       const previous = this.presentation;
                       const state = this.pendingRenderState;
                       this.activeRenderState = new XRRenderState({ ...state,
@@ -33287,8 +33305,11 @@ void main() {
                       void this.end();
                       return;
                   }
-                  if (this.presentation.context.isContextLost())
+                  if (this.presentation.context.isContextLost()) {
+                      if (this._mode === 'immersive-ar')
+                          this._onLayerLost(this.presentation);
                       return;
+                  }
                   const steps = this._device.onFrameStart(this._id, time, { depthNear: this.renderState.depthNear,
                       depthFar: this.renderState.depthFar, inlineVerticalFieldOfView: (_b = this.renderState.inlineVerticalFieldOfView) !== null && _b !== void 0 ? _b : Math.PI / 2 });
                   if (this.ended)
@@ -33554,8 +33575,17 @@ void main() {
               var _a, _b, _c, _d;
               return (_d = (_a = state.baseLayer) !== null && _a !== void 0 ? _a : (_c = (_b = state.layers) === null || _b === void 0 ? void 0 : _b[0]) === null || _c === void 0 ? void 0 : _c._binding._presentation) !== null && _d !== void 0 ? _d : null;
           }
+          _checkPresentationLoss() {
+              var _a, _b;
+              if (this._mode !== 'immersive-ar')
+                  return;
+              const layer = (_a = this.presentation) !== null && _a !== void 0 ? _a : this.presentationFor((_b = this.pendingRenderState) !== null && _b !== void 0 ? _b : this.renderState);
+              if (layer && this._webglLayers.has(layer) && layer.context.isContextLost())
+                  this._onLayerLost(layer);
+          }
           _onLayerLost(layer) {
               var _a;
+              layer._dispose();
               if (this._mode !== 'immersive-ar' || (this.presentation !== layer &&
                   this.presentationFor((_a = this.pendingRenderState) !== null && _a !== void 0 ? _a : this.renderState) !== layer))
                   return;

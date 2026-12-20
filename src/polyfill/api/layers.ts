@@ -68,7 +68,8 @@ export class XRWebGLLayer extends XRLayer implements BaseLayer {
   _present(force = false) { return webglStorage.get(this)?.present(this._session._device.handheld || this._session._device.stereoEffectEnabled, force); }
   _dispose() {
     webglStorage.get(this)?.dispose(); this._session._webglLayers.delete(this);
-    this.context.canvas.removeEventListener('webglcontextlost', this.lost);
+    this.context.canvas.removeEventListener('webglcontextlost', this.lost, true);
+    this.context.canvas.removeEventListener('webglcontextrestored', this.lost, true);
   }
   getViewport(view: XRView) {
     const allocate = interfaceBrands.layerViewports.get(this);
