@@ -1,5 +1,5 @@
 import {XRFramebuffer, convertWebGLLayerOptions} from '../xr-framebuffer';
-import {compositorOperation, releaseProjection, trackProjection, type SubmittedView} from '../opaque-framebuffer';
+import {compositorColorMask, compositorOperation, releaseProjection, trackProjection, type SubmittedView} from '../opaque-framebuffer';
 import {mat4} from 'gl-matrix';
 import {eyeViewport, quadProjection} from '../math/views';
 import {XRReferenceSpace, XRSpace, XRRigidTransform, transformMatrix, transformObjects, XRView, XRViewport, viewState, projectionData, geometryAllocation, enumerableMembers, sessionObjects, frameObjects, compatibleContexts, invalidState, unsupported} from './geometry';
@@ -316,7 +316,7 @@ export class XRWebGLBinding {
     const gl = this._gl2();
     this.preserve(() => {
       this.framebuffer ??= gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-      gl.disable(gl.RASTERIZER_DISCARD); gl.disable(gl.SCISSOR_TEST); gl.colorMask(true, true, true, true); gl.depthMask(true); gl.clearColor(0, 0, 0, 0); gl.clearDepth(1);
+      gl.disable(gl.RASTERIZER_DISCARD); gl.disable(gl.SCISSOR_TEST); compositorColorMask(gl, true, true, true, true); gl.depthMask(true); gl.clearColor(0, 0, 0, 0); gl.clearDepth(1);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, layer._color, 0);
       // Detach both aspects when the shared FBO switches depth formats.
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, null, 0);
@@ -349,7 +349,7 @@ export class XRWebGLBinding {
       gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
       try {
         gl.useProgram(this.program); gl.bindVertexArray(this.vao);
-        gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.CULL_FACE); gl.colorMask(true, true, true, true);
+        gl.disable(gl.DEPTH_TEST); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.CULL_FACE); compositorColorMask(gl, true, true, true, true);
         for (const cap of [gl.STENCIL_TEST, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE]) gl.disable(cap);
         gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.activeTexture(gl.TEXTURE0); gl.bindSampler(0, null); gl.uniform1i(gl.getUniformLocation(this.program!, 'image'), 0);
@@ -427,7 +427,7 @@ export class XRWebGLBinding {
       gl.useProgram(saved.get(gl.CURRENT_PROGRAM) as WebGLProgram | null); gl.bindVertexArray(saved.get(gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null);
       const viewport = saved.get(gl.VIEWPORT) as Int32Array; gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
       const scissor = saved.get(gl.SCISSOR_BOX) as Int32Array; gl.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
-      const mask = saved.get(gl.COLOR_WRITEMASK) as boolean[]; gl.colorMask(mask[0], mask[1], mask[2], mask[3]); gl.depthMask(saved.get(gl.DEPTH_WRITEMASK) as boolean);
+      const mask = saved.get(gl.COLOR_WRITEMASK) as boolean[]; compositorColorMask(gl, mask[0], mask[1], mask[2], mask[3]); gl.depthMask(saved.get(gl.DEPTH_WRITEMASK) as boolean);
       const color = saved.get(gl.COLOR_CLEAR_VALUE) as Float32Array; gl.clearColor(color[0], color[1], color[2], color[3]); gl.clearDepth(saved.get(gl.DEPTH_CLEAR_VALUE) as number);
       gl.blendFuncSeparate(saved.get(gl.BLEND_SRC_RGB) as number, saved.get(gl.BLEND_DST_RGB) as number, saved.get(gl.BLEND_SRC_ALPHA) as number, saved.get(gl.BLEND_DST_ALPHA) as number);
       gl.blendEquationSeparate(saved.get(gl.BLEND_EQUATION_RGB) as number, saved.get(gl.BLEND_EQUATION_ALPHA) as number);

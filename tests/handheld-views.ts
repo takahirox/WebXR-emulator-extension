@@ -135,9 +135,29 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       gl.useProgram(null);
     };
     const replacement = gl.createTexture();
+    const indexed = gl.getExtension('OES_draw_buffers_indexed') as OES_draw_buffers_indexed | null;
+    t.indexed = !!indexed;
     t.writeProjection = (operation: string, empty: boolean) => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-      if (operation === 'triangle') {
+      if (operation === 'clear' || operation === 'clearBufferfv') {
+        // Leave a prior error unread during the valid same-color clear.
+        if (!empty) gl.enable(gl.TEXTURE_2D);
+        if (operation === 'clear') {
+          gl.clearColor(0, 1, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT | (empty ? 1 : 0));
+        } else gl.clearBufferfv(gl.COLOR, 0, empty ? [1] : [0, 1, 0, 1]);
+      } else if (operation === 'indexed clear') {
+        const destination = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, destination);
+        gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, t.image.colorTexture, 0);
+        gl.drawBuffers([gl.NONE, gl.COLOR_ATTACHMENT1]);
+        gl.colorMask(true, true, true, true);
+        indexed!.colorMaskiOES(empty ? 1 : 0, false, false, false, false);
+        gl.enable(gl.SCISSOR_TEST); gl.scissor(115, 700, 40, 40);
+        gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.deleteFramebuffer(destination);
+      } else if (operation === 'triangle') {
         gl.enable(gl.CULL_FACE);
         gl.cullFace(empty ? gl.FRONT_AND_BACK : gl.BACK);
         t.drawTriangle(0, 0);
@@ -498,6 +518,10 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   await key('v');
   assert.equal(await run('return t.ar.controls.view'), 'device');
   await mouse('move', await run('return t.point(0.5,0.5)')); await mouse('down');
+  await run(`await t.next();t.command({kind:'view',view:'device'});t.command({kind:'device-tool',tool:'touch'})`);
+  await mouse('up');
+  assert.deepEqual(await trace(), complete, 'unchanged view and tool preserve the active touch');
+  await mouse('down');
   await run('await t.next()'); await key('m'); await mouse('up');
   assert.deepEqual(await trace(), ['added', 'selectstart', 'selectend', 'removed']);
   await mouse('down'); await mouse('move', await run('return t.point(0.6,0.6)')); await mouse('up');
@@ -586,8 +610,11 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     await checkPick('device');
   };
   await checkCamera('opaque foreground projection', false);
+  const indexed = await run('return t.indexed');
   let marker = [0, 255, 0, 255];
   for (const [operation, x, depthNear, color, emptyError, writeError] of [
+    ['clear', 0.1, 0.2, [0, 255, 0, 255], 'INVALID_VALUE', 'INVALID_ENUM'],
+    ['clearBufferfv', 0.05, 0.25, [0, 255, 0, 255], 'INVALID_VALUE', 'INVALID_ENUM'],
     ['immutable resize', 0.04, 0.2, [0, 255, 0, 255], 'INVALID_OPERATION'],
     ['copyTexSubImage2D', 0.06, 0.25, [0, 255, 0, 255]],
     ['green upload', 0.08, 0.3, [0, 255, 0, 255], 'INVALID_VALUE', 'INVALID_ENUM'],
@@ -598,11 +625,13 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     ['clear after rejected attachment', 0.1, 0.15, [255, 0, 0, 255], 'INVALID_OPERATION'],
     ['triangle', 0.18, 0.2, [0, 255, 0, 255]],
     ['blit single pixel', 0.08, 0.25, [0, 255, 0, 255]],
+    ['indexed clear', 0.12, 0.2, [255, 0, 0, 255]],
     ['blitFramebuffer', 0.25, 0.3, [0, 0, 255, 255]],
     ['blit array', 0.15, 0.2, [255, 0, 0, 255]],
     // Repeat the scaled texture-layer blit with no change to the red pixels.
     ['blit array', 0.05, 0.25, [255, 0, 0, 255]],
   ] as const) {
+    if (operation === 'indexed clear' && !indexed) continue;
     await run(`t.freeze=true;await t.next();t.freeze=false;
       t.command({kind:'pose',target:'device',pose:{position:[${x},1.6,-0.2],quaternion:[0,0,0,1]}});
       t.s.updateRenderState({depthNear:${depthNear}});await t.next()`);
@@ -610,6 +639,11 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
       if (!empty) marker = [...color];
       const label = (empty ? 'empty ' : 'successful ') + operation;
       const pixel = await run(`t.s.requestAnimationFrame(()=>t.writeProjection('${operation}',${empty}));return (await t.pixels())[0]`);
+      if (operation === 'indexed clear') {
+        assert.deepEqual(await run(`const gl=t.gl;
+          const masks=[0,1].map(i=>gl.getIndexedParameter(gl.COLOR_WRITEMASK,i).some(Boolean));
+          gl.colorMask(true,true,true,true);return masks`), [empty, !empty], label + ' preserves application masks');
+      }
       const error = (empty ? emptyError : writeError) ?? 'NO_ERROR';
       assert.deepEqual(await run('return [t.gl.getError(),t.gl.getError()]'), [await run(`return t.gl.${error}`), 0], label);
       assert.deepEqual(pixel, marker, label + ' marker');
