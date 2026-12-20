@@ -174,14 +174,24 @@ function WebXRPolyfillInjection() {
           let pending = errors.get(gl);
           if (!pending)
               errors.set(gl, pending = new Set());
+          let failed = false;
           for (let i = 0; i < 32; i++) {
               const value = nativeGetError.call(gl);
               if (!value)
                   break;
               pending.add(value);
+              failed = true;
           }
           if (error !== undefined)
               pending.add(error);
+          return failed;
+      };
+      const onSuccess = (gl, commit) => {
+          queueError(gl);
+          return (returned) => {
+              if (!queueError(gl) && returned)
+                  commit();
+          };
       };
       prototype.getError = function () {
           const pending = errors.get(this);
@@ -297,15 +307,10 @@ function WebXRPolyfillInjection() {
                   target.dirty = true;
           }
           if (transfers) {
-              queueError(gl);
-              return (success = true) => {
-                  const error = nativeGetError.call(gl);
-                  if (error)
-                      queueError(gl, error);
-                  else if (success)
-                      for (const target of transfers)
-                          target.dirty = true;
-              };
+              return onSuccess(gl, () => {
+                  for (const target of transfers)
+                      target.dirty = true;
+              });
           }
           if (coverage) {
               gl.beginQuery(gl.ANY_SAMPLES_PASSED, coverage.query);
@@ -317,12 +322,12 @@ function WebXRPolyfillInjection() {
           if (!original)
               return;
           prototype[name] = function (...args) {
-              const error = privileged ? undefined : guard(this, args);
-              if (error !== undefined) {
-                  queueError(this, error);
+              const check = privileged ? undefined : guard(this, args);
+              if (typeof check === 'number') {
+                  queueError(this, check);
                   return fallback;
               }
-              const finish = !privileged && writes ? markDraw(this, name, args) : undefined;
+              const finish = !privileged && writes ? markDraw(this, name, args) : check;
               if (!finish)
                   return original.apply(this, args);
               let success = false;
@@ -348,13 +353,17 @@ function WebXRPolyfillInjection() {
                   const index = args[1] - gl.COLOR_ATTACHMENT0;
                   const target = name === 'framebufferTexture2D' && args[4] === 0 && ((_a = projections.get(gl)) === null || _a === void 0 ? void 0 : _a.get(args[3]));
                   let colors = targets.get(framebuffer);
-                  if (target) {
-                      if (!colors)
-                          targets.set(framebuffer, colors = new Map());
-                      colors.set(index, args[3]);
-                  }
-                  else
-                      colors === null || colors === void 0 ? void 0 : colors.delete(index);
+                  if (!target && !(colors === null || colors === void 0 ? void 0 : colors.has(index)))
+                      return;
+                  return onSuccess(gl, () => {
+                      if (target) {
+                          if (!colors)
+                              targets.set(framebuffer, colors = new Map());
+                          colors.set(index, args[3]);
+                      }
+                      else
+                          colors === null || colors === void 0 ? void 0 : colors.delete(index);
+                  });
               }
           }, name === 'getFramebufferAttachmentParameter' ? null : undefined);
       }
@@ -401,15 +410,27 @@ function WebXRPolyfillInjection() {
               const width = source ? (_c = (_b = (_a = source.videoWidth) !== null && _a !== void 0 ? _a : source.naturalWidth) !== null && _b !== void 0 ? _b : source.displayWidth) !== null && _c !== void 0 ? _c : source.width : args[index];
               const height = source ? (_f = (_e = (_d = source.videoHeight) !== null && _d !== void 0 ? _d : source.naturalHeight) !== null && _e !== void 0 ? _e : source.displayHeight) !== null && _f !== void 0 ? _f : source.height : args[index + 1];
               const level = name.includes('Image') ? args[1] : 0;
-              if (allocate) {
-                  let levels = storage.get(object);
-                  if (!levels)
-                      storage.set(object, levels = new Map());
-                  levels.set(level, { width, height });
+              const projection = level === 0 && width > 0 && height > 0 ? (_g = projections.get(gl)) === null || _g === void 0 ? void 0 : _g.get(object) : undefined;
+              if (!allocate && !projection)
+                  return;
+              if (projection && name === 'copyTexSubImage2D') {
+                  const size = readSize(gl);
+                  const x = args[4], y = args[5];
+                  if (!size || x >= size.width || y >= size.height || x + width <= 0 || y + height <= 0) {
+                      projection.beforeWrite();
+                      return;
+                  }
               }
-              const projection = (_g = projections.get(gl)) === null || _g === void 0 ? void 0 : _g.get(object);
-              if (projection && level === 0 && width > 0 && height > 0)
-                  projection.dirty = true;
+              return onSuccess(gl, () => {
+                  if (allocate) {
+                      let levels = storage.get(object);
+                      if (!levels)
+                          storage.set(object, levels = new Map());
+                      levels.set(level, { width, height });
+                  }
+                  if (projection)
+                      projection.dirty = true;
+              });
           });
       }
       wrap('blitFramebuffer', gl => unavailable(bound(gl)) || unavailable(bound(gl, true)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
@@ -441,7 +462,7 @@ function WebXRPolyfillInjection() {
                           return original.apply(extension, args);
                       }
                       finally {
-                          finish === null || finish === void 0 ? void 0 : finish();
+                          finish === null || finish === void 0 ? void 0 : finish(true);
                       }
                   };
               }
