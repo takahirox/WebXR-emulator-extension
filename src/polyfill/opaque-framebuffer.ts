@@ -160,16 +160,27 @@ export function compositorOperation<T>(action: () => T): T {
 }
 export function ownFramebuffer(framebuffer: WebGLFramebuffer, owner: OpaqueFramebuffer) { owners.set(framebuffer, owner); }
 
+// Walk destination pixel centers in increasing source order, including flips.
+// The first center at or above zero must still lie inside both clipped ranges.
+function samplesSource(src0: number, src1: number, dst0: number, dst1: number,
+                       low: number, high: number, size: number) {
+  const scale = (src1 - src0) / (dst1 - dst0);
+  const first = src0 + ((scale > 0 ? low + 0.5 : high - 0.5) - dst0) * scale;
+  const step = Math.abs(scale);
+  const skip = Math.max(0, Math.ceil(-first / step));
+  return skip < high - low && first + skip * step < size;
+}
+
 export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingContext | typeof WebGL2RenderingContext) {
   const prototype = Context.prototype as unknown as Record<string, (...args: any[]) => any>;
   const nativeGetError = prototype.getError;
   const nativeGetParameter = prototype.getParameter;
-  const queueError = (gl: GL, error: number) => {
+  const queueError = (gl: GL, error?: number) => {
     let pending = errors.get(gl);
     if (!pending) errors.set(gl, pending = new Set());
     // Preserve existing native error flags, including errors preceding this call.
     for (let i = 0; i < 32; i++) { const value = nativeGetError.call(gl); if (!value) break; pending.add(value); }
-    pending.add(error);
+    if (error !== undefined) pending.add(error);
   };
   prototype.getError = function(this: GL) {
     const pending = errors.get(this);
@@ -179,6 +190,24 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
   const binding = (gl: GL, read = false) => nativeGetParameter.call(gl, read && gl instanceof WebGL2RenderingContext ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING);
   const bound = (gl: GL, read = false) => owners.get(binding(gl, read));
   const targetRead = (gl: GL, target: number) => gl instanceof WebGL2RenderingContext && target === gl.READ_FRAMEBUFFER;
+  // WebGL2 exposes the read attachment and mip level but no texture size
+  // query. Remember allocations even when the source predates the XR session.
+  const storage = new WeakMap<WebGLTexture | WebGLRenderbuffer, Map<number, Size>>();
+  const readSize = (gl: WebGL2RenderingContext): Size | undefined => {
+    const framebuffer = binding(gl, true);
+    if (!framebuffer) return {width: gl.drawingBufferWidth, height: gl.drawingBufferHeight};
+    const owner = owners.get(framebuffer);
+    if (owner) return owner;
+    const attachment = nativeGetParameter.call(gl, gl.READ_BUFFER);
+    if (attachment === gl.NONE) return;
+    const parameter = (key: number) => gl.getFramebufferAttachmentParameter(gl.READ_FRAMEBUFFER, attachment, key);
+    const object = parameter(gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+    const levels = storage.get(object);
+    if (!levels) return;
+    const level = object instanceof WebGLTexture ? parameter(gl.FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL) : 0;
+    const base = levels.get(0);
+    return levels.get(level) ?? (base && {width: Math.max(1, base.width >> level), height: Math.max(1, base.height >> level)});
+  };
   const markDraw = (gl: GL, name: string, args: any[]) => {
     const framebuffer = binding(gl);
     const owner = owners.get(framebuffer);
@@ -188,6 +217,8 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     if (name === 'clear' && !(args[0] & gl.COLOR_BUFFER_BIT)) return;
     const blit = name === 'blitFramebuffer';
     if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3])) return;
+    const source = blit ? readSize(gl) : undefined;
+    let transfers: ColorWrites[] | undefined;
     const draw = name.startsWith('draw') || name.startsWith('multiDraw');
     const triangles = draw &&
       (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
@@ -199,7 +230,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     let coverage: Coverage | undefined;
     for (const [index, texture] of colors) {
       const target = projections.get(gl)?.get(texture);
-      if (!target || target.dirty || (blit && target.pending)) continue;
+      if (!target || target.dirty) continue;
       if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
           nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK) return;
       if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
@@ -224,6 +255,11 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         bottom = Math.max(bottom, y); top = Math.min(top, y + height);
       }
       if (left >= right || bottom >= top) continue;
+      if (source && samplesSource(args[0], args[2], args[4], args[6], left, right, source.width) &&
+          samplesSource(args[1], args[3], args[5], args[7], bottom, top, source.height)) {
+        (transfers ??= []).push(target);
+        continue;
+      }
       // Never nest an occlusion query inside one owned by the application.
       if (draw && !coverage && !gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) &&
           !gl.getQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, gl.CURRENT_QUERY)) {
@@ -232,6 +268,16 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
       }
       if (draw || blit) target.beforeWrite(coverage);
       else target.dirty = true;
+    }
+    if (transfers) {
+      // A covered blit submits even identical colors, unless WebGL rejects
+      // the transfer. Preserve earlier errors for the application's getError.
+      queueError(gl);
+      return (success = true) => {
+        const error = nativeGetError.call(gl);
+        if (error) queueError(gl, error);
+        else if (success) for (const target of transfers) target.dirty = true;
+      };
     }
     if (coverage) {
       gl.beginQuery(gl.ANY_SAMPLES_PASSED, coverage.query);
@@ -244,7 +290,13 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
       const error = privileged ? undefined : guard(this, args);
       if (error !== undefined) { queueError(this, error); return fallback; }
       const finish = !privileged && writes ? markDraw(this, name, args) : undefined;
-      try { return original.apply(this, args); } finally { finish?.(); }
+      if (!finish) return original.apply(this, args);
+      let success = false;
+      try {
+        const result = original.apply(this, args);
+        success = true;
+        return result;
+      } finally { finish(success); }
     };
   };
   for (const name of ['framebufferTexture2D', 'framebufferRenderbuffer', 'framebufferTextureLayer', 'getFramebufferAttachmentParameter']) {
@@ -274,21 +326,41 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
   for (const name of ['clear', 'drawArrays', 'drawElements', 'drawRangeElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clearBufferfv', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfi']) {
     wrap(name, gl => unavailable(bound(gl)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
   }
-  for (const name of ['readPixels', 'copyTexImage2D', 'copyTexSubImage2D', 'copyTexSubImage3D', 'texImage2D', 'texSubImage2D']) {
+  for (const name of ['readPixels', 'copyTexSubImage3D']) {
+    wrap(name, gl => unavailable(bound(gl, true)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined);
+  }
+  // Index of the width argument for each allocation or texture update.
+  for (const [name, index] of [
+    ['renderbufferStorage', 2], ['renderbufferStorageMultisample', 3], ['texStorage2D', 3], ['texStorage3D', 3],
+    ['texImage2D', 3], ['texImage3D', 3], ['copyTexImage2D', 5], ['texSubImage2D', 4], ['copyTexSubImage2D', 6],
+  ] as const) {
+    const allocate = !name.includes('SubImage');
     wrap(name, (gl, args) => {
-      if (!name.startsWith('tex') && unavailable(bound(gl, true))) return gl.INVALID_FRAMEBUFFER_OPERATION;
-      if (projections.has(gl) && name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0 && gl instanceof WebGL2RenderingContext) {
-        const texture = nativeGetParameter.call(gl, gl.TEXTURE_BINDING_2D);
-        if (!texture) return;
-        // The short TexImageSource overloads have no explicit width/height.
-        const source = name === 'texImage2D' && args.length === 6 ? args[5] :
-          name === 'texSubImage2D' && args.length === 7 ? args[6] : undefined;
-        const index = name === 'texImage2D' ? 3 : name === 'texSubImage2D' ? 4 : name === 'copyTexImage2D' ? 5 : 6;
-        const width = source ? source.videoWidth ?? source.naturalWidth ?? source.displayWidth ?? source.width : args[index];
-        const height = source ? source.videoHeight ?? source.naturalHeight ?? source.displayHeight ?? source.height : args[index + 1];
-        const target = projections.get(gl)?.get(texture);
-        if (target && width > 0 && height > 0) target.dirty = true;
+      if (name.startsWith('copy') && unavailable(bound(gl, true))) return gl.INVALID_FRAMEBUFFER_OPERATION;
+      if (!(gl instanceof WebGL2RenderingContext) || (!allocate && !projections.has(gl))) return;
+      const target = args[0];
+      const key = target === gl.RENDERBUFFER ? gl.RENDERBUFFER_BINDING :
+        target === gl.TEXTURE_2D ? gl.TEXTURE_BINDING_2D :
+        target === gl.TEXTURE_2D_ARRAY ? gl.TEXTURE_BINDING_2D_ARRAY :
+        target === gl.TEXTURE_3D ? gl.TEXTURE_BINDING_3D :
+        target === gl.TEXTURE_CUBE_MAP || (target >= gl.TEXTURE_CUBE_MAP_POSITIVE_X && target <= gl.TEXTURE_CUBE_MAP_NEGATIVE_Z)
+          ? gl.TEXTURE_BINDING_CUBE_MAP : undefined;
+      if (!key) return;
+      const object = nativeGetParameter.call(gl, key);
+      if (!object) return;
+      // The short TexImageSource overloads have no explicit width/height.
+      const source = name === 'texImage2D' && args.length === 6 ? args[5] :
+        name === 'texSubImage2D' && args.length === 7 ? args[6] : undefined;
+      const width = source ? source.videoWidth ?? source.naturalWidth ?? source.displayWidth ?? source.width : args[index];
+      const height = source ? source.videoHeight ?? source.naturalHeight ?? source.displayHeight ?? source.height : args[index + 1];
+      const level = name.includes('Image') ? args[1] : 0;
+      if (allocate) {
+        let levels = storage.get(object);
+        if (!levels) storage.set(object, levels = new Map());
+        levels.set(level, {width, height});
       }
+      const projection = projections.get(gl)?.get(object);
+      if (projection && level === 0 && width > 0 && height > 0) projection.dirty = true;
     });
   }
   wrap('blitFramebuffer', gl => unavailable(bound(gl)) || unavailable(bound(gl, true)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);

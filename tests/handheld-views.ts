@@ -38,6 +38,14 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
     {requiredFeatures: ['hit-test', 'local-floor', 'anchors', ...(projection ? ['layers'] : [])]});
   const ar = s._device.arScene, renderer = ar.renderer, canvas = renderer.domElement;
   const context = renderer.getContext();
+  // An app can stop public event delivery before the binding even exists.
+  const ended = new Promise<void>(resolve => s.addEventListener('end', (event: Event) => {
+    if (projection) event.stopImmediatePropagation();
+    t.ends++;
+    HTMLCanvasElement.prototype.getContext = original;
+    w.__THREE_DEVTOOLS__.removeEventListener('observe', observe);
+    resolve();
+  }));
   const binding = projection && new w.XRWebGLBinding(s, gl);
   const hidden = binding && binding.createProjectionLayer({scaleFactor: 0.5, clearOnAccess: false});
   const layer = binding ? binding.createProjectionLayer({scaleFactor: 0.5, clearOnAccess: false}) :
@@ -57,7 +65,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
     const k = Math.min(r.width / 540, r.height / 960);
     return {x: r.left + r.width / 2 + (u - 0.5) * 540 * k, y: r.top + r.height / 2 + (v - 0.5) * 960 * k};
   };
-  const t: any = w.viewTest = {command, point, s, ar, canvas, app, gl, root, input, checkbox, scroll, trace,
+  const t: any = w.viewTest = {command, point, s, ar, canvas, app, gl, root, input, checkbox, scroll, trace, ended,
     frames: 0, ends: 0, changes: 0, disposed: 0, draw: true, pattern: false, identity: true,
     next: () => new Promise(resolve => s.requestAnimationFrame(() => resolve(true))),
     stable: () => (binding ? s.renderState.layers[0] === hidden && s.renderState.layers[1] === layer : s.renderState.baseLayer === layer) &&
@@ -82,11 +90,6 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
   ar.screen.geometry.addEventListener('dispose', () => t.released.push('screen'));
   const dispose = renderer.dispose;
   renderer.dispose = function() { t.disposed++; return dispose.call(this); };
-  s.addEventListener('end', () => {
-    t.ends++;
-    HTMLCanvasElement.prototype.getContext = original;
-    w.__THREE_DEVTOOLS__.removeEventListener('observe', observe);
-  });
   const render = renderer.render;
   renderer.render = function(...args: any[]) {
     const result = Reflect.apply(render, this, args);
@@ -138,6 +141,18 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.cullFace(empty ? gl.FRONT_AND_BACK : gl.BACK);
         t.drawTriangle(0, 0);
         gl.disable(gl.CULL_FACE);
+      } else if (operation === 'resolve') {
+        const read = gl.createFramebuffer(), color = gl.createRenderbuffer();
+        const width = layer.textureWidth, height = layer.textureHeight;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, read);
+        gl.bindRenderbuffer(gl.RENDERBUFFER, color);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, 4, gl.RGBA8, width, height);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
+        gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer);
+        const x = empty ? width : 0;
+        gl.blitFramebuffer(x, 0, x + width, height, x, 0, x + width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        gl.deleteFramebuffer(read); gl.deleteRenderbuffer(color);
       } else if (operation.startsWith('blit')) {
         const read = gl.createFramebuffer(), texture = gl.createTexture();
         const array = operation === 'blit array';
@@ -185,7 +200,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       }
       gl.bindTexture(gl.TEXTURE_2D, null);
     };
-    s.addEventListener('end', () => gl.deleteProgram(program));
+    ended.then(() => gl.deleteProgram(program));
   }
   const frame = (_: number, f: any) => {
     t.frames++;
@@ -216,6 +231,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       // Access alone preserves the previous color image with clearOnAccess disabled.
       const image = binding.getViewSubImage(layer, pose.views[0]);
       if (!framebuffer) {
+        t.image = image;
         framebuffer = gl.createFramebuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
         // Retain a first projection at the initial pose underneath the visible one.
@@ -537,12 +553,16 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   await checkCamera('opaque foreground projection', false);
   let marker = [0, 255, 0, 255];
   for (const [operation, x, depthNear, color] of [
+    // Resolve the same full green image at a new pose and projection.
+    ['resolve', 0.15, 0.2, [0, 255, 0, 255]],
     ['texSubImage2D', 0.18, 0.25, [255, 0, 0, 255]],
     ['blit scissored', -0.02, 0.3, [0, 0, 255, 255]],
     ['triangle', 0.18, 0.2, [0, 255, 0, 255]],
     ['blit single pixel', 0.08, 0.25, [0, 255, 0, 255]],
     ['blitFramebuffer', 0.25, 0.3, [0, 0, 255, 255]],
     ['blit array', 0.15, 0.2, [255, 0, 0, 255]],
+    // Repeat the scaled texture-layer blit with no change to the red pixels.
+    ['blit array', 0.05, 0.25, [255, 0, 0, 255]],
   ] as const) {
     await run(`t.freeze=true;await t.next();t.freeze=false;
       t.command({kind:'pose',target:'device',pose:{position:[${x},1.6,-0.2],quaternion:[0,0,0,1]}});
@@ -558,7 +578,7 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
       }
       if (!empty) await run('t.frozenViewer=t.frozenProjection=null');
       await checkCamera(label, empty);
-      if (operation === 'blit single pixel' || operation === 'blit array') await checkPick('scene');
+      if (operation === 'resolve' || operation === 'blit single pixel' || operation === 'blit array') await checkPick('scene');
     }
     await view('device');
   }
@@ -574,10 +594,18 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     t.s.requestAnimationFrame(()=>t.drawTriangle(0,0));await t.next()`);
   await checkCamera('visible foreground after transparent clear', false);
   assert.equal(await run('return t.gl.getError()'), 0, 'blended foreground');
-  assert(await run(`return new Promise(resolve => {
-    t.s.addEventListener('end', () => resolve(!t.canvas.isConnected && !t.gl.isContextLost() && t.disposed===1));
+  assert(await run(`const gl=t.gl, layers=t.s.renderState.layers;
+    if (!gl.isTexture(t.image.colorTexture) || !gl.isTexture(t.image.depthStencilTexture)) return false;
     t.ar.renderer.getContext().getExtension('WEBGL_lose_context').loseContext();
-  })`));
+    await t.ended;
+    return t.ends===1 && !t.canvas.isConnected && !gl.isContextLost() && t.disposed===1 &&
+      layers.every(layer=>layer._destroyed) && !gl.isTexture(t.image.colorTexture) && !gl.isTexture(t.image.depthStencilTexture)`),
+    'stopping end propagation cannot retain composition layers or their textures');
+  assert.deepEqual(await run(`const gl=t.gl, pixel=new Uint8Array(4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    gl.clearColor(1,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+    return [...pixel,gl.getError()]`), [255,0,0,255,0], 'app context still renders after shutdown');
 
   await start('projected');
   await view('device');

@@ -16,7 +16,7 @@ import {convertHitTestOptions, convertTransientHitTestOptions, hitTestAllocation
 import {SourceGamepad, controllerName, type DeviceInput, type InputStep} from '../device-adapter';
 import type {XRSpace, XRReferenceSpace, XRBoundedReferenceSpace, XRRigidTransform, XRPose, XRViewerPose, XRView} from './geometry';
 import {HALL_PLAY_AREA} from '../virtual-play-area';
-import type {XRCompositionLayer, XRProjectionLayer, XRWebGLLayer} from './layers';
+import type {XRCompositionLayer, XRProjectionLayer, XRWebGLBinding, XRWebGLLayer} from './layers';
 import type {XRAnchor, XRAnchorSet, XRHand, XRJointSpace, XRJointPose, XRLightProbe, XRLightEstimate, XRCPUDepthInformation} from './sensing';
 import {interfaceValue, interfaceSequence, float32Output} from './bulk-input';
 import {interfaceBrands, brandHost, initializeHandBackend} from './interface-brand';
@@ -219,6 +219,7 @@ class XRSession extends SessionBase {
   private currentCallbacks: Map<number, Callback> | null = null;
   private animationFrame: XRFrame | null = null;
   readonly _webglLayers = new Set<XRWebGLLayer>();
+  readonly _webglBindings = new Set<XRWebGLBinding>();
   _inAnimationCallback = false;
   private pendingRenderState: XRRenderState | null = null;
   private presentation: XRWebGLLayer | null = null;
@@ -447,6 +448,8 @@ class XRSession extends SessionBase {
     this.overlay?.dispose(); this.overlay = null;
     this.endedValue = true;
     for (const cancel of this.pendingReferenceRequests) cancel();
+    for (const binding of this._webglBindings) binding._dispose();
+    this._webglBindings.clear();
     for (const layer of this._webglLayers) layer._dispose();
     this._device.cancelAnimationFrame(this.frameHandle);
     this._device.removeEventListener('@@webxr-polyfill/vr-present-end', this.endListener);
