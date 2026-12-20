@@ -99,6 +99,13 @@ function WebXRPolyfillInjection() {
                   bottom = Math.max(bottom, Math.min(args[5], args[7]));
                   top = Math.min(top, Math.max(args[5], args[7]));
               }
+              else if (!name.startsWith('clear')) {
+                  const [x, y, width, height] = nativeGetParameter.call(gl, gl.VIEWPORT);
+                  left = Math.max(left, x);
+                  right = Math.min(right, x + width);
+                  bottom = Math.max(bottom, y);
+                  top = Math.min(top, y + height);
+              }
               if (nativeGetParameter.call(gl, gl.SCISSOR_TEST)) {
                   const [x, y, width, height] = nativeGetParameter.call(gl, gl.SCISSOR_BOX);
                   left = Math.max(left, x);
@@ -2646,7 +2653,8 @@ function WebXRPolyfillInjection() {
                       image.view = { world, projection: projectionData(pose.views[0]) };
                       image.writes.dirty = false;
                   }
-                  submitted !== null && submitted !== void 0 ? submitted : (submitted = image.view);
+                  if (layer.opacity > 0)
+                      submitted !== null && submitted !== void 0 ? submitted : (submitted = image.view);
               }
           webglStorage.get(this._presentation).dirty = true;
           this.preserve(() => {

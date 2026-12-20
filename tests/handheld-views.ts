@@ -39,6 +39,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
   const ar = s._device.arScene, renderer = ar.renderer, canvas = renderer.domElement;
   const context = renderer.getContext();
   const binding = projection && new w.XRWebGLBinding(s, gl);
+  const hidden = binding && binding.createProjectionLayer({scaleFactor: 0.5, clearOnAccess: false});
   const layer = binding ? binding.createProjectionLayer({scaleFactor: 0.5, clearOnAccess: false}) :
     new w.XRWebGLLayer(s, gl, {framebufferScaleFactor: 0.5, antialias: false});
   let framebuffer: WebGLFramebuffer | null = null;
@@ -59,7 +60,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
   const t: any = w.viewTest = {command, point, s, ar, canvas, app, gl, root, input, checkbox, scroll, trace,
     frames: 0, ends: 0, changes: 0, disposed: 0, draw: true, pattern: false, identity: true,
     next: () => new Promise(resolve => s.requestAnimationFrame(() => resolve(true))),
-    stable: () => (binding ? s.renderState.layers[0] : s.renderState.baseLayer) === layer &&
+    stable: () => (binding ? s.renderState.layers[0] === hidden && s.renderState.layers[1] === layer : s.renderState.baseLayer === layer) &&
       s.interactionMode === 'screen-space' && s._device.arScene === ar &&
       ar.renderer === renderer && contexts.size === 1 && contexts.has(context) && renderers.size === 1 && renderers.has(renderer) &&
       canvas.isConnected && app.parentNode === document.body && app.width === 127 && app.height === 73 && !t.ends};
@@ -104,6 +105,28 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
     return result;
   };
   t.pixels = () => new Promise(resolve => { t.read = resolve; });
+  if (binding) {
+    const program = gl.createProgram()!;
+    const attach = (type: number, source: string) => {
+      const shader = gl.createShader(type)!;
+      gl.shaderSource(shader, '#version 300 es\n' + source);
+      gl.compileShader(shader); gl.attachShader(program, shader); gl.deleteShader(shader);
+    };
+    attach(gl.VERTEX_SHADER, `void main() {
+      gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0, 1);
+    }`);
+    attach(gl.FRAGMENT_SHADER, 'precision mediump float; out vec4 color; void main() { color = vec4(0, 1, 0, 1); }');
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program)!);
+    t.drawTriangle = (x: number, y: number) => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      gl.useProgram(program);
+      gl.viewport(x, y, layer.textureWidth, layer.textureHeight);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.useProgram(null);
+    };
+    s.addEventListener('end', () => gl.deleteProgram(program));
+  }
   const frame = (_: number, f: any) => {
     t.frames++;
     const pose = f.getViewerPose(local);
@@ -135,6 +158,13 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       if (!framebuffer) {
         framebuffer = gl.createFramebuffer();
         gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        // Retain a first projection at the initial pose underneath the visible one.
+        const first = binding.getViewSubImage(hidden, pose.views[0]);
+        t.hiddenPose = t.pose;
+        t.hiddenProjection = t.projection;
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, first.colorTexture, 0);
+        gl.clearColor(1, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        hidden.opacity = 0;
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image.colorTexture, 0);
       } else if (!t.draw) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
@@ -147,6 +177,8 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.scissor(image.colorTextureWidth, 0, 1, 1);
         gl.clearBufferfv(gl.COLOR, 0, [1, 0, 1, 1]);
         gl.disable(gl.SCISSOR_TEST);
+        t.drawTriangle(image.colorTextureWidth, 0);
+        t.drawTriangle(0, -image.colorTextureHeight);
       }
     }
     if (t.draw) {
@@ -181,7 +213,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
     }
     s.requestAnimationFrame(frame);
   };
-  s.updateRenderState(binding ? {layers: [layer, quad]} : {baseLayer: layer});
+  s.updateRenderState(binding ? {layers: [hidden, layer, quad]} : {baseLayer: layer});
   s.requestAnimationFrame(frame);
   const deadline = Date.now() + 15000;
   do {
@@ -277,7 +309,15 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   await run("t.command({kind:'reset',target:'observer'})");
   await checkPick('scene');
   const checkFrozenImage = async (quad = false) => {
+    if (quad) await run(`t.command({kind:'pose',target:'device',pose:{position:[0.05,1.6,-0.2],quaternion:[0,0,0,1]}});
+      t.s.updateRenderState({depthNear:0.15});
+      await t.next()`);
     const frozen = await run('t.pattern=t.freeze=true;await t.next();return t.pose');
+    if (quad) {
+      assert.notDeepEqual(frozen, await run('return t.hiddenPose'), 'the two projections retain distinct poses');
+      assert(await run('return t.frozenProjection[14]!==t.hiddenProjection[14]'), 'the two projections retain distinct depths');
+    }
+    assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), frozen, 'camera follows the visible projection');
     await run(`t.command({kind:'pose',target:'device',pose:{position:[0.1,1.6,-0.2],quaternion:[0,0,0,1]}});
       t.s.updateRenderState({depthNear:0.2})`);
     for (const name of ['scene', 'device']) {
@@ -288,7 +328,13 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
         t.projection[14]!==t.frozenProjection[14] &&
         t.frozenProjection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])`));
     }
-    await run('t.draw=true;t.frozenViewer=t.frozenProjection=null;await t.next()');
+    if (quad) {
+      assert.deepEqual(await run('return (await t.pixels())[0]'), [255, 0, 0, 255], 'clipped draws preserve the red marker');
+      assert.equal(await run('return t.gl.getError()'), 0, 'clipped draws are valid');
+      assert.deepEqual(await run(`t.frozenViewer=t.frozenProjection=null;
+        t.s.requestAnimationFrame(() => t.drawTriangle(1,0));
+        return (await t.pixels())[0]`), [0, 255, 0, 255], 'a partially overlapping viewport replaces the red marker');
+    } else await run('t.draw=true;t.frozenViewer=t.frozenProjection=null;await t.next()');
     assert(await run(`return t.pose.every((v,i)=>v===t.ar.tabletCamera.matrix.elements[i]) &&
       t.projection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])`), 'drawing again updates the submission');
     if (quad) await checkPick('device');
