@@ -1,7 +1,15 @@
+import type {mat4} from 'gl-matrix';
+
 type GL = WebGLRenderingContext | WebGL2RenderingContext;
 type Size = {width: number; height: number};
+export type SubmittedView = {world: mat4; projection: mat4};
 export interface OpaqueFramebuffer extends Size { active: boolean; alive: boolean; dirty: boolean }
 const owners = new WeakMap<WebGLFramebuffer, OpaqueFramebuffer>();
+
+// A single draw may target several projection attachments. Keep its query
+// until every attachment has consumed or superseded the result.
+type Coverage = {query: WebGLQuery; users: number};
+
 // Projection textures are written through ordinary app framebuffers. Track the
 // attachment without giving those framebuffers opaque XR access restrictions.
 class ColorWrites {
@@ -12,9 +20,25 @@ class ColorWrites {
   private cached = false;
   private visible?: boolean;
   private framebuffer: WebGLFramebuffer | null = null;
+  private draws: Coverage[] = [];
+  private deferred: {view: SubmittedView; draws: Coverage[]}[] = [];
   constructor(private gl: WebGL2RenderingContext, private texture: WebGLTexture,
               readonly width: number, readonly height: number) {}
-  dispose() { this.gl.deleteFramebuffer(this.framebuffer); }
+  private release(draws: Coverage[]) {
+    for (const draw of draws) if (!--draw.users) this.gl.deleteQuery(draw.query);
+    draws.length = 0;
+  }
+
+  private discardQueries() {
+    this.release(this.draws);
+    for (const frame of this.deferred) this.release(frame.draws);
+    this.deferred.length = 0;
+  }
+
+  dispose() {
+    this.discardQueries();
+    this.gl.deleteFramebuffer(this.framebuffer);
+  }
 
   // Read the projection itself, independently of the app's read attachment,
   // pixel pack buffer and row layout. Keep the app's framebuffer untouched.
@@ -53,9 +77,13 @@ class ColorWrites {
 
   // A draw can produce no fragments, and even overlapping blit rectangles
   // can miss every source sample. Compare once per batch of uncertain writes.
-  beforeWrite() {
-    this.snapshot();
+  beforeWrite(draw?: Coverage) {
+    if (!this.pending) this.snapshot();
     this.pending = true;
+    if (draw) {
+      draw.users++;
+      this.draws.push(draw);
+    }
   }
 
   // With premultiplied source-over blending only transparent black leaves
@@ -64,7 +92,7 @@ class ColorWrites {
     return this.visible ??= this.snapshot().some(pixel => pixel !== 0);
   }
 
-  consume() {
+  private pixelsChanged() {
     const {dirty, pending} = this;
     this.dirty = this.pending = false;
     if (dirty) {
@@ -83,6 +111,30 @@ class ColorWrites {
       return true;
     }
     return false;
+  }
+
+  consume(view: SubmittedView) {
+    if (this.pixelsChanged()) {
+      this.discardQueries();
+      return view;
+    }
+    // Identical colors can still be a new image. WebGL only exposes sample
+    // results after returning to the event loop, so retain the draw's view
+    // and resolve batches in submission order on subsequent compositions.
+    const gl = this.gl;
+    let submitted: SubmittedView | undefined;
+    while (this.deferred.length) {
+      const frame = this.deferred[0];
+      if (!frame.draws.every(({query}) => gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE))) break;
+      if (frame.draws.some(({query}) => gl.getQueryParameter(query, gl.QUERY_RESULT))) submitted = frame.view;
+      this.release(frame.draws);
+      this.deferred.shift();
+    }
+    if (this.draws.length) {
+      this.deferred.push({view, draws: this.draws});
+      this.draws = [];
+    }
+    return submitted;
   }
 }
 const projections = new WeakMap<GL, Map<WebGLTexture, ColorWrites>>();
@@ -144,9 +196,10 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
       const count = arrays ? args[2] : name === 'drawRangeElements' ? args[3] : args[1];
       if (count === 0 || (name.includes('Instanced') && args[arrays ? 3 : 4] === 0)) return;
     }
+    let coverage: Coverage | undefined;
     for (const [index, texture] of colors) {
       const target = projections.get(gl)?.get(texture);
-      if (!target || target.dirty || ((draw || blit) && target.pending)) continue;
+      if (!target || target.dirty || (blit && target.pending)) continue;
       if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
           nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK) return;
       if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
@@ -171,8 +224,18 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         bottom = Math.max(bottom, y); top = Math.min(top, y + height);
       }
       if (left >= right || bottom >= top) continue;
-      if (draw || blit) target.beforeWrite();
+      // Never nest an occlusion query inside one owned by the application.
+      if (draw && !coverage && !gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) &&
+          !gl.getQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, gl.CURRENT_QUERY)) {
+        const query = gl.createQuery();
+        if (query) coverage = {query, users: 0};
+      }
+      if (draw || blit) target.beforeWrite(coverage);
       else target.dirty = true;
+    }
+    if (coverage) {
+      gl.beginQuery(gl.ANY_SAMPLES_PASSED, coverage.query);
+      return () => gl.endQuery(gl.ANY_SAMPLES_PASSED);
     }
   };
   const wrap = (name: string, guard: (gl: GL, args: any[]) => number | undefined, fallback?: unknown, writes = false) => {
@@ -180,8 +243,8 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     prototype[name] = function(this: GL, ...args: any[]) {
       const error = privileged ? undefined : guard(this, args);
       if (error !== undefined) { queueError(this, error); return fallback; }
-      if (!privileged && writes) markDraw(this, name, args);
-      return original.apply(this, args);
+      const finish = !privileged && writes ? markDraw(this, name, args) : undefined;
+      try { return original.apply(this, args); } finally { finish?.(); }
     };
   };
   for (const name of ['framebufferTexture2D', 'framebufferRenderbuffer', 'framebufferTextureLayer', 'getFramebufferAttachmentParameter']) {
@@ -243,8 +306,8 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         extension[key] = function(...args: any[]) {
           if (!privileged && attachment && bound(gl, targetRead(gl, args[0]))) { queueError(gl, gl.INVALID_OPERATION); return; }
           if (!privileged && !attachment && unavailable(bound(gl))) { queueError(gl, gl.INVALID_FRAMEBUFFER_OPERATION); return; }
-          if (!privileged && !attachment) markDraw(gl, key, args);
-          return original.apply(extension, args);
+          const finish = !privileged && !attachment ? markDraw(gl, key, args) : undefined;
+          try { return original.apply(extension, args); } finally { finish?.(); }
         };
       }
     }

@@ -513,6 +513,20 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   assert(await run('return t.s.inputSources.length===0 && t.ar.controls.deviceTool==="touch"'));
   await run("t.command({kind:'scene-tool',tool:'disabled'})");
   await checkFrozenImage(true);
+  // Fill the entire projection, including the column missed by the partial
+  // viewport. Then move back under the world-locked blue quad and draw the
+  // same green pixels again without clearing or reacquiring the texture.
+  await run('t.s.requestAnimationFrame(()=>t.drawTriangle(0,0));await t.next()');
+  assert.deepEqual(await run('return (await t.pixels())[5]'), [0, 255, 0, 255]);
+  await run(`t.command({kind:'pose',target:'device',pose:{position:[-0.15,1.6,-0.2],quaternion:[0,0,0,1]}});
+    t.s.updateRenderState({depthNear:0.15});
+    t.s.requestAnimationFrame(()=>t.drawTriangle(0,0));
+    await t.next();
+    for (let i=0;i<10 && t.ar.tabletCamera.matrix.elements[12]!==t.pose[12];i++) await t.next()`);
+  assert.equal(await run('return t.gl.getError()'), 0, 'identical redraw is valid');
+  assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), await run('return t.pose'), 'identical redraw updates camera');
+  assert.deepEqual(await run('return t.ar.tabletCamera.projectionMatrix.elements'), await run('return t.projection'), 'identical redraw updates projection');
+  for (const mode of ['scene', 'device']) await checkPick(mode, [0, 0, 255, 255]);
   await run(`const [back,front,quad]=t.s.renderState.layers;
     back.opacity=1;front.blendTextureSourceAlpha=false;quad.opacity=0;await t.next()`);
   const checkCamera = async (label: string, retained: boolean) => {

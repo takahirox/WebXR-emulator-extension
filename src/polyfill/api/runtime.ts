@@ -425,11 +425,15 @@ class XRSession extends SessionBase {
     return state.baseLayer ?? state.layers?.[0]?._binding._presentation ?? null;
   }
   _onLayerLost(layer: XRWebGLLayer) {
-    if (this._mode !== 'immersive-ar' || this.presentationFor(this.pendingRenderState ?? this.renderState) !== layer) return;
-    // Let all loss listeners submit a replacement. A hidden tab may restore
-    // the context before another frame, but the disposed layer stays invalid.
+    if (this._mode !== 'immersive-ar' || (this.presentation !== layer &&
+        this.presentationFor(this.pendingRenderState ?? this.renderState) !== layer)) return;
+    // Loss listeners can run on either side of the layer's own listener.
+    // Only a live replacement can continue presenting, even in a hidden tab
+    // where the next frame may never run or the lost context may recover.
     setTimeout(() => {
-      if (!this.ended && this.presentationFor(this.pendingRenderState ?? this.renderState) === layer) void this.end();
+      if (this.ended) return;
+      const next = this.presentationFor(this.pendingRenderState ?? this.renderState);
+      if (!next || !this._webglLayers.has(next) || next.context.isContextLost()) void this.end();
     }, 0);
   }
   requestAnimationFrame(callback: Callback) { if (typeof callback !== 'function') throw new TypeError('Expected callback.'); if (this.ended) return 0; const id = ++this.nextCallback; this.callbacks.set(id, callback); return id; }
