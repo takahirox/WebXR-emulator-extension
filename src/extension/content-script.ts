@@ -1,7 +1,7 @@
 import ConfigurationManager from '../ConfigurationManager';
 import type { ExtensionMessage, RuntimeMessage } from '../types/contracts';
-import { dispatchCustomEvent, isDeviceMessage, isPanelMessage } from '../types/contracts';
-import {advances, bridgeId, isIndex, readCommand, readPose, readState, type SessionProjection} from '../types/session-bridge';
+import { dispatchCustomEvent, isPanelMessage } from '../types/contracts';
+import {advances, bridgeId, isIndex, readCommand, readHaptic, readPose, readState, type SessionProjection} from '../types/session-bridge';
 import { fromBackground, sendRuntimeMessage } from './messaging';
 const postMessage = (message: ExtensionMessage) => sendRuntimeMessage({source: 'content', message});
 
@@ -114,13 +114,8 @@ window.addEventListener('pageshow', event => {
 });
 
 window.addEventListener('device-haptics', event => {
-  const detail = event.detail;
-  if (!isDeviceMessage({...detail, action: 'device-haptics'})) return;
-  // Copy only allowlisted primitive fields. Page data never selects tab/frame.
-  postMessage({action: 'device-haptics', objectName: detail.objectName,
-    sessionId: detail.sessionId, sourceId: detail.sourceId, state: detail.state,
-    startDelay: detail.startDelay, duration: detail.duration,
-    strongMagnitude: detail.strongMagnitude, weakMagnitude: detail.weakMagnitude});
+  const detail = readHaptic(event.detail);
+  if (detail) postMessage({action: 'device-haptics', ...detail});
 }, false);
 
 window.addEventListener('device-pose', event => {
@@ -158,11 +153,16 @@ window.addEventListener('webxr-virtual-room-request', event => {
   const request = new AbortController();
   roomRequests.add(request);
   fetch(chrome.runtime.getURL('assets/hall_empty.glb'), {signal: request.signal})
-    .then(response => response.arrayBuffer())
+    .then(response => {
+      if (!response.ok) throw Error('Unable to load the virtual hall');
+      return response.arrayBuffer();
+    })
     .then(buffer => {
       if (!request.signal.aborted) dispatchCustomEvent('webxr-virtual-room-response', {sessionId, buffer});
     })
-    .catch(error => { if (!request.signal.aborted) console.error(error); })
+    .catch(() => {
+      if (!request.signal.aborted) dispatchCustomEvent('webxr-virtual-room-response', {sessionId, buffer: new ArrayBuffer(0)});
+    })
     .finally(() => roomRequests.delete(request));
 }, false);
 

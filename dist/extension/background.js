@@ -45,6 +45,8 @@
         if (!record(value))
             return;
         const { kind, view, tool, target } = value;
+        if (kind === 'inspect' || kind === 'end-session')
+            return { kind };
         if (kind === 'view' && isView(view))
             return { kind, view };
         if (kind === 'device-tool' && isDeviceTool(tool))
@@ -61,22 +63,101 @@
                 return { kind, target, pose };
         }
     }
+    function inRange(value, maximum) {
+        return typeof value === 'number' && value >= 0 && value <= maximum;
+    }
+    function readHaptic(value) {
+        if (!record(value))
+            return;
+        const { objectName, sessionId, sourceId, state, startDelay, duration, strongMagnitude, weakMagnitude } = value;
+        if ((objectName !== 'leftController' && objectName !== 'rightController') ||
+            !isIndex(sessionId) || !sessionId || !isIndex(sourceId) || !sourceId ||
+            (state !== 'idle' && state !== 'delayed' && state !== 'playing') ||
+            !inRange(startDelay, 5000) || !inRange(duration, 5000 - startDelay) ||
+            !inRange(strongMagnitude, 1) || !inRange(weakMagnitude, 1))
+            return;
+        return { objectName, sessionId, sourceId, state, startDelay, duration, strongMagnitude, weakMagnitude };
+    }
+    function readDiagnostics(value, sessionId) {
+        if (!record(value))
+            return;
+        const { frame, hall, features, inputs, buttons } = value;
+        if (!isIndex(frame) || !isIndex(inputs) || inputs > 2 || !isIndex(buttons) || buttons > 15 ||
+            (hall !== 'loading' && hall !== 'ready' && hall !== 'error' && hall !== 'off') || !Array.isArray(features))
+            return;
+        const count = features.length;
+        if (!isIndex(count) || count > 32)
+            return;
+        const names = [];
+        for (let index = 0; index < count; index++) {
+            const name = features[index];
+            if (typeof name !== 'string' || !/^[a-z0-9-]{1,48}$/.test(name))
+                return;
+            names.push(name);
+        }
+        const diagnostics = { frame, hall, features: names, inputs, buttons };
+        const effects = value.haptics;
+        if (effects !== undefined) {
+            if (!Array.isArray(effects))
+                return;
+            const count = effects.length;
+            if (!isIndex(count) || count > 2)
+                return;
+            diagnostics.haptics = [];
+            for (let i = 0; i < count; i++) {
+                const entry = effects[i];
+                const effect = readHaptic(entry);
+                if (!effect || effect.sessionId !== sessionId || effect.state === 'idle')
+                    return;
+                const remaining = entry.remaining;
+                if (!inRange(remaining, effect.startDelay + effect.duration) || !remaining)
+                    return;
+                diagnostics.haptics.push({ ...effect, remaining });
+            }
+        }
+        return diagnostics;
+    }
+    function readOverlay(value) {
+        const { domOverlayPreview, domOverlayPreviewFlat } = value;
+        if (typeof domOverlayPreview === 'boolean' && typeof domOverlayPreviewFlat === 'boolean') {
+            return { domOverlayPreview, domOverlayPreviewFlat };
+        }
+    }
     function readState(value) {
         if (!record(value))
             return;
         const { sessionId, mode, handheld } = value;
         if (!isIndex(sessionId))
             return;
-        if (mode === null)
-            return { sessionId, mode };
+        if (mode === null) {
+            const profile = value.profile;
+            if (profile === undefined)
+                return { sessionId, mode };
+            if (!record(profile))
+                return;
+            const { handheld, mode: configuredMode, stereoEffect } = profile;
+            const overlay = readOverlay(profile);
+            if (!overlay || typeof handheld !== 'boolean' || typeof stereoEffect !== 'boolean' ||
+                (configuredMode !== 'immersive-ar' && (handheld || configuredMode !== 'immersive-vr')))
+                return;
+            return { sessionId, mode, profile: { ...overlay, handheld, mode: configuredMode, stereoEffect } };
+        }
         if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr'))
             return;
+        const raw = value.diagnostics;
+        const diagnostics = readDiagnostics(raw, sessionId);
+        if (raw !== undefined && !diagnostics)
+            return;
+        const overlay = readOverlay(value);
+        if (!overlay)
+            return;
+        const info = diagnostics ? { ...overlay, diagnostics } : overlay;
         const device = readPose(value.device);
         if (!device)
             return;
         if (handheld === false) {
-            const inputs = value.controllers;
-            if (!Array.isArray(inputs))
+            const inputs = value.controllers, stereoEffect = value.stereoEffect;
+            if (!Array.isArray(inputs) || typeof stereoEffect !== 'boolean')
                 return;
             const count = inputs.length;
             if (!isIndex(count) || count > 2)
@@ -88,13 +169,13 @@
                     return;
                 controllers.push(pose);
             }
-            return { sessionId, mode, handheld, device, controllers };
+            return { ...info, sessionId, mode, handheld, stereoEffect, device, controllers };
         }
         const { view, deviceTool, sceneTool } = value;
         const observer = readPose(value.observer);
         if (mode === 'immersive-ar' && handheld === true && observer &&
             isView(view) && isDeviceTool(deviceTool) && isSceneTool(sceneTool)) {
-            return { sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool };
+            return { ...info, sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool };
         }
     }
 
@@ -114,11 +195,7 @@
             case 'webxr-startup':
             case 'device-enter-immersive':
             case 'device-leave-immersive': return true;
-            case 'device-haptics': return isController(value.objectName) &&
-                ['idle', 'delayed', 'playing'].includes(value.state) &&
-                ['sessionId', 'sourceId'].every(key => Number.isSafeInteger(value[key]) && value[key] > 0) &&
-                ['duration', 'startDelay', 'strongMagnitude', 'weakMagnitude'].every(key => typeof value[key] === 'number' && Number.isFinite(value[key]) && value[key] >= 0 && value[key] <= (key.endsWith('Magnitude') ? 1 : 5000)) &&
-                value.duration + value.startDelay <= 5000;
+            case 'device-haptics': return !!readHaptic(value);
             case 'device-pose': return !!readPose(value);
             case 'device-input-pose': return !!readPose(value) && isController(value.objectName);
             default: return false;

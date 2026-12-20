@@ -9,7 +9,7 @@ type Gesture = {id: number; kind: 'touch' | 'move' | 'scene'; x: number; y: numb
 
 /** Decide ownership before Three's pointer listeners and compatibility mouse events. */
 export default class HandheldControls {
-  view: View = 'scene';
+  view: View = 'device';
   deviceTool: DeviceTool = 'touch';
   sceneTool: SceneTool = 'translate';
   private gesture?: Gesture;
@@ -24,6 +24,7 @@ export default class HandheldControls {
 
   constructor(private ar: ARScene, private observer: MyControls, private handles: TransformControls, signal: AbortSignal) {
     const canvas = this.canvas;
+    this.sync();
     canvas.tabIndex = 0;
     canvas.setAttribute('aria-label', 'Android AR preview. V switches view, T selects Touch, M selects Move device.');
     const capture = {signal, capture: true};
@@ -235,7 +236,7 @@ export default class HandheldControls {
       event.preventDefault();
       return;
     }
-    if (this.canvas.ownerDocument.hidden || this.canvas.ownerDocument.activeElement !== this.canvas || event.isComposing ||
+    if (event.defaultPrevented || event.target !== this.canvas || this.canvas.ownerDocument.hidden || this.canvas.ownerDocument.activeElement !== this.canvas || event.isComposing ||
         event.ctrlKey || event.metaKey || event.altKey || this.canvas.isContentEditable) return;
     if (code === 'KeyV' || code === 'KeyT' || code === 'KeyM') {
       if (!event.repeat) {

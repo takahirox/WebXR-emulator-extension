@@ -7,7 +7,7 @@ import type { Capabilities, DeviceDefinition, ControllerName, Pose } from '../ty
 import ConfigurationManager from '../ConfigurationManager';
 import type { ExtensionMessage, RuntimeMessage } from '../types/contracts';
 import {isDeviceMessage, type HapticState} from '../types/contracts';
-import {SessionBridge} from './session-bridge';
+import {sessionControls} from './session-controls';
 import {isIndex} from '../types/session-bridge';
 import { fromBackground, sendRuntimeMessage } from '../extension/messaging';
 const tabId = chrome.devtools.inspectedWindow.tabId;
@@ -25,13 +25,15 @@ function renderHaptics() {
       (entry.startDelay ? ` · delay ${entry.startDelay} ms` : '') + ` (frame ${entry.frameId})`).join('\n') : 'Haptics: idle';
   }
 }
-function clearHaptics(frameId?: number) {
-  for (const [key, entry] of hapticEntries) if (frameId === undefined || entry.frameId === frameId) {
+function clearHaptics(frameId?: number, sessionId?: number) {
+  for (const [key, entry] of hapticEntries) {
+    if (frameId !== undefined && entry.frameId !== frameId) continue;
+    if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
     clearTimeout(entry.timer); hapticEntries.delete(key);
   }
   renderHaptics();
 }
-function updateHaptics(message: HapticState, frameId: number) {
+function updateHaptics(message: HapticState, frameId: number, remaining = message.startDelay + message.duration) {
   const key = `${frameId}:${message.sessionId}:${message.sourceId}`;
   const previous = hapticEntries.get(key);
   if (previous) clearTimeout(previous.timer);
@@ -39,7 +41,7 @@ function updateHaptics(message: HapticState, frameId: number) {
   if (message.state !== 'idle') {
     // Bounded fallback clears feedback if a frame or extension disappears
     // before its final notification. No perpetual animation or UI work.
-    const timer = window.setTimeout(() => { hapticEntries.delete(key); renderHaptics(); }, message.startDelay + message.duration + 250);
+    const timer = window.setTimeout(() => { hapticEntries.delete(key); renderHaptics(); }, remaining + 250);
     // Bound page-controlled diagnostics, including forged source identifiers.
     if (hapticEntries.size >= 32) {
       const oldest = hapticEntries.keys().next().value!;
@@ -49,7 +51,9 @@ function updateHaptics(message: HapticState, frameId: number) {
   }
   renderHaptics();
 }
-const sessions = new SessionBridge(tabId);
+let reconcileProfile: (() => void) | undefined;
+const {sessions, configure} = sessionControls(tabId, syncButtons, () => reconcileProfile?.());
+const pendingPoses = new Set<number>();
 type Transform = Pick<THREE.Object3D, 'position' | 'quaternion'>;
 // A restored node displays one frame's pose. Keep its previous transform for
 // startup handshakes until a legacy edit or reset replaces the shared pose.
@@ -60,6 +64,7 @@ function rememberPose(node: THREE.Object3D, startup?: Transform) {
 }
 chrome.devtools.network.onNavigated.addListener(() => {
   clearHaptics();
+  pendingPoses.clear();
   clearRestoredPoses();
   sessions.disconnect();
   sessions.refresh();
@@ -78,10 +83,20 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
   if (!isDeviceMessage(message) || message.tabId !== tabId) return;
   switch (message.action) {
     case 'device-session-state': {
-      if (!sessions.receive(message)) break;
-      const session = `${message.frameId}:${message.documentId}:${message.state.sessionId}`;
-      if (!message.state.mode || session !== restoredSession) clearRestoredPoses();
-      if (restoringPanel && message.state.mode) {
+      const selected = sessions.receive(message);
+      if (selected === undefined || !isIndex(message.frameId)) break;
+      const {frameId, state} = message;
+      const effects = state.diagnostics?.haptics;
+      if (effects || !state.mode) clearHaptics(frameId, state.sessionId);
+      for (const effect of effects ?? []) updateHaptics(effect, frameId, effect.remaining);
+      // Wait for the document's validated profile before sending any legacy
+      // transforms. A sibling with a different profile keeps its own defaults.
+      const handheld = state.mode ? state.handheld : state.profile?.handheld;
+      if (pendingPoses.delete(frameId) && handheld === states.handheld) notifyPoses(frameId);
+      if (!selected) break;
+      const session = `${frameId}:${message.documentId}:${state.sessionId}`;
+      if (!state.mode || session !== restoredSession) clearRestoredPoses();
+      if (restoringPanel && state.mode) {
         restoredSession = session;
         restoreSessionPoses();
       }
@@ -94,11 +109,11 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
       if (!isIndex(message.frameId)) return;
       restoringPanel = false;
       // Only the entering frame needs the legacy three-pose handshake.
-      notifyPoses(message.frameId);
+      pendingPoses.add(message.frameId);
       break;
     case 'webxr-startup':
       clearHaptics(message.frameId ?? 0);
-      if (!sessions.current && isIndex(message.frameId)) notifyPoses(message.frameId);
+      if (!sessions.current && !sessions.rediscovering && isIndex(message.frameId)) pendingPoses.add(message.frameId);
       sessions.refresh();
       break;
     case 'device-pose':
@@ -133,7 +148,6 @@ chrome.runtime.onMessage.addListener((envelope: RuntimeMessage, sender) => {
       break;
   }
 });
-sessions.refresh();
 
 // send message to contentScript via background
 
@@ -197,14 +211,6 @@ const notifyPoses = (frameId?: number) => {
   }
 };
 
-const notifyExitImmersive = () => {
-  postMessage({
-    action: 'webxr-exit-immersive'
-  });
-};
-
-//
-
 const DEVICE = {
   HEADSET: '0',
   CONTROLLER: '1', // use this in case you don't distinguish left/right
@@ -231,12 +237,9 @@ const states = {
   buttonPressed: {} as Record<string, Record<number, boolean>>,
   handheld: false
 };
+// The first session snapshot initializes both the bits and their accessible feedback.
 states.buttonPressed[DEVICE.RIGHT_CONTROLLER] = {};
-states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SELECT] = false;
-states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SQUEEZE] = false;
 states.buttonPressed[DEVICE.LEFT_CONTROLLER] = {};
-states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SELECT] = false;
-states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SQUEEZE] = false;
 
 const deviceCapabilities: Record<string, Capabilities> = {};
 deviceCapabilities[DEVICE.HEADSET] = {
@@ -293,23 +296,14 @@ renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(1, 1);
 document.getElementById('renderComponent')!.appendChild(renderer.domElement);
 
-// Canvas size relying on browser's flexbox
-// then waiting for the flex box determines the size.
-const onResize = () => {
-  const div = document.getElementById('renderComponent')!;
-  renderer.setSize(1, 1);
-  // Not sure if 1ms is long enough but seems working fine for now.
-  setTimeout(() => {
-    const width = div.offsetWidth;
-    const height = div.offsetHeight;
-    camera.aspect = width / height;
-    camera.updateProjectionMatrix();
-    renderer.setSize(width, height);
-    render();
-  }, 1);
-};
-
-onResize();
+new ResizeObserver(([entry]) => {
+  const {width, height} = entry.contentRect;
+  if (!width || !height) return;
+  camera.aspect = width / height;
+  camera.updateProjectionMatrix();
+  renderer.setSize(width, height);
+  render();
+}).observe(document.getElementById('renderComponent')!);
 
 // scene, camera, light, grid
 
@@ -532,13 +526,11 @@ const loadControllersAsset = (loadRight: boolean, loadLeft: boolean, handheld: b
         notifyInputPoseChange(key, parent);
       };
 
-      const checkboxId = key === DEVICE.RIGHT_CONTROLLER ?
-        'rightControllerCheckbox' : 'leftControllerCheckbox';
-
       const controls = createTransformControls(parent, onChange);
       scene.add(controls.getHelper());
       transformControls[key] = controls;
       updateControllerPropertyComponent(key);
+      updateControllerColor(key);
     };
 
     if (loadRight) {
@@ -561,22 +553,7 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
   document.getElementById('headsetTitle')!.textContent = handheld ? 'Observer camera' : 'Headset';
   document.getElementById('rightControllerTitle')!.textContent = handheld ? 'Touch pointer (virtual)' : 'Right controller';
   document.getElementById('leftControllerTitle')!.textContent = handheld ? 'Phone' : 'Left controller';
-  document.getElementById('questModeLabel')!.style.display = handheld ? 'none' : '';
-  document.getElementById('modeHelp')!.textContent = handheld
-    ? 'Phone AR: move the phone and observer camera. Right-click the phone screen in the page to touch.'
-    : 'Choose VR or MR, then start that session in the page. Changing mode ends the active session.';
-
-  // Reset input feedback before replacing device assets.
-  if (assetNodes[DEVICE.RIGHT_CONTROLLER]) {
-    states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SELECT] = false;
-    states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SQUEEZE] = false;
-    updateControllerColor(DEVICE.RIGHT_CONTROLLER);
-  }
-  if (assetNodes[DEVICE.LEFT_CONTROLLER]) {
-    states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SELECT] = false;
-    states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SQUEEZE] = false;
-    updateControllerColor(DEVICE.LEFT_CONTROLLER);
-  }
+  configure(handheld, handheld || deviceDefinition.emulationMode === 'immersive-ar');
 
   // firstly remove all existing resources and disable all panel controls
 
@@ -605,7 +582,6 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
   deviceCapabilities[DEVICE.CONTROLLER].hasPosition = false;
   deviceCapabilities[DEVICE.CONTROLLER].hasRotation = false;
   deviceCapabilities[DEVICE.CONTROLLER].hasSqueezeButton = false;
-  document.getElementById('stereoEffectLabel')!.style.display = 'none';
   document.getElementById('headsetComponent')!.style.display = 'none';
   document.getElementById('rightControllerComponent')!.style.display = 'none';
   document.getElementById('leftControllerComponent')!.style.display = 'none';
@@ -615,10 +591,6 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
   document.getElementById('leftSelectButton')!.style.display = 'none';
   document.getElementById('rightSqueezeButton')!.style.display = 'none';
   document.getElementById('leftSqueezeButton')!.style.display = 'none';
-  updateTriggerButtonColor(DEVICE.RIGHT_CONTROLLER, BUTTON.SELECT, false);
-  updateTriggerButtonColor(DEVICE.RIGHT_CONTROLLER, BUTTON.SQUEEZE, false);
-  updateTriggerButtonColor(DEVICE.LEFT_CONTROLLER, BUTTON.SELECT, false);
-  updateTriggerButtonColor(DEVICE.LEFT_CONTROLLER, BUTTON.SQUEEZE, false);
 
   // secondly load new assets and enable necessary panel controls
 
@@ -635,10 +607,6 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
 
   const hasPosition = deviceCapabilities[DEVICE.HEADSET].hasPosition ||
     deviceCapabilities[DEVICE.CONTROLLER].hasPosition;
-
-  if (hasTrackedControllers) {
-    document.getElementById('stereoEffectLabel')!.style.display = '';
-  }
 
   if (hasHeadset) {
     loadHeadsetAsset(handheld);
@@ -674,7 +642,6 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
     document.getElementById('resetPoseButton')!.style.display = '';
   }
 
-  onResize();
   render();
 };
 
@@ -814,42 +781,8 @@ const updateTriggerButtonColor = (key: string, buttonKey: number, pressed: boole
   buttonId += 'Button';
   const button = document.getElementById(buttonId)!;
   button.classList.toggle('pressed', pressed);
+  button.setAttribute('aria-pressed', String(pressed));
 };
-
-// Show/Hide device property component
-
-for (const component of document.querySelectorAll<HTMLElement>('.device-property-component')) {
-  // Expects device-property-component class has a title-bar class element and
-  // a device-property-content class element as children
-  const title = component.querySelector<HTMLElement>('.title-bar')!;
-  const content = component.querySelector<HTMLElement>('.device-property-content')!;
-  const icon = title.getElementsByClassName('icon')[0];
-  title.addEventListener('click', event => {
-    if (content.style.display === 'none') {
-      icon.innerHTML = '&#9660;';
-      content.style.display = 'flex';
-    } else {
-      icon.innerHTML = '&#9654;';
-      content.style.display = 'none';
-    }
-  });
-}
-
-document.getElementById('devicePropertiesExpandIcon')!.addEventListener('click', event => {
-  const component = document.getElementById('devicePropertiesComponent')!;
-  if (component.style.display === 'none') {
-    component.style.display = 'flex';
-    (event.currentTarget as HTMLElement).innerHTML = '&#9660;';
-  } else {
-    component.style.display = 'none';
-    (event.currentTarget as HTMLElement).innerHTML = '&#9654;';
-  }
-  onResize();
-}, false);
-
-window.addEventListener('resize', event => {
-  onResize();
-}, false);
 
 const toggleControlMode = (key: string) => {
   const controls = transformControls[key];
@@ -872,12 +805,24 @@ const toggleControlMode = (key: string) => {
   render();
 };
 
+function syncButtons(bits: number) {
+  for (const [slot, key] of [DEVICE.RIGHT_CONTROLLER, DEVICE.LEFT_CONTROLLER].entries()) {
+    for (const button of [BUTTON.SELECT, BUTTON.SQUEEZE]) {
+      const pressed = !!(bits & (1 << (2 * slot + button)));
+      if (states.buttonPressed[key][button] === pressed) continue;
+      states.buttonPressed[key][button] = pressed;
+      updateTriggerButtonColor(key, button, pressed);
+      if (assetNodes[key]) updateControllerColor(key);
+    }
+  }
+}
+
 const toggleButtonPressed = (key: string, buttonKey: number) => {
   states.buttonPressed[key][buttonKey] = !states.buttonPressed[key][buttonKey];
   const pressed = states.buttonPressed[key][buttonKey];
   notifyInputButtonPressed(key, buttonKey, pressed);
   updateTriggerButtonColor(key, buttonKey, pressed);
-  updateControllerColor(key);
+  if (assetNodes[key]) updateControllerColor(key);
 };
 
 document.getElementById('rightSelectButton')!.addEventListener('click', event => {
@@ -922,19 +867,15 @@ document.getElementById('resetPoseButton')!.addEventListener('click', event => {
   render();
 }, false);
 
-document.getElementById('exitButton')!.addEventListener('click', event => {
-  notifyExitImmersive();
-}, false);
-
 // copy values to clipboard on click
 const onTransformFieldClick = (event: Event) => {
   const el = event.currentTarget as HTMLElement;
-  navigator.clipboard.writeText(el.innerHTML.split(' ').join(', '));
+  navigator.clipboard.writeText(el.textContent!.split(' ').join(', '));
 }
 
 for (const field of document.querySelectorAll<HTMLElement>('.value')) {
   field.addEventListener('click', onTransformFieldClick, false);
-  field.title = 'Click to copy to clipboard';
+  field.title = 'Copy to clipboard';
 }
 
 // setup configurations and start
@@ -942,6 +883,7 @@ for (const field of document.querySelectorAll<HTMLElement>('.value')) {
 // 2. set up dom elements from it
 // 3. load configuration from storage and load assets
 
+sessions.refresh();
 ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
   const deviceSelect = document.getElementById('deviceSelect') as HTMLSelectElement;
   const overlayLayout = document.getElementById('domOverlayPreviewLayout') as HTMLSelectElement;
@@ -968,60 +910,63 @@ ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
 
   stereoCheckbox.checked = manager.defaultStereoEffect;
 
-  // update assets and store configuration if selects are changed
+  // Capture the edited value once. Other controls can reflect a different
+  // configuration from the preferences currently shared by all tabs.
+  function bind<T>(control: HTMLInputElement | HTMLSelectElement, read: () => T,
+      update: (config: ConfigurationManager, value: T) => boolean) {
+    control.addEventListener('change', () => {
+      const value = read();
+      if (!update(manager, value)) return;
+      void manager.storePreference(saved => update(saved, value));
+      if (control === stereoCheckbox) {
+        notifyStereoEffectChange(manager.stereoEffect);
+      } else {
+        restoringPanel = false;
+        notifyDeviceChange(manager.deviceDefinition);
+        updateAssetNodes(manager.deviceDefinition);
+      }
+      // The broadcast also changes an idle top document. Retire its old
+      // snapshot before an ending iframe can restore it in the panel.
+      sessions.refresh();
+    });
+  }
 
-  const onChange = () => {
-    const deviceKey = deviceSelect.options[deviceSelect.selectedIndex].value;
-    const stereoEffect = stereoCheckbox.checked;
-
-    const deviceKeyIsUpdated = manager.updateDeviceKey(deviceKey);
-    const stereoEffectIsUpdated = manager.updateStereoEffect(stereoEffect);
-    const overlayLayoutIsUpdated = manager.updateDOMOverlayPreviewFlat(overlayLayout.value === 'screen');
-    const overlayIsUpdated = manager.updateDOMOverlayPreview(overlayCheckbox.checked);
-    const modeIsUpdated = manager.updateQuestMode(questModeSelect.value as 'immersive-vr' | 'immersive-ar');
-
-    if (deviceKeyIsUpdated || modeIsUpdated || stereoEffectIsUpdated || overlayIsUpdated || overlayLayoutIsUpdated) {
-      manager.storeToStorage().then(storedValues => {
-        // console.log(storedValues);
-      });
-    }
-
-    if (deviceKeyIsUpdated || modeIsUpdated || overlayIsUpdated || overlayLayoutIsUpdated) {
-      restoringPanel = false;
-      notifyDeviceChange(manager.deviceDefinition);
-      updateAssetNodes(manager.deviceDefinition);
-    }
-
-    if (stereoEffectIsUpdated) {
-      notifyStereoEffectChange(stereoEffect);
-    }
-  };
-
-  deviceSelect.addEventListener('change', onChange);
-  questModeSelect.addEventListener('change', onChange);
-  stereoCheckbox.addEventListener('change', onChange);
-  overlayCheckbox.addEventListener('change', onChange);
-  overlayLayout.addEventListener('change', onChange);
+  bind(deviceSelect, () => deviceSelect.value, (config, key) => config.updateDeviceKey(key));
+  bind(questModeSelect, () => questModeSelect.value as 'immersive-vr' | 'immersive-ar',
+    (config, mode) => config.updateQuestMode(mode));
+  bind(stereoCheckbox, () => stereoCheckbox.checked, (config, enabled) => config.updateStereoEffect(enabled));
+  bind(overlayCheckbox, () => overlayCheckbox.checked, (config, enabled) => config.updateDOMOverlayPreview(enabled));
+  bind(overlayLayout, () => overlayLayout.value === 'screen', (config, flat) => config.updateDOMOverlayPreviewFlat(flat));
 
   // load configuration and then load assets
 
-  manager.loadFromStorage().then(result => {
-    const deviceKey = manager.deviceKey;
-    const stereoEffect = manager.stereoEffect;
-
-    for (let index = 0; index < deviceSelect.children.length; index++) {
-      const option = deviceSelect.options[index];
-      if (option.value === deviceKey) {
-        deviceSelect.selectedIndex = index;
-        break;
+  manager.loadFromStorage().then(() => {
+    // Storage is shared across tabs. Reconcile this panel's local selection
+    // in either discovery order, without persisting it or reconfiguring the page.
+    reconcileProfile = () => {
+      const profile = sessions.current ?? sessions.idleProfile;
+      const previousKey = manager.deviceKey;
+      if (profile) {
+        const formFactor = profile.handheld ? 'handheld' : 'headset';
+        const key = deviceKeys.find(key => devices[key].formFactor === formFactor);
+        if (key) manager.updateDeviceKey(key);
+        if (!profile.handheld) manager.updateQuestMode(profile.mode);
+        if ('stereoEffect' in profile) manager.updateStereoEffect(profile.stereoEffect);
+        manager.updateDOMOverlayPreview(profile.domOverlayPreview);
+        manager.updateDOMOverlayPreviewFlat(profile.domOverlayPreviewFlat);
       }
-    }
-
-    overlayCheckbox.checked = manager.domOverlayPreview;
-    overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
-    questModeSelect.value = manager.questMode;
-    stereoCheckbox.checked = stereoEffect;
-    updateAssetNodes(manager.deviceDefinition);
+      deviceSelect.value = manager.deviceKey;
+      questModeSelect.value = manager.questMode;
+      stereoCheckbox.checked = manager.stereoEffect;
+      overlayCheckbox.checked = manager.domOverlayPreview;
+      overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
+      if (!assetGeneration || previousKey !== manager.deviceKey) {
+        updateAssetNodes(manager.deviceDefinition);
+      } else {
+        configure(manager.deviceDefinition.formFactor === 'handheld', manager.emulationMode === 'immersive-ar');
+      }
+    };
+    reconcileProfile();
   });
 }).catch(error => {
   console.error(error);

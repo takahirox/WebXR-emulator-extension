@@ -6,7 +6,8 @@ import {isDeviceMessage, isPanelMessage, type RuntimeMessage} from '../src/types
 import {bridgeId, readCommand, readState} from '../src/types/session-bridge';
 
 const pose = {position: [1, 2, 3], quaternion: [0, 0, 0, 1]};
-const state = {sessionId: 3, mode: 'immersive-ar', handheld: true, view: 'scene',
+const overlay = {domOverlayPreview: true, domOverlayPreviewFlat: false};
+const state = {...overlay, sessionId: 3, mode: 'immersive-ar', handheld: true, view: 'scene',
   deviceTool: 'touch', sceneTool: 'translate', device: pose, observer: pose} as const;
 const status = {action: 'device-session-state', tabId: 11, frameId: 4, requestId: bridgeId(),
   documentId: bridgeId(), revision: 2, state} as const;
@@ -29,13 +30,48 @@ test('project only bounded commands and plain finite state, ignoring page routin
     assert.equal(readCommand({kind: 'pose', target: 'device', pose: invalid}), undefined);
     assert.equal(isDeviceMessage({...status, state: {...state, observer: invalid}}), false);
   }
-  for (const invalid of [{mode: 'inline'}, {sessionId: 0}, {view: 'bad'}, {deviceTool: 7}, {sceneTool: 'move'}]) {
+  for (const invalid of [{mode: 'inline'}, {sessionId: 0}, {view: 'bad'}, {deviceTool: 7}, {sceneTool: 'move'},
+    {domOverlayPreview: 1}, {domOverlayPreviewFlat: 'false'}]) {
     assert.equal(readState({...state, ...invalid}), undefined);
   }
 });
 
+test('diagnostics copy bounded primitive snapshots and discard page routing claims', () => {
+  const diagnostics = {frame: 42, hall: 'ready', features: ['hit-test'], inputs: 1, buttons: 0};
+  assert.deepEqual(readState({...state, diagnostics: {...diagnostics, tabId: 4}}), {...state, diagnostics});
+  for (const invalid of [{frame: -1}, {hall: 'bogus'}, {features: ['<html>']}, {inputs: 3},
+    {buttons: 16}, {features: Array(33).fill('hit-test')}, {features: ['x'.repeat(49)]}]) {
+    assert.equal(readState({...state, diagnostics: {...diagnostics, ...invalid}}), undefined);
+  }
+  for (const kind of ['end-session', 'inspect']) {
+    assert.deepEqual(readCommand({kind, frameId: 2}), {kind});
+  }
+});
+
+test('only bounded active haptics from the reported session cross the bridge', () => {
+  const effect = {objectName: 'leftController', sessionId: 3, sourceId: 4, state: 'delayed',
+    startDelay: 500, duration: 4500, remaining: 4650, strongMagnitude: 0.8, weakMagnitude: 0.4};
+  const read = (haptics: unknown) => readState({...state, handheld: false, stereoEffect: true, controllers: [],
+    diagnostics: {frame: 1, hall: 'off', features: [], inputs: 2, buttons: 0, haptics}});
+  assert.deepEqual(read([{...effect, frameId: 99}])?.diagnostics?.haptics, [effect]);
+  assert.equal(read([effect, effect, effect]), undefined);
+  for (const patch of [{sessionId: 2}, {state: 'idle'}, {remaining: NaN}, {remaining: 5001}, {duration: 4501}]) {
+    assert.equal(read([{...effect, ...patch}]), undefined);
+  }
+});
+
+test('discovery validates the idle profile and headset stereo setting', () => {
+  const idle = {sessionId: 0, mode: null};
+  const profile = {...overlay, handheld: true, mode: 'immersive-ar', stereoEffect: false};
+  assert.deepEqual(readState({...idle, profile: {...profile, frameId: 7}}), {...idle, profile});
+  for (const bad of [{handheld: 1}, {mode: 'immersive-vr'}, {stereoEffect: 'true'}, {domOverlayPreviewFlat: 1}]) {
+    assert.equal(readState({...idle, profile: {...profile, ...bad}}), undefined);
+  }
+});
+
 test('headset status snapshots at most two validated controller poses in slot order', () => {
-  const headset = {sessionId: 1, mode: 'immersive-vr', handheld: false, device: pose};
+  const headset = {...overlay, sessionId: 1, mode: 'immersive-vr', handheld: false, stereoEffect: true, device: pose};
+  assert.equal(readState({...headset, stereoEffect: 1, controllers: []}), undefined);
   const right = {...pose, position: [0.75, 1.5, -1]}, left = {...pose, position: [-0.625, 1.5, -1]};
   const controllers = [right, left];
   controllers[Symbol.iterator] = () => { throw Error('unexpected iterator'); };
@@ -87,6 +123,8 @@ test('panel targets a selected live frame, rejects stale replies and disables co
   assert.deepEqual(panel.current, {...second.state, view: 'device'});
   panel.receive({...second, revision: 5, state: {sessionId: 1, mode: null}});
   panel.receive({...second, revision: 6});
+  panel.receive({...first, revision: 3});
+  assert.deepEqual(panel.activeFrames, [4], 'the sibling remains available for explicit selection');
   assert(!panel.send(command));
   assert(panel.select(4));
   panel.receive({...first, revision: 5, state: {...state, sessionId: 2}});
@@ -102,6 +140,34 @@ test('panel targets a selected live frame, rejects stale replies and disables co
   panel.disconnect();
   panel.receive(fresh);
   assert(!panel.send(command));
+});
+
+test('rediscovery waits for the selected document and retires a missing frame', t => {
+  t.mock.timers.enable({apis: ['setTimeout']});
+  const displayed: (string | undefined)[] = [];
+  const panel = new SessionBridge(11, () => displayed.push(panel.documentId));
+  function discover() {
+    panel.refresh();
+    const query = messages[messages.length - 1].message;
+    assert(query.action === 'webxr-session-query');
+    return {...status, requestId: query.requestId};
+  }
+  panel.receive(discover());
+  const next = discover();
+  const sibling = {...next, frameId: 5, documentId: bridgeId()};
+  panel.receive(sibling);
+  assert(!panel.send(command));
+  assert.deepEqual(displayed, [undefined, status.documentId, undefined]);
+  panel.receive(next);
+  assert.deepEqual(displayed, [undefined, status.documentId, undefined, status.documentId]);
+  const missing = discover();
+  panel.receive({...sibling, requestId: missing.requestId});
+  t.mock.timers.tick(1000);
+  assert.equal(panel.documentId, sibling.documentId);
+  discover();
+  t.mock.timers.tick(1000);
+  assert.equal(panel.connected, false);
+  assert.equal(displayed[displayed.length - 1], undefined);
 });
 
 test('stateless router stamps browser identity and restricts panel actions to the packaged sender', async () => {

@@ -403,7 +403,8 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   };
   const start = async (overlay: 'projected' | 'flat' | null, projection = false, restart?: 'indexed' | 'plain') => {
     const expr = 'return (' + startViewTest.toString() + ')(...' + JSON.stringify([overlay, projection, restart]) + ')';
-    assert.equal(firefox ? await activate(browser, 'const __name=x=>x;' + expr) : await run(expr), 'scene');
+    assert.equal(firefox ? await activate(browser, 'const __name=x=>x;' + expr) : await run(expr), 'device');
+    assert.equal(await run('return t.ar.controls.deviceTool'), 'touch');
   };
   const mouse = async (action: 'move' | 'down' | 'up', p?: Point, button = 0) => {
     if (firefox) {
@@ -439,6 +440,15 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   await start(null);
   await run("t.command({kind:'scene-tool',tool:'disabled'});t.canvas.style.cssText+=';position:fixed;left:7px;top:5px;width:94vw;height:93vh'");
   await view('device');
+  assert(await run(`t.canvas.focus();
+    for (const flag of ['ctrlKey','metaKey','altKey','isComposing']) {
+      const event = new KeyboardEvent('keydown',{code:'KeyV',[flag]:true,cancelable:true});
+      if (!t.canvas.dispatchEvent(event) || t.ar.controls.view !== 'device') return false;
+    }
+    t.canvas.contentEditable='true';
+    t.canvas.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyM'}));
+    t.canvas.removeAttribute('contenteditable');
+    return t.ar.controls.deviceTool==='touch'`), 'ignore composition, editing and browser modifiers');
   const room = await run('return t.pixels()');
   const pattern = await run('t.pattern=true;return t.pixels()');
   assert.deepEqual(pattern[0], [255, 0, 0, 255]);

@@ -1013,6 +1013,7 @@ export async function runConformance(page: Page, mode: SessionMode, handheld: bo
     const shutdownHandlers = ['added', 'selectstart', 'select', 'selectend', ...(handheld ? ['removed'] : ['squeezestart', 'squeeze', 'squeezeend'])];
     for (const shutdownHandler of shutdownHandlers) {
       const inputSession = await xr.navigator.xr.requestSession(mode);
+      if (handheld) inputSession._device.arScene!.controls!.setView('scene');
       const retainedSources = inputSession.inputSources;
       check(retainedSources.length === 0, 'input event session starts with empty live collection');
       const inputCanvas = document.createElement('canvas'); document.body.append(inputCanvas);

@@ -74,7 +74,7 @@ async function observeHaptics(evaluate: (script: string) => Promise<any>, panel:
   const stage = await evaluate('return {name:window.hapticPanelStage,ack:window.hapticPanelAck,side:window.hapticPanelSide}');
   if (!stage.name || stage.name === stage.ack) return;
   const expected = ['right','frames','tab-routing','session-end','settings'].includes(stage.name) ? 'playing' : stage.name.startsWith('idle') || ['frame-removed','all-idle'].includes(stage.name) ? 'idle' : stage.name;
-  const observation = await panel(`const e=document.getElementById('${stage.side}ControllerHaptics');return {state:e.dataset.state,text:e.textContent,background:getComputedStyle(e).backgroundColor,other:document.getElementById('${stage.side === 'left' ? 'right' : 'left'}ControllerHaptics').dataset.state};`);
+  const observation = await panel(`document.getElementById("inspector").open=true;const e=document.getElementById('${stage.side}ControllerHaptics');return {state:e.dataset.state,text:e.textContent,background:getComputedStyle(e).backgroundColor,other:document.getElementById('${stage.side === 'left' ? 'right' : 'left'}ControllerHaptics').dataset.state};`);
   if (observation.state !== expected) return;
   if (expected !== 'idle') {
     assert(observation.text.includes(stage.side === 'left' ? 'strong 0.80 / weak 0.40' : 'strong 0.25 / weak 1.00'));
@@ -82,6 +82,18 @@ async function observeHaptics(evaluate: (script: string) => Promise<any>, panel:
     assert.equal(observation.other, stage.name === 'frames' ? 'playing' : 'idle');
   }
   panelObservations.push({stage:stage.name,...observation});
+  if (stage.name === 'delayed' || stage.name === 'playing') {
+    // The application keeps the same effect running throughout discovery and
+    // inspection. Its next phase (preemption or completion) must still arrive.
+    await panel('document.body.dataset.reloading="true"; location.reload();');
+    const recovered = () => panel(`return !document.body?.dataset.reloading &&
+      document.getElementById('leftControllerHaptics')?.textContent`);
+    await eventually(recovered, text => text === observation.text, 'rediscover ' + stage.name + ' effect', 4000);
+    await panel(`document.getElementById('inspector').open=true;
+      document.getElementById('leftControllerHaptics').textContent='';
+      document.getElementById('inspect').click();`);
+    await eventually(recovered, text => text === observation.text, 'inspect ' + stage.name + ' effect', 4000);
+  }
   if (capture && ['playing','right','frames'].includes(stage.name)) await capture(stage.side + '-' + stage.name);
   if (stage.name === 'frame-removed') assert.equal(observation.other, 'playing');
   if (['tab-routing','settings'].includes(stage.name)) {
@@ -283,7 +295,11 @@ try {
           } else {
             for (const value of [selected === 'immersive-vr' ? 'immersive-ar' : 'immersive-vr', selected]) {
               await panel.evaluate(value => {const m=document.querySelector('#questModeSelect') as HTMLSelectElement;m.value=value;m.dispatchEvent(new Event('change'));},value);
-              await eventually(() => worker.evaluate(async () => JSON.parse((await chrome.storage.local.get('webxr-extension'))['webxr-extension'] as string)), config => config.questMode === value, 'saved mode change');
+              // The first preference edit may still be reading shared storage.
+              await eventually(() => worker.evaluate(async () => {
+                const saved = (await chrome.storage.local.get('webxr-extension'))['webxr-extension'];
+                return saved === undefined ? undefined : JSON.parse(saved as string).questMode;
+              }), mode => mode === value, 'saved mode change');
             }
           }
         });

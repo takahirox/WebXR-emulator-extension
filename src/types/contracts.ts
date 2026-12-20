@@ -1,4 +1,4 @@
-import {isBridgeId, isIndex, readCommand, readPose, readState, type SessionRequest, type SessionRoute, type SessionQuery, type SessionStatus, type SessionProjection} from './session-bridge';
+import {isBridgeId, isIndex, readCommand, readHaptic, readPose, readState, type SessionRequest, type SessionRoute, type SessionQuery, type SessionStatus, type SessionProjection} from './session-bridge';
 
 /** Contracts shared across the panel, isolated content script, and injected page. */
 export type SessionMode = 'inline' | 'immersive-vr' | 'immersive-ar';
@@ -89,11 +89,7 @@ export function isDeviceMessage(value: unknown): value is ExtensionMessage {
     case 'webxr-startup':
     case 'device-enter-immersive':
     case 'device-leave-immersive': return true;
-    case 'device-haptics': return isController(value.objectName) &&
-      ['idle', 'delayed', 'playing'].includes(value.state as string) &&
-      ['sessionId', 'sourceId'].every(key => Number.isSafeInteger(value[key]) && (value[key] as number) > 0) &&
-      ['duration', 'startDelay', 'strongMagnitude', 'weakMagnitude'].every(key => typeof value[key] === 'number' && Number.isFinite(value[key]) && (value[key] as number) >= 0 && (value[key] as number) <= (key.endsWith('Magnitude') ? 1 : 5000)) &&
-      (value.duration as number) + (value.startDelay as number) <= 5000;
+    case 'device-haptics': return !!readHaptic(value);
     case 'device-pose': return !!readPose(value);
     case 'device-input-pose': return !!readPose(value) && isController(value.objectName);
     default: return false;

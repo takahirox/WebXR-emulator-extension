@@ -147,13 +147,15 @@ export default class ConfigurationManager {
     });
   }
 
-  storeToStorage() {
-    return new Promise<Record<string, string>>((resolve, reject) => {
-      const storedValue: Record<string, string> = {};
-      storedValue[this._storageKey] = this.serialize();
-      chrome.storage.local.set(storedValue, () => {
-        resolve(storedValue);
-      });
+  storePreference(update: (saved: ConfigurationManager) => boolean) {
+    // Panels share one storage entry. Serialize read-modify-write across tabs
+    // and apply only the user's edit, never this page's projected settings.
+    return navigator.locks.request(this._storageKey, async () => {
+      const saved = new ConfigurationManager(this._deviceDefinitions);
+      await saved.loadFromStorage();
+      if (update(saved)) {
+        await new Promise<void>(resolve => chrome.storage.local.set({[this._storageKey]: saved.serialize()}, resolve));
+      }
     });
   }
 

@@ -1,6 +1,6 @@
 # Android AR interaction and emulator architecture
 
-Decision record for [#71](https://github.com/takahirox/WebXR-emulator-extension/issues/71) against [dev at 074a535](https://github.com/takahirox/WebXR-emulator-extension/tree/074a53583e94df3b3a41693af24fe4c3c90e6e32). The [projection experiment](#projection-experiment) is historical. Step 5 adds both views to the installed extensions. Android AR still starts in Scene until the panel migration in step 6. See the [current controls](../README.md#how-to-control).
+Decision record for [#71](https://github.com/takahirox/WebXR-emulator-extension/issues/71) against [dev at 074a535](https://github.com/takahirox/WebXR-emulator-extension/tree/074a53583e94df3b3a41693af24fe4c3c90e6e32). The [projection experiment](#projection-experiment) is historical. Step 5 adds both views to the installed extensions. Step 6 makes Device / Touch the Android AR default. See the [current controls](../README.md#how-to-control).
 
 **Decision.** Keep the owned WebXR bindings and framebuffer path. Extract simulation and sensing incrementally. Replace the handheld interaction code and final presentation pass together. Start Android AR looking through the phone, with primary pointer input going to the application. Make the external camera a separate editing view. A view change is local presentation state for the current session.
 

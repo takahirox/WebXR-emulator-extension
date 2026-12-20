@@ -1,5 +1,5 @@
-import {readCommand, readPose, type SessionState} from '../types/session-bridge';
-import type { DeviceConfig, DeviceSize, SessionMode, EmulatedGamepad } from '../types/contracts';
+import {readCommand, readPose, type Diagnostics, type HapticSnapshot, type SessionState} from '../types/session-bridge';
+import type { DeviceConfig, DeviceSize, ImmersiveMode, SessionMode, EmulatedGamepad } from '../types/contracts';
 import type { PolyfillGlobal, BaseLayer, RenderState, Viewport } from '../types/polyfill';
 import {geometryAllocation, XRSpace} from './api/geometry';
 import type XRHitTestSource from './api/XRHitTestSource';
@@ -64,7 +64,7 @@ export default class EmulatedXRDevice extends XRDevice {
   stereoEffectEnabled: boolean;
   div: HTMLDivElement;
   handheld: boolean;
-  emulationMode: SessionMode;
+  emulationMode: ImmersiveMode;
   domOverlayPreview = false;
   domOverlayPreviewFlat = false;
   resolution: {width: number; height: number};
@@ -82,7 +82,7 @@ export default class EmulatedXRDevice extends XRDevice {
   hitTestResultsForTransientInput: Map<XRTransientInputHitTestSource, mat4[]>;
   // @TODO: write config parameter comment
 
-  constructor(global: PolyfillGlobal, config: DeviceConfig = {}) {
+  constructor(global: PolyfillGlobal, config: DeviceConfig, private snapshotHaptics: (sessionId: number) => HapticSnapshot[]) {
     super(global);
 
     this.sessions = new Map();
@@ -284,6 +284,7 @@ export default class EmulatedXRDevice extends XRDevice {
     const frame = sampleFrame(time, mode, viewer, this.scale,
       {...renderState, width: layer.framebufferWidth, height: layer.framebufferHeight});
     session.frame = frame;
+    session.frameNumber++;
     if (session.ar) this.roomFrame = this.room.frame(time);
     if (frame.matrices) session.matrices = frame.matrices;
     if (!session.immersive) return [];
@@ -387,7 +388,7 @@ export default class EmulatedXRDevice extends XRDevice {
     }
   }
 
-  endSession(sessionId: number) {
+  endSession(sessionId: number, reason?: 'profile-change') {
     const session = this.sessions.get(sessionId);
     if (!session || session.ended) return;
     session.ended = true;
@@ -410,7 +411,9 @@ export default class EmulatedXRDevice extends XRDevice {
       this.hitTestResultsForTransientInput.clear();
       this.dispatchEvent('@@webxr-polyfill/vr-present-end', sessionId);
       this._notifyLeaveImmersive();
-      this.publishSession();
+      // Keep the idle profile available when another frame takes over. During
+      // a device change, discovery will report the replacement profile instead.
+      this.publishSession(reason !== 'profile-change');
     }
     this.sessions.delete(sessionId);
   }
@@ -597,21 +600,36 @@ export default class EmulatedXRDevice extends XRDevice {
     this.notify('device-session-state', {revision: ++this.sessionRevision, state});
   }
 
-  private publishSession() {
+  private publishSession(includeDetails = false) {
     const session = this.immersiveSession;
+    const overlay = {domOverlayPreview: this.domOverlayPreview, domOverlayPreviewFlat: this.domOverlayPreviewFlat};
     if (!session || session.ended) {
-      this.notifySession({mode: null, sessionId: this.lastImmersiveId});
+      const profile = includeDetails ? {...overlay, handheld: this.handheld, mode: this.emulationMode,
+        stereoEffect: this.stereoEffectEnabled} : undefined;
+      this.notifySession({mode: null, sessionId: this.lastImmersiveId, profile});
       return;
     }
     const sessionId = session.id;
     const snapshot = ({position, orientation}: PoseSample) =>
       ({position: Array.from(position), quaternion: Array.from(orientation)});
     const camera = snapshot(this.cameraPose(session));
+    // Snapshot on transitions and Inspector requests, never stream XR frames.
+    const diagnostics: Diagnostics = {
+      frame: session.frameNumber,
+      features: [...session.enabledFeatures],
+      hall: !session.ar ? 'off' : this.room.hall ? 'ready' : session.roomError ? 'error' : 'loading',
+      inputs: this.handheld ? Number(!!session.screen) : this.gamepadInputSources.filter(input => input.active).length,
+      // Two bits per tracked slot, select followed by squeeze.
+      buttons: this.handheld ? 0 : this.gamepads.reduce((bits, pad, slot) =>
+        bits | (Number(pad.buttons[0].pressed) << (2 * slot)) | (Number(pad.buttons[1]?.pressed ?? false) << (2 * slot + 1)), 0)
+    };
     if (!this.handheld) {
-      this.notifySession({sessionId, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
-        handheld: false, device: camera, controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose))});
+      if (includeDetails) diagnostics.haptics = this.snapshotHaptics(sessionId);
+      this.notifySession({...overlay, sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
+        handheld: false, stereoEffect: this.stereoEffectEnabled, device: camera,
+        controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose))});
     } else if (session.ar && this.arScene) {
-      this.notifySession({sessionId, mode: 'immersive-ar', handheld: true,
+      this.notifySession({...overlay, sessionId, diagnostics, mode: 'immersive-ar', handheld: true,
         device: snapshot(this.tabletPose(session)), observer: camera,
         view: this.arScene.controls!.view, deviceTool: this.arScene.controls!.deviceTool, sceneTool: this.arScene.sceneTool});
     }
@@ -701,12 +719,14 @@ export default class EmulatedXRDevice extends XRDevice {
   // Set up event listeners. Events are sent from panel via background.
 
   _setupEventListeners() {
-    this.global.addEventListener('webxr-session-query', () => this.publishSession());
+    this.global.addEventListener('webxr-session-query', () => this.publishSession(true));
     this.global.addEventListener('webxr-session-command', event => {
       const sessionId = event.detail?.sessionId;
       const command = readCommand(event.detail?.command);
       const session = this.immersiveSession;
       if (!session || session.ended || session.id !== sessionId || !command) return;
+      if (command.kind === 'end-session') return this.endSession(session.id);
+      if (command.kind === 'inspect') return this.publishSession(true);
       if (!this.handheld && !('target' in command && command.target === 'device')) return;
 
       const controls = this.arScene?.controls;
@@ -737,7 +757,7 @@ export default class EmulatedXRDevice extends XRDevice {
 
       // Finish presentation before replacing its views, canvas, and input sources.
       for (const session of this.sessions.values()) {
-        if (session.immersive && !session.ended) this.endSession(session.id);
+        if (session.immersive && !session.ended) this.endSession(session.id, 'profile-change');
       }
       this.modes = config.modes || DEFAULT_MODES;
       this.features = config.features || [];
@@ -777,7 +797,10 @@ export default class EmulatedXRDevice extends XRDevice {
       if (this.handheld) return;
       const {objectName, buttonIndex, pressed} = event.detail;
       const slot = controllerSlot(objectName);
-      if (slot >= 0) this._updateInputButtonPressed(pressed, slot, buttonIndex);
+      if (slot >= 0) {
+        this._updateInputButtonPressed(pressed, slot, buttonIndex);
+        if (this.immersiveSession) this.publishSession();
+      }
     });
 
     this.global.addEventListener('webxr-stereo-effect', event => {
@@ -786,9 +809,13 @@ export default class EmulatedXRDevice extends XRDevice {
 
     this.global.addEventListener('webxr-virtual-room-response', async event => {
       const {sessionId, buffer} = event.detail ?? {};
-      if (!this.pendingRoom || sessionId !== this.pendingRoom || this.immersiveSession?.ended ||
-          this.immersiveSession?.id !== sessionId || !isRoomBuffer(buffer)) return;
-      if (await this.room.load(buffer, 'initial') && this.pendingRoom === sessionId) this.pendingRoom = undefined;
+      const session = this.immersiveSession;
+      if (!session || session.ended || sessionId !== this.pendingRoom || session.id !== sessionId) return;
+      const loaded = isRoomBuffer(buffer) && await this.room.load(buffer, 'initial');
+      if (session.ended || this.pendingRoom !== sessionId) return;
+      if (loaded) this.pendingRoom = undefined;
+      session.roomError = !loaded;
+      this.publishSession();
     });
   }
 };
@@ -797,6 +824,8 @@ export default class EmulatedXRDevice extends XRDevice {
 let SESSION_ID = 0;
 
 class Session {
+  frameNumber = 0;
+  roomError = false;
   // Scoped commands override shared startup transforms only until a legacy
   // edit of that target or the end of this session.
   cameraPose?: PoseSample;

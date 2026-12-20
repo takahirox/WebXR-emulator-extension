@@ -1,21 +1,34 @@
-import type {ImmersiveMode, Pose} from './contracts';
+import type {HapticState, ImmersiveMode, Pose} from './contracts';
 
 export type View = 'scene' | 'device';
 export type DeviceTool = 'touch' | 'move';
 export type SceneTool = 'translate' | 'rotate' | 'disabled';
 type PoseTarget = 'device' | 'observer';
 export type SessionCommand =
+  | {kind: 'inspect' | 'end-session'}
   | {kind: 'view'; view: View}
   | {kind: 'device-tool'; tool: DeviceTool}
   | {kind: 'scene-tool'; tool: SceneTool}
   | {kind: 'pose'; target: PoseTarget; pose: Pose}
   | {kind: 'reset'; target: PoseTarget};
 
-export type SessionState = {sessionId: number} & (
-  | {mode: null}
-  | {mode: ImmersiveMode; handheld: false; device: Pose; controllers: Pose[]}
-  | {mode: 'immersive-ar'; handheld: true; device: Pose; observer: Pose;
-     view: View; deviceTool: DeviceTool; sceneTool: SceneTool}
+export type HapticSnapshot = HapticState & {remaining: number};
+export interface Diagnostics {
+  frame: number;
+  hall: 'loading' | 'ready' | 'error' | 'off';
+  features: string[];
+  inputs: number;
+  buttons: number;
+  haptics?: HapticSnapshot[];
+}
+
+interface OverlaySettings {domOverlayPreview: boolean; domOverlayPreviewFlat: boolean}
+interface IdleProfile extends OverlaySettings {handheld: boolean; mode: ImmersiveMode; stereoEffect: boolean}
+export type SessionState = {sessionId: number; diagnostics?: Diagnostics} & (
+  | {mode: null; profile?: IdleProfile}
+  | (OverlaySettings & {mode: ImmersiveMode; handheld: false; stereoEffect: boolean; device: Pose; controllers: Pose[]})
+  | (OverlaySettings & {mode: 'immersive-ar'; handheld: true; device: Pose; observer: Pose;
+     view: View; deviceTool: DeviceTool; sceneTool: SceneTool})
 );
 
 export interface SessionRequest {sessionId: number; command: SessionCommand}
@@ -91,6 +104,7 @@ function isSceneTool(value: unknown): value is SceneTool { return value === 'tra
 export function readCommand(value: unknown): SessionCommand | undefined {
   if (!record(value)) return;
   const {kind, view, tool, target} = value;
+  if (kind === 'inspect' || kind === 'end-session') return {kind};
   if (kind === 'view' && isView(view)) return {kind, view};
   if (kind === 'device-tool' && isDeviceTool(tool)) return {kind, tool};
   if (kind === 'scene-tool' && isSceneTool(tool)) return {kind, tool};
@@ -102,17 +116,87 @@ export function readCommand(value: unknown): SessionCommand | undefined {
   }
 }
 
+function inRange(value: unknown, maximum: number): value is number {
+  return typeof value === 'number' && value >= 0 && value <= maximum;
+}
+
+export function readHaptic(value: unknown): HapticState | undefined {
+  if (!record(value)) return;
+  const {objectName, sessionId, sourceId, state, startDelay, duration, strongMagnitude, weakMagnitude} = value;
+  if ((objectName !== 'leftController' && objectName !== 'rightController') ||
+      !isIndex(sessionId) || !sessionId || !isIndex(sourceId) || !sourceId ||
+      (state !== 'idle' && state !== 'delayed' && state !== 'playing') ||
+      !inRange(startDelay, 5000) || !inRange(duration, 5000 - startDelay) ||
+      !inRange(strongMagnitude, 1) || !inRange(weakMagnitude, 1)) return;
+  return {objectName, sessionId, sourceId, state, startDelay, duration, strongMagnitude, weakMagnitude};
+}
+
+// Bound both array traversal and string sizes at the page boundary.
+function readDiagnostics(value: unknown, sessionId: number): Diagnostics | undefined {
+  if (!record(value)) return;
+  const {frame, hall, features, inputs, buttons} = value;
+  if (!isIndex(frame) || !isIndex(inputs) || inputs > 2 || !isIndex(buttons) || buttons > 15 ||
+      (hall !== 'loading' && hall !== 'ready' && hall !== 'error' && hall !== 'off') || !Array.isArray(features)) return;
+  const count = features.length;
+  if (!isIndex(count) || count > 32) return;
+  const names: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const name = features[index];
+    if (typeof name !== 'string' || !/^[a-z0-9-]{1,48}$/.test(name)) return;
+    names.push(name);
+  }
+  const diagnostics: Diagnostics = {frame, hall, features: names, inputs, buttons};
+  const effects = value.haptics;
+  if (effects !== undefined) {
+    if (!Array.isArray(effects)) return;
+    const count = effects.length;
+    if (!isIndex(count) || count > 2) return;
+    diagnostics.haptics = [];
+    for (let i = 0; i < count; i++) {
+      const entry = effects[i];
+      const effect = readHaptic(entry);
+      if (!effect || effect.sessionId !== sessionId || effect.state === 'idle') return;
+      const remaining = entry.remaining;
+      if (!inRange(remaining, effect.startDelay + effect.duration) || !remaining) return;
+      diagnostics.haptics.push({...effect, remaining});
+    }
+  }
+  return diagnostics;
+}
+
+function readOverlay(value: Record<string, unknown>) {
+  const {domOverlayPreview, domOverlayPreviewFlat} = value;
+  if (typeof domOverlayPreview === 'boolean' && typeof domOverlayPreviewFlat === 'boolean') {
+    return {domOverlayPreview, domOverlayPreviewFlat};
+  }
+}
+
 export function readState(value: unknown): SessionState | undefined {
   if (!record(value)) return;
   const {sessionId, mode, handheld} = value;
   if (!isIndex(sessionId)) return;
-  if (mode === null) return {sessionId, mode};
+  if (mode === null) {
+    const profile = value.profile;
+    if (profile === undefined) return {sessionId, mode};
+    if (!record(profile)) return;
+    const {handheld, mode: configuredMode, stereoEffect} = profile;
+    const overlay = readOverlay(profile);
+    if (!overlay || typeof handheld !== 'boolean' || typeof stereoEffect !== 'boolean' ||
+        (configuredMode !== 'immersive-ar' && (handheld || configuredMode !== 'immersive-vr'))) return;
+    return {sessionId, mode, profile: {...overlay, handheld, mode: configuredMode, stereoEffect}};
+  }
   if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr')) return;
+  const raw = value.diagnostics;
+  const diagnostics = readDiagnostics(raw, sessionId);
+  if (raw !== undefined && !diagnostics) return;
+  const overlay = readOverlay(value);
+  if (!overlay) return;
+  const info = diagnostics ? {...overlay, diagnostics} : overlay;
   const device = readPose(value.device);
   if (!device) return;
   if (handheld === false) {
-    const inputs = value.controllers;
-    if (!Array.isArray(inputs)) return;
+    const inputs = value.controllers, stereoEffect = value.stereoEffect;
+    if (!Array.isArray(inputs) || typeof stereoEffect !== 'boolean') return;
     const count = inputs.length;
     if (!isIndex(count) || count > 2) return;
     const controllers: Pose[] = [];
@@ -121,12 +205,12 @@ export function readState(value: unknown): SessionState | undefined {
       if (!pose) return;
       controllers.push(pose);
     }
-    return {sessionId, mode, handheld, device, controllers};
+    return {...info, sessionId, mode, handheld, stereoEffect, device, controllers};
   }
   const {view, deviceTool, sceneTool} = value;
   const observer = readPose(value.observer);
   if (mode === 'immersive-ar' && handheld === true && observer &&
       isView(view) && isDeviceTool(deviceTool) && isSceneTool(sceneTool)) {
-    return {sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool};
+    return {...info, sessionId, mode, handheld, device, observer, view, deviceTool, sceneTool};
   }
 }
