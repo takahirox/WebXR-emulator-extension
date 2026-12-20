@@ -32221,7 +32221,7 @@ void main() {
                   throw new DOMException('Unsupported reference space.', 'NotSupportedError');
           }
       }
-      endSession(sessionId) {
+      endSession(sessionId, reason) {
           const session = this.sessions.get(sessionId);
           if (!session || session.ended)
               return;
@@ -32249,7 +32249,7 @@ void main() {
               this.hitTestResultsForTransientInput.clear();
               this.dispatchEvent('@@webxr-polyfill/vr-present-end', sessionId);
               this._notifyLeaveImmersive();
-              this.publishSession();
+              this.publishSession(reason !== 'profile-change');
           }
           this.sessions.delete(sessionId);
       }
@@ -32408,11 +32408,11 @@ void main() {
       notifySession(state) {
           this.notify('device-session-state', { revision: ++this.sessionRevision, state });
       }
-      publishSession(discovery = false) {
+      publishSession(includeDetails = false) {
           const session = this.immersiveSession;
           const overlay = { domOverlayPreview: this.domOverlayPreview, domOverlayPreviewFlat: this.domOverlayPreviewFlat };
           if (!session || session.ended) {
-              const profile = discovery ? { ...overlay, handheld: this.handheld, mode: this.emulationMode,
+              const profile = includeDetails ? { ...overlay, handheld: this.handheld, mode: this.emulationMode,
                   stereoEffect: this.stereoEffectEnabled } : undefined;
               this.notifySession({ mode: null, sessionId: this.lastImmersiveId, profile });
               return;
@@ -32428,7 +32428,7 @@ void main() {
               buttons: this.handheld ? 0 : this.gamepads.reduce((bits, pad, slot) => { var _a, _b; return bits | (Number(pad.buttons[0].pressed) << (2 * slot)) | (Number((_b = (_a = pad.buttons[1]) === null || _a === void 0 ? void 0 : _a.pressed) !== null && _b !== void 0 ? _b : false) << (2 * slot + 1)); }, 0)
           };
           if (!this.handheld) {
-              if (discovery)
+              if (includeDetails)
                   diagnostics.haptics = this.snapshotHaptics(sessionId);
               this.notifySession({ ...overlay, sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
                   handheld: false, stereoEffect: this.stereoEffectEnabled, device: camera,
@@ -32571,7 +32571,7 @@ void main() {
               const config = event.detail.deviceDefinition;
               for (const session of this.sessions.values()) {
                   if (session.immersive && !session.ended)
-                      this.endSession(session.id);
+                      this.endSession(session.id, 'profile-change');
               }
               this.modes = config.modes || DEFAULT_MODES;
               this.features = config.features || [];
