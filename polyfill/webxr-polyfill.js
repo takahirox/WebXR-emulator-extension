@@ -32407,10 +32407,12 @@ void main() {
       notifySession(state) {
           this.notify('device-session-state', { revision: ++this.sessionRevision, state });
       }
-      publishSession() {
+      publishSession(discovery = false) {
           const session = this.immersiveSession;
           if (!session || session.ended) {
-              this.notifySession({ mode: null, sessionId: this.lastImmersiveId });
+              const profile = discovery ? { handheld: this.handheld, mode: this.emulationMode,
+                  stereoEffect: this.stereoEffectEnabled } : undefined;
+              this.notifySession({ mode: null, sessionId: this.lastImmersiveId, profile });
               return;
           }
           const sessionId = session.id;
@@ -32425,7 +32427,8 @@ void main() {
           };
           if (!this.handheld) {
               this.notifySession({ sessionId, diagnostics, mode: session.ar ? 'immersive-ar' : 'immersive-vr',
-                  handheld: false, device: camera, controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose)) });
+                  handheld: false, stereoEffect: this.stereoEffectEnabled, device: camera,
+                  controllers: this.gamepads.map(gamepad => snapshot(gamepad.pose)) });
           }
           else if (session.ar && this.arScene) {
               this.notifySession({ sessionId, diagnostics, mode: 'immersive-ar', handheld: true,
@@ -32517,7 +32520,7 @@ void main() {
           }
       }
       _setupEventListeners() {
-          this.global.addEventListener('webxr-session-query', () => this.publishSession());
+          this.global.addEventListener('webxr-session-query', () => this.publishSession(true));
           this.global.addEventListener('webxr-session-command', event => {
               var _a, _b, _c, _d;
               const sessionId = (_a = event.detail) === null || _a === void 0 ? void 0 : _a.sessionId;

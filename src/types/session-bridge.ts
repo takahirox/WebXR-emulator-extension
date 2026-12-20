@@ -20,9 +20,10 @@ export interface Diagnostics {
   buttons: number;
 }
 
+interface IdleProfile {handheld: boolean; mode: ImmersiveMode; stereoEffect: boolean}
 export type SessionState = {sessionId: number; diagnostics?: Diagnostics} & (
-  | {mode: null}
-  | {mode: ImmersiveMode; handheld: false; device: Pose; controllers: Pose[]}
+  | {mode: null; profile?: IdleProfile}
+  | {mode: ImmersiveMode; handheld: false; stereoEffect: boolean; device: Pose; controllers: Pose[]}
   | {mode: 'immersive-ar'; handheld: true; device: Pose; observer: Pose;
      view: View; deviceTool: DeviceTool; sceneTool: SceneTool}
 );
@@ -133,7 +134,15 @@ export function readState(value: unknown): SessionState | undefined {
   if (!record(value)) return;
   const {sessionId, mode, handheld} = value;
   if (!isIndex(sessionId)) return;
-  if (mode === null) return {sessionId, mode};
+  if (mode === null) {
+    const profile = value.profile;
+    if (profile === undefined) return {sessionId, mode};
+    if (!record(profile)) return;
+    const {handheld, mode: configuredMode, stereoEffect} = profile;
+    if (typeof handheld !== 'boolean' || typeof stereoEffect !== 'boolean' ||
+        (configuredMode !== 'immersive-ar' && (handheld || configuredMode !== 'immersive-vr'))) return;
+    return {sessionId, mode, profile: {handheld, mode: configuredMode, stereoEffect}};
+  }
   if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr')) return;
   const raw = value.diagnostics;
   const diagnostics = readDiagnostics(raw);
@@ -142,8 +151,8 @@ export function readState(value: unknown): SessionState | undefined {
   const device = readPose(value.device);
   if (!device) return;
   if (handheld === false) {
-    const inputs = value.controllers;
-    if (!Array.isArray(inputs)) return;
+    const inputs = value.controllers, stereoEffect = value.stereoEffect;
+    if (!Array.isArray(inputs) || typeof stereoEffect !== 'boolean') return;
     const count = inputs.length;
     if (!isIndex(count) || count > 2) return;
     const controllers: Pose[] = [];
@@ -152,7 +161,7 @@ export function readState(value: unknown): SessionState | undefined {
       if (!pose) return;
       controllers.push(pose);
     }
-    return {...info, sessionId, mode, handheld, device, controllers};
+    return {...info, sessionId, mode, handheld, stereoEffect, device, controllers};
   }
   const {view, deviceTool, sceneTool} = value;
   const observer = readPose(value.observer);

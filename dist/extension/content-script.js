@@ -237,8 +237,18 @@
         const { sessionId, mode, handheld } = value;
         if (!isIndex(sessionId))
             return;
-        if (mode === null)
-            return { sessionId, mode };
+        if (mode === null) {
+            const profile = value.profile;
+            if (profile === undefined)
+                return { sessionId, mode };
+            if (!record(profile))
+                return;
+            const { handheld, mode: configuredMode, stereoEffect } = profile;
+            if (typeof handheld !== 'boolean' || typeof stereoEffect !== 'boolean' ||
+                (configuredMode !== 'immersive-ar' && (handheld || configuredMode !== 'immersive-vr')))
+                return;
+            return { sessionId, mode, profile: { handheld, mode: configuredMode, stereoEffect } };
+        }
         if (!sessionId || (mode !== 'immersive-ar' && mode !== 'immersive-vr'))
             return;
         const raw = value.diagnostics;
@@ -250,8 +260,8 @@
         if (!device)
             return;
         if (handheld === false) {
-            const inputs = value.controllers;
-            if (!Array.isArray(inputs))
+            const inputs = value.controllers, stereoEffect = value.stereoEffect;
+            if (!Array.isArray(inputs) || typeof stereoEffect !== 'boolean')
                 return;
             const count = inputs.length;
             if (!isIndex(count) || count > 2)
@@ -263,7 +273,7 @@
                     return;
                 controllers.push(pose);
             }
-            return { ...info, sessionId, mode, handheld, device, controllers };
+            return { ...info, sessionId, mode, handheld, stereoEffect, device, controllers };
         }
         const { view, deviceTool, sceneTool } = value;
         const observer = readPose(value.observer);
