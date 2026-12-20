@@ -28,6 +28,35 @@ function WebXRPolyfillInjection() {
       else
           gl.colorMask(r, g, b, a);
   }
+  function releaseCoverage(gl, draws) {
+      for (const draw of draws)
+          if (!--draw.users)
+              gl.deleteQuery(draw.query);
+      draws.length = 0;
+  }
+  const segments = new WeakMap();
+  const queryOwners = new WeakMap();
+  function pauseOcclusion(gl, draw) {
+      for (const target of [gl.ANY_SAMPLES_PASSED, gl.ANY_SAMPLES_PASSED_CONSERVATIVE]) {
+          const app = gl.getQuery(target, gl.CURRENT_QUERY);
+          if (!app)
+              continue;
+          const next = gl.createQuery();
+          if (!next)
+              return null;
+          gl.endQuery(target);
+          let group = segments.get(app);
+          if (!group)
+              segments.set(app, group = { gl, parts: [] });
+          if (draw) {
+              draw.users++;
+              group.parts.push(draw);
+          }
+          group.parts.push({ query: next, users: 1 });
+          queryOwners.set(next, app);
+          return () => gl.beginQuery(target, next);
+      }
+  }
   class ColorWrites {
       constructor(gl, texture, width, height) {
           this.gl = gl;
@@ -41,16 +70,10 @@ function WebXRPolyfillInjection() {
           this.draws = [];
           this.deferred = [];
       }
-      release(draws) {
-          for (const draw of draws)
-              if (!--draw.users)
-                  this.gl.deleteQuery(draw.query);
-          draws.length = 0;
-      }
       discardQueries() {
-          this.release(this.draws);
+          releaseCoverage(this.gl, this.draws);
           for (const frame of this.deferred)
-              this.release(frame.draws);
+              releaseCoverage(this.gl, frame.draws);
           this.deferred.length = 0;
       }
       dispose() {
@@ -141,7 +164,7 @@ function WebXRPolyfillInjection() {
                   break;
               if (frame.draws.some(({ query }) => gl.getQueryParameter(query, gl.QUERY_RESULT)))
                   submitted = frame.view;
-              this.release(frame.draws);
+              releaseCoverage(gl, frame.draws);
               this.deferred.shift();
           }
           if (this.draws.length) {
@@ -170,13 +193,15 @@ function WebXRPolyfillInjection() {
   }
   const errors = new WeakMap();
   let privileged = 0;
-  function compositorOperation(action) {
+  function compositorOperation(action, gl) {
+      const resume = gl && projections.has(gl) ? pauseOcclusion(gl) : undefined;
       privileged++;
       try {
           return action();
       }
       finally {
           privileged--;
+          resume === null || resume === void 0 ? void 0 : resume();
       }
   }
   function ownFramebuffer(framebuffer, owner) { owners.set(framebuffer, owner); }
@@ -275,6 +300,7 @@ function WebXRPolyfillInjection() {
                   return;
           }
           let coverage;
+          let resume;
           for (const [index, texture] of colors) {
               const target = (_a = projections.get(gl)) === null || _a === void 0 ? void 0 : _a.get(texture);
               if (!target || target.dirty)
@@ -323,11 +349,16 @@ function WebXRPolyfillInjection() {
                   (writes !== null && writes !== void 0 ? writes : (writes = [])).push(target);
                   continue;
               }
-              if (draw && !coverage && !gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) &&
-                  !gl.getQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, gl.CURRENT_QUERY)) {
+              if (draw && !coverage) {
                   const query = gl.createQuery();
-                  if (query)
+                  if (query) {
                       coverage = { query, users: 0 };
+                      resume = pauseOcclusion(gl, coverage);
+                      if (resume === null) {
+                          gl.deleteQuery(query);
+                          coverage = undefined;
+                      }
+                  }
               }
               target.beforeWrite(coverage);
           }
@@ -339,7 +370,7 @@ function WebXRPolyfillInjection() {
           }
           if (coverage) {
               gl.beginQuery(gl.ANY_SAMPLES_PASSED, coverage.query);
-              return () => gl.endQuery(gl.ANY_SAMPLES_PASSED);
+              return () => { gl.endQuery(gl.ANY_SAMPLES_PASSED); resume === null || resume === void 0 ? void 0 : resume(); };
           }
       };
       const wrap = (name, guard, fallback, writes = false) => {
@@ -366,6 +397,40 @@ function WebXRPolyfillInjection() {
               }
           };
       };
+      if (prototype.getQuery) {
+          const { getQuery, getQueryParameter } = prototype;
+          prototype.getQuery = function (...args) {
+              var _a;
+              const current = getQuery.apply(this, args);
+              return (_a = queryOwners.get(current)) !== null && _a !== void 0 ? _a : current;
+          };
+          prototype.getQueryParameter = function (...args) {
+              const [query, pname] = args;
+              const group = segments.get(query);
+              if (!group || group.gl !== this)
+                  return getQueryParameter.apply(this, args);
+              const { parts } = group;
+              const last = parts[parts.length - 1].query;
+              const value = getQueryParameter.call(this, last, pname);
+              if (pname !== this.QUERY_RESULT || value !== 0 ||
+                  !getQueryParameter.call(this, last, this.QUERY_RESULT_AVAILABLE))
+                  return value;
+              return getQueryParameter.call(this, query, pname) ||
+                  Number(parts.some(part => getQueryParameter.call(this, part.query, pname)));
+          };
+          for (const name of ['beginQuery', 'deleteQuery']) {
+              wrap(name, (gl, args) => {
+                  const query = args[name === 'beginQuery' ? 1 : 0];
+                  const group = segments.get(query);
+                  if ((group === null || group === void 0 ? void 0 : group.gl) !== gl)
+                      return;
+                  return onSuccess(gl, () => {
+                      segments.delete(query);
+                      releaseCoverage(group.gl, group.parts);
+                  });
+              });
+          }
+      }
       for (const name of ['framebufferTexture2D', 'framebufferRenderbuffer', 'framebufferTextureLayer', 'getFramebufferAttachmentParameter']) {
           wrap(name, (gl, args) => {
               var _a;
@@ -3053,7 +3118,7 @@ function WebXRPolyfillInjection() {
           const texture = gl.getParameter(gl.TEXTURE_BINDING_2D);
           const sampler = gl.getParameter(gl.SAMPLER_BINDING);
           try {
-              compositorOperation(action);
+              compositorOperation(action, gl);
           }
           finally {
               gl.bindSampler(0, sampler);
