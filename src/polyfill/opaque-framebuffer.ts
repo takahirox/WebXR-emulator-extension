@@ -27,6 +27,15 @@ export function compositorOperation<T>(action: () => T): T {
 }
 export function ownFramebuffer(framebuffer: WebGLFramebuffer, owner: OpaqueFramebuffer) { owners.set(framebuffer, owner); }
 
+// Map the clipped destination back through the original blit, including flips.
+// Touching the source boundary alone doesn't transfer any pixels.
+function overlapsBlitSource(src0: number, src1: number, dst0: number, dst1: number,
+                            low: number, high: number, size = Infinity) {
+  const sourceAt = (d: number) => src0 + (d - dst0) * (src1 - src0) / (dst1 - dst0);
+  const a = sourceAt(low), b = sourceAt(high);
+  return Math.max(a, b) > 0 && Math.min(a, b) < size;
+}
+
 export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingContext | typeof WebGL2RenderingContext) {
   const prototype = Context.prototype as unknown as Record<string, (...args: any[]) => any>;
   const nativeGetError = prototype.getError;
@@ -72,11 +81,9 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     if (name === 'clear' && !(args[0] & gl.COLOR_BUFFER_BIT)) return;
     const blit = name === 'blitFramebuffer';
     if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3])) return;
-    if (blit) {
-      const size = readSize(gl);
-      if (Math.max(args[0], args[2]) <= 0 || Math.max(args[1], args[3]) <= 0 ||
-          (size && (Math.min(args[0], args[2]) >= size.width || Math.min(args[1], args[3]) >= size.height))) return;
-    }
+    const source = blit ? readSize(gl) : undefined;
+    const triangles = (name.startsWith('draw') || name.startsWith('multiDraw')) &&
+      (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
     if (name.startsWith('draw')) {
       const arrays = name.startsWith('drawArrays');
       const count = arrays ? args[2] : name === 'drawRangeElements' ? args[3] : args[1];
@@ -84,6 +91,8 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     }
     for (const [index, target] of colors) {
       if (target.dirty) continue;
+      if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
+          nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK) return;
       if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
       if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE) continue;
       if (!blit && (nativeGetParameter.call(gl, gl.RASTERIZER_DISCARD) || !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean))) continue;
@@ -106,6 +115,8 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         bottom = Math.max(bottom, y); top = Math.min(top, y + height);
       }
       if (left >= right || bottom >= top) continue;
+      if (blit && (!overlapsBlitSource(args[0], args[2], args[4], args[6], left, right, source?.width) ||
+                   !overlapsBlitSource(args[1], args[3], args[5], args[7], bottom, top, source?.height))) continue;
       target.dirty = true;
     }
   };
