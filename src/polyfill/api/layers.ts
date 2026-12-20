@@ -211,11 +211,17 @@ export class XRWebGLBinding {
     _session._assertLive(); if (_session._mode === 'inline') invalidState('XRWebGLBinding requires an immersive session.');
     interfaceBrands.bindingSubImages.set(this, this.allocateViewSubImage.bind(this));
     this._presentation = new XRWebGLLayer(_session, _context, {antialias: false});
-    _session.addEventListener('end', () => {
-      for (const layer of this.layers) layer.destroy();
-      if (_context instanceof WebGL2RenderingContext) { _context.deleteFramebuffer(this.framebuffer); _context.deleteProgram(this.program); _context.deleteVertexArray(this.vao); }
-      this.layers.clear();
-    }, {once: true});
+    _session._webglBindings.add(this);
+  }
+  _dispose() {
+    for (const layer of this.layers) layer.destroy();
+    this.layers.clear();
+    const gl = this._context;
+    if (gl instanceof WebGL2RenderingContext) {
+      gl.deleteFramebuffer(this.framebuffer);
+      gl.deleteProgram(this.program);
+      gl.deleteVertexArray(this.vao);
+    }
   }
   _gl2(): GL { if (!(this._context instanceof WebGL2RenderingContext)) unsupported('Simulated composition layers require WebGL2.'); return this._context as GL; }
   private assert() { this._session._assertLive(); if (this._context.isContextLost()) invalidState('WebGL context is lost.'); }
