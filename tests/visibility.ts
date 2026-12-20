@@ -259,11 +259,34 @@ export async function visibilityCases(mode: SessionMode) {
         !session._device.arScene && !session._webglLayers.size && !attached.has(session.visibilityListener),
         'hidden loss releases presentation and listeners despite app context restoration');
       await nativeVisibility('visible');
-      const restart = await create(mode, 'restart', [0, 1, 0]);
+      let restart = await create(mode, 'restart', [0, 1, 0]);
       draw(restart, 0);
       await waitFor(() => restart.calls.length === 1, 'render after hidden loss');
       check(ends === 1 && !restart.session.inputSources.length && restart.session._device.arScene.renderer.domElement !== preview,
         'loss ends once and restart has a fresh presentation and inputs');
+      for (const state of [{baseLayer: null}, {layers: []}]) {
+        const label = JSON.stringify(state);
+        const current = restart;
+        const renderer = current.session._device.arScene.renderer;
+        const dispose = renderer.dispose;
+        let disposals = 0, endEvents = 0;
+        renderer.dispose = function() { disposals++; return dispose.call(this); };
+        current.session.addEventListener('end', () => endEvents++);
+        // Run once before the layer's loss listener and once after it.
+        current.canvas.addEventListener('webglcontextlost', () => current.session.updateRenderState(state),
+          {once: true, capture: 'layers' in state});
+        current.gl.getExtension('WEBGL_lose_context')!.loseContext();
+        await waitFor(() => endEvents === 1, 'shutdown after loss with ' + label);
+        check(current.session.ended && !renderer.domElement.isConnected && !current.session._device.arScene &&
+          !current.session._webglLayers.size && !attached.has(current.session.visibilityListener),
+          'empty state releases presentation and listeners ' + label);
+        current.canvas.remove();
+        restart = await create(mode, 'restart after ' + label, [0, 1, 0]);
+        draw(restart, 0);
+        await waitFor(() => restart.calls.length === 1, 'render after ' + label);
+        check(endEvents === 1 && disposals === 1 && !restart.session.inputSources.length &&
+          restart.session._device.arScene.renderer !== renderer, 'single shutdown and fresh restart ' + label);
+      }
       await restart.session.end();
       canvas.remove(); restart.canvas.remove();
     }

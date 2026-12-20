@@ -17,8 +17,25 @@ function WebXRPolyfillInjection() {
           this.pending = false;
           this.cached = false;
           this.framebuffer = null;
+          this.draws = [];
+          this.deferred = [];
       }
-      dispose() { this.gl.deleteFramebuffer(this.framebuffer); }
+      release(draws) {
+          for (const draw of draws)
+              if (!--draw.users)
+                  this.gl.deleteQuery(draw.query);
+          draws.length = 0;
+      }
+      discardQueries() {
+          this.release(this.draws);
+          for (const frame of this.deferred)
+              this.release(frame.draws);
+          this.deferred.length = 0;
+      }
+      dispose() {
+          this.discardQueries();
+          this.gl.deleteFramebuffer(this.framebuffer);
+      }
       read(pixels) {
           const gl = this.gl;
           compositorOperation(() => {
@@ -55,15 +72,20 @@ function WebXRPolyfillInjection() {
           }
           return this.before;
       }
-      beforeWrite() {
-          this.snapshot();
+      beforeWrite(draw) {
+          if (!this.pending)
+              this.snapshot();
           this.pending = true;
+          if (draw) {
+              draw.users++;
+              this.draws.push(draw);
+          }
       }
       contributes() {
           var _a;
           return (_a = this.visible) !== null && _a !== void 0 ? _a : (this.visible = this.snapshot().some(pixel => pixel !== 0));
       }
-      consume() {
+      pixelsChanged() {
           var _a;
           const { dirty, pending } = this;
           this.dirty = this.pending = false;
@@ -84,6 +106,28 @@ function WebXRPolyfillInjection() {
                   return true;
               }
           return false;
+      }
+      consume(view) {
+          if (this.pixelsChanged()) {
+              this.discardQueries();
+              return view;
+          }
+          const gl = this.gl;
+          let submitted;
+          while (this.deferred.length) {
+              const frame = this.deferred[0];
+              if (!frame.draws.every(({ query }) => gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE)))
+                  break;
+              if (frame.draws.some(({ query }) => gl.getQueryParameter(query, gl.QUERY_RESULT)))
+                  submitted = frame.view;
+              this.release(frame.draws);
+              this.deferred.shift();
+          }
+          if (this.draws.length) {
+              this.deferred.push({ view, draws: this.draws });
+              this.draws = [];
+          }
+          return submitted;
       }
   }
   const projections = new WeakMap();
@@ -168,9 +212,10 @@ function WebXRPolyfillInjection() {
               if (count === 0 || (name.includes('Instanced') && args[arrays ? 3 : 4] === 0))
                   return;
           }
+          let coverage;
           for (const [index, texture] of colors) {
               const target = (_a = projections.get(gl)) === null || _a === void 0 ? void 0 : _a.get(texture);
-              if (!target || target.dirty || ((draw || blit) && target.pending))
+              if (!target || target.dirty || (blit && target.pending))
                   continue;
               if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
                   nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK)
@@ -204,10 +249,20 @@ function WebXRPolyfillInjection() {
               }
               if (left >= right || bottom >= top)
                   continue;
+              if (draw && !coverage && !gl.getQuery(gl.ANY_SAMPLES_PASSED, gl.CURRENT_QUERY) &&
+                  !gl.getQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, gl.CURRENT_QUERY)) {
+                  const query = gl.createQuery();
+                  if (query)
+                      coverage = { query, users: 0 };
+              }
               if (draw || blit)
-                  target.beforeWrite();
+                  target.beforeWrite(coverage);
               else
                   target.dirty = true;
+          }
+          if (coverage) {
+              gl.beginQuery(gl.ANY_SAMPLES_PASSED, coverage.query);
+              return () => gl.endQuery(gl.ANY_SAMPLES_PASSED);
           }
       };
       const wrap = (name, guard, fallback, writes = false) => {
@@ -220,9 +275,13 @@ function WebXRPolyfillInjection() {
                   queueError(this, error);
                   return fallback;
               }
-              if (!privileged && writes)
-                  markDraw(this, name, args);
-              return original.apply(this, args);
+              const finish = !privileged && writes ? markDraw(this, name, args) : undefined;
+              try {
+                  return original.apply(this, args);
+              }
+              finally {
+                  finish === null || finish === void 0 ? void 0 : finish();
+              }
           };
       };
       for (const name of ['framebufferTexture2D', 'framebufferRenderbuffer', 'framebufferTextureLayer', 'getFramebufferAttachmentParameter']) {
@@ -303,9 +362,13 @@ function WebXRPolyfillInjection() {
                           queueError(gl, gl.INVALID_FRAMEBUFFER_OPERATION);
                           return;
                       }
-                      if (!privileged && !attachment)
-                          markDraw(gl, key, args);
-                      return original.apply(extension, args);
+                      const finish = !privileged && !attachment ? markDraw(gl, key, args) : undefined;
+                      try {
+                          return original.apply(extension, args);
+                      }
+                      finally {
+                          finish === null || finish === void 0 ? void 0 : finish();
+                      }
                   };
               }
           }
@@ -2741,6 +2804,7 @@ function WebXRPolyfillInjection() {
           });
       }
       _compose(frame, layers) {
+          var _a;
           const gl = this._gl2();
           const pose = frame.getViewerPose(this._session._viewer);
           let submitted;
@@ -2751,10 +2815,8 @@ function WebXRPolyfillInjection() {
                   const image = projectionImages.get(layer._color);
                   if (!image)
                       continue;
-                  if (image.writes.consume()) {
-                      const world = this._session._device.getBasePoseMatrix(this._session._id);
-                      image.view = { world, projection: projectionData(pose.views[0]) };
-                  }
+                  const world = this._session._device.getBasePoseMatrix(this._session._id);
+                  image.view = (_a = image.writes.consume({ world, projection: projectionData(pose.views[0]) })) !== null && _a !== void 0 ? _a : image.view;
                   if (layer.opacity > 0 && image.view &&
                       (!submitted || !layer.blendTextureSourceAlpha || image.writes.contributes()))
                       submitted = image.view;
@@ -33382,11 +33444,15 @@ void main() {
           }
           _onLayerLost(layer) {
               var _a;
-              if (this._mode !== 'immersive-ar' || this.presentationFor((_a = this.pendingRenderState) !== null && _a !== void 0 ? _a : this.renderState) !== layer)
+              if (this._mode !== 'immersive-ar' || (this.presentation !== layer &&
+                  this.presentationFor((_a = this.pendingRenderState) !== null && _a !== void 0 ? _a : this.renderState) !== layer))
                   return;
               setTimeout(() => {
                   var _a;
-                  if (!this.ended && this.presentationFor((_a = this.pendingRenderState) !== null && _a !== void 0 ? _a : this.renderState) === layer)
+                  if (this.ended)
+                      return;
+                  const next = this.presentationFor((_a = this.pendingRenderState) !== null && _a !== void 0 ? _a : this.renderState);
+                  if (!next || !this._webglLayers.has(next) || next.context.isContextLost())
                       void this.end();
               }, 0);
           }

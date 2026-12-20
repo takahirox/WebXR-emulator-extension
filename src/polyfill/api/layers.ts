@@ -1,5 +1,5 @@
 import {XRFramebuffer, convertWebGLLayerOptions} from '../xr-framebuffer';
-import {compositorOperation, releaseProjection, trackProjection} from '../opaque-framebuffer';
+import {compositorOperation, releaseProjection, trackProjection, type SubmittedView} from '../opaque-framebuffer';
 import {mat4} from 'gl-matrix';
 import {eyeViewport, quadProjection} from '../math/views';
 import {XRReferenceSpace, XRSpace, XRRigidTransform, transformMatrix, transformObjects, XRView, XRViewport, viewState, projectionData, geometryAllocation, enumerableMembers, sessionObjects, frameObjects, compatibleContexts, invalidState, unsupported} from './geometry';
@@ -96,7 +96,6 @@ function validateLayerSpace(session: XRSession, space: XRSpace) {
   return space;
 }
 const projectionAllocation = Symbol();
-type SubmittedView = {world: mat4; projection: mat4};
 const projectionImages = new WeakMap<WebGLTexture, {writes: ReturnType<typeof trackProjection>; view?: SubmittedView}>();
 export class XRCompositionLayer extends XRLayer {
   declare readonly layout: string;
@@ -330,10 +329,8 @@ export class XRWebGLBinding {
       if (layer._destroyed) continue;
       const image = projectionImages.get(layer._color);
       if (!image) continue;
-      if (image.writes.consume()) {
-        const world = this._session._device.getBasePoseMatrix(this._session._id);
-        image.view = {world, projection: projectionData(pose.views[0])};
-      }
+      const world = this._session._device.getBasePoseMatrix(this._session._id);
+      image.view = image.writes.consume({world, projection: projectionData(pose.views[0])}) ?? image.view;
       // Only inspect pixels when a blended foreground could displace a
       // retained camera. A transparent layer still has its own view for reuse.
       if (layer.opacity > 0 && image.view &&
