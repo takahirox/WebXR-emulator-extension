@@ -125,6 +125,29 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.useProgram(null);
     };
+    t.transfer = (blit: boolean, empty: boolean) => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      if (blit) {
+        const read = gl.createFramebuffer(), texture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 2, 2);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+        gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, read);
+        gl.clearColor(0, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer);
+        // The flipped source either misses the attachment or overlaps its last column.
+        gl.blitFramebuffer(3, 0, empty ? 2 : 1, 2, 110, 700, 142, 740, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        gl.deleteFramebuffer(read); gl.deleteTexture(texture);
+      } else {
+        const texture = gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        const red = new Uint8Array(40 * 40 * 4);
+        for (let i = 0; i < red.length; i += 4) red[i] = red[i + 3] = 255;
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 115, 700, empty ? 0 : 40, 40, gl.RGBA, gl.UNSIGNED_BYTE, red);
+      }
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    };
     s.addEventListener('end', () => gl.deleteProgram(program));
   }
   const frame = (_: number, f: any) => {
@@ -181,10 +204,13 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         t.drawTriangle(0, -image.colorTextureHeight);
       }
     }
+    if (t.freeze) {
+      t.frozenViewer = local.getOffsetReferenceSpace(pose.transform);
+      t.frozenProjection = t.projection;
+      t.retainedPose = t.pose;
+    }
     if (t.draw) {
       if (t.freeze) {
-        t.frozenViewer = local.getOffsetReferenceSpace(pose.transform);
-        t.frozenProjection = t.projection;
         if (quad) {
           // Put an opaque blue quad over the green marker, half a metre
           // from the submitted camera. Its space stays fixed as the phone moves.
@@ -425,6 +451,30 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   assert(await run('return t.s.inputSources.length===0 && t.ar.controls.deviceTool==="touch"'));
   await run("t.command({kind:'scene-tool',tool:'disabled'})");
   await checkFrozenImage(true);
+  await run(`const [back,front,quad]=t.s.renderState.layers;
+    back.opacity=1;front.blendTextureSourceAlpha=false;quad.opacity=0;await t.next()`);
+  const checkCamera = async (label: string, retained: boolean) => {
+    assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), await run(retained ? 'return t.retainedPose' : 'return t.pose'), label + ' pose');
+    assert.deepEqual(await run('return t.ar.tabletCamera.projectionMatrix.elements'), await run(retained ? 'return t.frozenProjection' : 'return t.projection'), label + ' projection');
+    await checkPick('device');
+  };
+  await checkCamera('opaque foreground projection', false);
+  let marker = [0, 255, 0, 255];
+  for (const blit of [false, true]) {
+    const operation = blit ? 'blitFramebuffer' : 'texSubImage2D';
+    await run(`t.freeze=true;await t.next();t.freeze=false;
+      t.command({kind:'pose',target:'device',pose:{position:[${blit ? 0.25 : 0.18},1.6,-0.2],quaternion:[0,0,0,1]}});
+      t.s.updateRenderState({depthNear:${blit ? 0.3 : 0.25}});await t.next()`);
+    for (const empty of [true, false]) {
+      if (!empty) marker = blit ? [0, 0, 255, 255] : [255, 0, 0, 255];
+      const label = (empty ? 'empty ' : 'successful ') + operation;
+      const pixel = await run(`t.s.requestAnimationFrame(()=>t.transfer(${blit},${empty}));return (await t.pixels())[0]`);
+      assert.equal(await run('return t.gl.getError()'), 0, label);
+      assert.deepEqual(pixel, marker, label + ' marker');
+      if (!empty) await run('t.frozenViewer=t.frozenProjection=null');
+      await checkCamera(label, empty);
+    }
+  }
   assert(await run(`return new Promise(resolve => {
     t.s.addEventListener('end', () => resolve(!t.canvas.isConnected && !t.gl.isContextLost() && t.disposed===1));
     t.ar.renderer.getContext().getExtension('WEBGL_lose_context').loseContext();

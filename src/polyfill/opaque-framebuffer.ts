@@ -1,9 +1,10 @@
 type GL = WebGLRenderingContext | WebGL2RenderingContext;
-export interface OpaqueFramebuffer { active: boolean; alive: boolean; dirty: boolean }
+type Size = {width: number; height: number};
+export interface OpaqueFramebuffer extends Size { active: boolean; alive: boolean; dirty: boolean }
 const owners = new WeakMap<WebGLFramebuffer, OpaqueFramebuffer>();
 // Projection textures are written through ordinary app framebuffers. Track the
 // attachment without giving those framebuffers opaque XR access restrictions.
-type ColorWrites = {dirty: boolean; width: number; height: number};
+type ColorWrites = Size & {dirty: boolean};
 const projections = new WeakMap<GL, Map<WebGLTexture, ColorWrites>>();
 const targets = new WeakMap<WebGLFramebuffer, Map<number, ColorWrites>>();
 export function trackProjection(gl: GL, texture: WebGLTexture, width: number, height: number) {
@@ -30,6 +31,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
   const prototype = Context.prototype as unknown as Record<string, (...args: any[]) => any>;
   const nativeGetError = prototype.getError;
   const nativeGetParameter = prototype.getParameter;
+  const nativeAttachment = prototype.getFramebufferAttachmentParameter;
   const queueError = (gl: GL, error: number) => {
     let pending = errors.get(gl);
     if (!pending) errors.set(gl, pending = new Set());
@@ -45,6 +47,22 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
   const binding = (gl: GL, read = false) => nativeGetParameter.call(gl, read && gl instanceof WebGL2RenderingContext ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING);
   const bound = (gl: GL, read = false) => owners.get(binding(gl, read));
   const targetRead = (gl: GL, target: number) => gl instanceof WebGL2RenderingContext && target === gl.READ_FRAMEBUFFER;
+  // WebGL2 doesn't expose texture dimensions through the framebuffer. Remember
+  // storage sizes even if the app allocates its blit source before starting XR.
+  const storage = new WeakMap<WebGLTexture | WebGLRenderbuffer, Size>();
+  const readSize = (gl: WebGL2RenderingContext): Size | undefined => {
+    const framebuffer = binding(gl, true);
+    if (!framebuffer) return {width: gl.drawingBufferWidth, height: gl.drawingBufferHeight};
+    const owner = owners.get(framebuffer);
+    if (owner) return owner;
+    const attachment = nativeGetParameter.call(gl, gl.READ_BUFFER);
+    if (attachment === gl.NONE) return;
+    const object = nativeAttachment.call(gl, gl.READ_FRAMEBUFFER, attachment, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+    const size = storage.get(object);
+    if (!size || !(object instanceof WebGLTexture)) return size;
+    const level = nativeAttachment.call(gl, gl.READ_FRAMEBUFFER, attachment, gl.FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL);
+    return {width: Math.max(1, size.width >> level), height: Math.max(1, size.height >> level)};
+  };
   const markDraw = (gl: GL, name: string, args: any[]) => {
     const framebuffer = binding(gl);
     const owner = owners.get(framebuffer);
@@ -54,6 +72,11 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     if (name === 'clear' && !(args[0] & gl.COLOR_BUFFER_BIT)) return;
     const blit = name === 'blitFramebuffer';
     if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3])) return;
+    if (blit) {
+      const size = readSize(gl);
+      if (Math.max(args[0], args[2]) <= 0 || Math.max(args[1], args[3]) <= 0 ||
+          (size && (Math.min(args[0], args[2]) >= size.width || Math.min(args[1], args[3]) >= size.height))) return;
+    }
     if (name.startsWith('draw')) {
       const arrays = name.startsWith('drawArrays');
       const count = arrays ? args[2] : name === 'drawRangeElements' ? args[3] : args[1];
@@ -119,15 +142,37 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     return originalStatus.call(this, target);
   };
   const unavailable = (owner?: OpaqueFramebuffer) => owner && (!owner.active || !owner.alive);
+  for (const name of ['renderbufferStorage', 'renderbufferStorageMultisample', 'texStorage2D']) {
+    wrap(name, (gl, args) => {
+      if (!(gl instanceof WebGL2RenderingContext)) return;
+      const texture = name === 'texStorage2D';
+      if (texture && args[0] !== gl.TEXTURE_2D) return;
+      const object = nativeGetParameter.call(gl, texture ? gl.TEXTURE_BINDING_2D : gl.RENDERBUFFER_BINDING);
+      const index = name === 'renderbufferStorage' ? 2 : 3;
+      if (object) storage.set(object, {width: args[index], height: args[index + 1]});
+      return undefined;
+    });
+  }
   for (const name of ['clear', 'drawArrays', 'drawElements', 'drawRangeElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clearBufferfv', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfi']) {
     wrap(name, gl => unavailable(bound(gl)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
   }
   for (const name of ['readPixels', 'copyTexImage2D', 'copyTexSubImage2D', 'copyTexSubImage3D', 'texImage2D', 'texSubImage2D']) {
     wrap(name, (gl, args) => {
       if (!name.startsWith('tex') && unavailable(bound(gl, true))) return gl.INVALID_FRAMEBUFFER_OPERATION;
-      if (name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0) {
-        const target = projections.get(gl)?.get(nativeGetParameter.call(gl, gl.TEXTURE_BINDING_2D));
-        if (target) target.dirty = true;
+      if (name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0 && gl instanceof WebGL2RenderingContext) {
+        const allocate = name === 'texImage2D' || name === 'copyTexImage2D';
+        if (!allocate && !projections.has(gl)) return;
+        const texture = nativeGetParameter.call(gl, gl.TEXTURE_BINDING_2D);
+        if (!texture) return;
+        // The short TexImageSource overloads have no explicit width/height.
+        const source = name === 'texImage2D' && args.length === 6 ? args[5] :
+          name === 'texSubImage2D' && args.length === 7 ? args[6] : undefined;
+        const index = name === 'texImage2D' ? 3 : name === 'texSubImage2D' ? 4 : name === 'copyTexImage2D' ? 5 : 6;
+        const width = source ? source.videoWidth ?? source.naturalWidth ?? source.displayWidth ?? source.width : args[index];
+        const height = source ? source.videoHeight ?? source.naturalHeight ?? source.displayHeight ?? source.height : args[index + 1];
+        if (allocate) storage.set(texture, {width, height});
+        const target = projections.get(gl)?.get(texture);
+        if (target && width > 0 && height > 0) target.dirty = true;
       }
     });
   }
