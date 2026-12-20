@@ -34,6 +34,11 @@ function WebXRPolyfillInjection() {
       }
   }
   function ownFramebuffer(framebuffer, owner) { owners.set(framebuffer, owner); }
+  function overlapsBlitSource(src0, src1, dst0, dst1, low, high, size = Infinity) {
+      const sourceAt = (d) => src0 + (d - dst0) * (src1 - src0) / (dst1 - dst0);
+      const a = sourceAt(low), b = sourceAt(high);
+      return Math.max(a, b) > 0 && Math.min(a, b) < size;
+  }
   function installOpaqueFramebufferGuards(Context) {
       const prototype = Context.prototype;
       const nativeGetError = prototype.getError;
@@ -96,12 +101,9 @@ function WebXRPolyfillInjection() {
           const blit = name === 'blitFramebuffer';
           if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3]))
               return;
-          if (blit) {
-              const size = readSize(gl);
-              if (Math.max(args[0], args[2]) <= 0 || Math.max(args[1], args[3]) <= 0 ||
-                  (size && (Math.min(args[0], args[2]) >= size.width || Math.min(args[1], args[3]) >= size.height)))
-                  return;
-          }
+          const source = blit ? readSize(gl) : undefined;
+          const triangles = (name.startsWith('draw') || name.startsWith('multiDraw')) &&
+              (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
           if (name.startsWith('draw')) {
               const arrays = name.startsWith('drawArrays');
               const count = arrays ? args[2] : name === 'drawRangeElements' ? args[3] : args[1];
@@ -111,6 +113,9 @@ function WebXRPolyfillInjection() {
           for (const [index, target] of colors) {
               if (target.dirty)
                   continue;
+              if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
+                  nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK)
+                  return;
               if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index))
                   continue;
               if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE)
@@ -139,6 +144,9 @@ function WebXRPolyfillInjection() {
                   top = Math.min(top, y + height);
               }
               if (left >= right || bottom >= top)
+                  continue;
+              if (blit && (!overlapsBlitSource(args[0], args[2], args[4], args[6], left, right, source === null || source === void 0 ? void 0 : source.width) ||
+                  !overlapsBlitSource(args[1], args[3], args[5], args[7], bottom, top, source === null || source === void 0 ? void 0 : source.height)))
                   continue;
               target.dirty = true;
           }

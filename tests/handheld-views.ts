@@ -125,9 +125,14 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.useProgram(null);
     };
-    t.transfer = (blit: boolean, empty: boolean) => {
+    t.writeProjection = (operation: string, empty: boolean) => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-      if (blit) {
+      if (operation === 'triangle') {
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(empty ? gl.FRONT_AND_BACK : gl.BACK);
+        t.drawTriangle(0, 0);
+        gl.disable(gl.CULL_FACE);
+      } else if (operation === 'blitFramebuffer' || operation === 'scissored blit') {
         const read = gl.createFramebuffer(), texture = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 2, 2);
@@ -136,8 +141,17 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, read);
         gl.clearColor(0, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
         gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer);
-        // The flipped source either misses the attachment or overlaps its last column.
-        gl.blitFramebuffer(3, 0, empty ? 2 : 1, 2, 110, 700, 142, 740, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        if (operation === 'scissored blit') {
+          // The scissor keeps the left half, which maps outside the 2x2 source on the first blit.
+          gl.enable(gl.SCISSOR_TEST);
+          gl.scissor(115, 700, 40, 40);
+          const x = empty ? -2 : 0;
+          gl.blitFramebuffer(x, 0, x + 4, 2, 115, 700, 195, 740, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+          gl.disable(gl.SCISSOR_TEST);
+        } else {
+          // The flipped source either misses the attachment or overlaps its last column.
+          gl.blitFramebuffer(3, 0, empty ? 2 : 1, 2, 110, 700, 142, 740, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+        }
         gl.deleteFramebuffer(read); gl.deleteTexture(texture);
       } else {
         const texture = gl.getFramebufferAttachmentParameter(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
@@ -460,15 +474,19 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   };
   await checkCamera('opaque foreground projection', false);
   let marker = [0, 255, 0, 255];
-  for (const blit of [false, true]) {
-    const operation = blit ? 'blitFramebuffer' : 'texSubImage2D';
+  for (const [operation, x, depthNear, color] of [
+    ['texSubImage2D', 0.18, 0.25, [255, 0, 0, 255]],
+    ['scissored blit', -0.02, 0.3, [0, 0, 255, 255]],
+    ['triangle', 0.18, 0.2, [0, 255, 0, 255]],
+    ['blitFramebuffer', 0.25, 0.3, [0, 0, 255, 255]],
+  ] as const) {
     await run(`t.freeze=true;await t.next();t.freeze=false;
-      t.command({kind:'pose',target:'device',pose:{position:[${blit ? 0.25 : 0.18},1.6,-0.2],quaternion:[0,0,0,1]}});
-      t.s.updateRenderState({depthNear:${blit ? 0.3 : 0.25}});await t.next()`);
+      t.command({kind:'pose',target:'device',pose:{position:[${x},1.6,-0.2],quaternion:[0,0,0,1]}});
+      t.s.updateRenderState({depthNear:${depthNear}});await t.next()`);
     for (const empty of [true, false]) {
-      if (!empty) marker = blit ? [0, 0, 255, 255] : [255, 0, 0, 255];
+      if (!empty) marker = [...color];
       const label = (empty ? 'empty ' : 'successful ') + operation;
-      const pixel = await run(`t.s.requestAnimationFrame(()=>t.transfer(${blit},${empty}));return (await t.pixels())[0]`);
+      const pixel = await run(`t.s.requestAnimationFrame(()=>t.writeProjection('${operation}',${empty}));return (await t.pixels())[0]`);
       assert.equal(await run('return t.gl.getError()'), 0, label);
       assert.deepEqual(pixel, marker, label + ' marker');
       if (!empty) await run('t.frozenViewer=t.frozenProjection=null');
