@@ -910,40 +910,33 @@ ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
 
   stereoCheckbox.checked = manager.defaultStereoEffect;
 
-  // update assets and store configuration if selects are changed
+  // Capture the edited value once. Other controls can reflect a different
+  // configuration from the preferences currently shared by all tabs.
+  function bind<T>(control: HTMLInputElement | HTMLSelectElement, read: () => T,
+      update: (config: ConfigurationManager, value: T) => boolean) {
+    control.addEventListener('change', () => {
+      const value = read();
+      if (!update(manager, value)) return;
+      void manager.storePreference(saved => update(saved, value));
+      if (control === stereoCheckbox) {
+        notifyStereoEffectChange(manager.stereoEffect);
+      } else {
+        restoringPanel = false;
+        notifyDeviceChange(manager.deviceDefinition);
+        updateAssetNodes(manager.deviceDefinition);
+      }
+      // The broadcast also changes an idle top document. Retire its old
+      // snapshot before an ending iframe can restore it in the panel.
+      sessions.refresh();
+    });
+  }
 
-  const onChange = () => {
-    const deviceKey = deviceSelect.options[deviceSelect.selectedIndex].value;
-    const stereoEffect = stereoCheckbox.checked;
-
-    const deviceKeyIsUpdated = manager.updateDeviceKey(deviceKey);
-    const stereoEffectIsUpdated = manager.updateStereoEffect(stereoEffect);
-    const overlayLayoutIsUpdated = manager.updateDOMOverlayPreviewFlat(overlayLayout.value === 'screen');
-    const overlayIsUpdated = manager.updateDOMOverlayPreview(overlayCheckbox.checked);
-    const modeIsUpdated = manager.updateQuestMode(questModeSelect.value as 'immersive-vr' | 'immersive-ar');
-
-    if (deviceKeyIsUpdated || modeIsUpdated || stereoEffectIsUpdated || overlayIsUpdated || overlayLayoutIsUpdated) {
-      manager.storeToStorage().then(storedValues => {
-        // console.log(storedValues);
-      });
-    }
-
-    if (deviceKeyIsUpdated || modeIsUpdated || overlayIsUpdated || overlayLayoutIsUpdated) {
-      restoringPanel = false;
-      notifyDeviceChange(manager.deviceDefinition);
-      updateAssetNodes(manager.deviceDefinition);
-    }
-
-    if (stereoEffectIsUpdated) {
-      notifyStereoEffectChange(stereoEffect);
-    }
-  };
-
-  deviceSelect.addEventListener('change', onChange);
-  questModeSelect.addEventListener('change', onChange);
-  stereoCheckbox.addEventListener('change', onChange);
-  overlayCheckbox.addEventListener('change', onChange);
-  overlayLayout.addEventListener('change', onChange);
+  bind(deviceSelect, () => deviceSelect.value, (config, key) => config.updateDeviceKey(key));
+  bind(questModeSelect, () => questModeSelect.value as 'immersive-vr' | 'immersive-ar',
+    (config, mode) => config.updateQuestMode(mode));
+  bind(stereoCheckbox, () => stereoCheckbox.checked, (config, enabled) => config.updateStereoEffect(enabled));
+  bind(overlayCheckbox, () => overlayCheckbox.checked, (config, enabled) => config.updateDOMOverlayPreview(enabled));
+  bind(overlayLayout, () => overlayLayout.value === 'screen', (config, flat) => config.updateDOMOverlayPreviewFlat(flat));
 
   // load configuration and then load assets
 
