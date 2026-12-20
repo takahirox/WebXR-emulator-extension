@@ -7,18 +7,86 @@ function WebXRPolyfillInjection() {
 })(this, (function () { 'use strict';
 
   const owners = new WeakMap();
+  class ColorWrites {
+      constructor(gl, texture, width, height) {
+          this.gl = gl;
+          this.texture = texture;
+          this.width = width;
+          this.height = height;
+          this.dirty = false;
+          this.pending = false;
+          this.cached = false;
+          this.framebuffer = null;
+      }
+      dispose() { this.gl.deleteFramebuffer(this.framebuffer); }
+      read(pixels) {
+          const gl = this.gl;
+          compositorOperation(() => {
+              const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+              const pack = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+              const layout = [gl.PACK_ALIGNMENT, gl.PACK_ROW_LENGTH, gl.PACK_SKIP_PIXELS, gl.PACK_SKIP_ROWS];
+              const saved = layout.map(key => gl.getParameter(key));
+              try {
+                  if (!this.framebuffer) {
+                      this.framebuffer = gl.createFramebuffer();
+                      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.framebuffer);
+                      gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texture, 0);
+                  }
+                  else
+                      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.framebuffer);
+                  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+                  for (const key of layout)
+                      gl.pixelStorei(key, key === gl.PACK_ALIGNMENT ? 1 : 0);
+                  gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(pixels.buffer));
+              }
+              finally {
+                  layout.forEach((key, i) => gl.pixelStorei(key, saved[i]));
+                  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pack);
+                  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read);
+              }
+          });
+      }
+      beforeDraw() {
+          var _a;
+          (_a = this.before) !== null && _a !== void 0 ? _a : (this.before = new Uint32Array(this.width * this.height));
+          if (!this.cached)
+              this.read(this.before);
+          this.pending = true;
+      }
+      consume() {
+          var _a;
+          const { dirty, pending } = this;
+          this.dirty = this.pending = false;
+          if (dirty)
+              this.cached = false;
+          if (dirty || !pending)
+              return dirty;
+          (_a = this.after) !== null && _a !== void 0 ? _a : (this.after = new Uint32Array(this.width * this.height));
+          this.read(this.after);
+          const before = this.before, after = this.after;
+          this.before = after;
+          this.after = before;
+          this.cached = true;
+          for (let i = 0; i < before.length; i++)
+              if (before[i] !== after[i])
+                  return true;
+          return false;
+      }
+  }
   const projections = new WeakMap();
   const targets = new WeakMap();
   function trackProjection(gl, texture, width, height) {
       let textures = projections.get(gl);
       if (!textures)
           projections.set(gl, textures = new Map());
-      const writes = { dirty: false, width, height };
+      const writes = new ColorWrites(gl, texture, width, height);
       textures.set(texture, writes);
       return writes;
   }
   function releaseProjection(gl, texture) {
+      var _a;
       const textures = projections.get(gl);
+      (_a = textures === null || textures === void 0 ? void 0 : textures.get(texture)) === null || _a === void 0 ? void 0 : _a.dispose();
       if ((textures === null || textures === void 0 ? void 0 : textures.delete(texture)) && !textures.size)
           projections.delete(gl);
   }
@@ -87,6 +155,7 @@ function WebXRPolyfillInjection() {
           return { width: Math.max(1, size.width >> level), height: Math.max(1, size.height >> level) };
       };
       const markDraw = (gl, name, args) => {
+          var _a;
           const framebuffer = binding(gl);
           const owner = owners.get(framebuffer);
           if (owner) {
@@ -102,7 +171,8 @@ function WebXRPolyfillInjection() {
           if (blit && (!(args[8] & gl.COLOR_BUFFER_BIT) || args[0] === args[2] || args[1] === args[3]))
               return;
           const source = blit ? readSize(gl) : undefined;
-          const triangles = (name.startsWith('draw') || name.startsWith('multiDraw')) &&
+          const draw = name.startsWith('draw') || name.startsWith('multiDraw');
+          const triangles = draw &&
               (args[0] === gl.TRIANGLES || args[0] === gl.TRIANGLE_STRIP || args[0] === gl.TRIANGLE_FAN);
           if (name.startsWith('draw')) {
               const arrays = name.startsWith('drawArrays');
@@ -110,8 +180,9 @@ function WebXRPolyfillInjection() {
               if (count === 0 || (name.includes('Instanced') && args[arrays ? 3 : 4] === 0))
                   return;
           }
-          for (const [index, target] of colors) {
-              if (target.dirty)
+          for (const [index, texture] of colors) {
+              const target = (_a = projections.get(gl)) === null || _a === void 0 ? void 0 : _a.get(texture);
+              if (!target || target.dirty || (draw && target.pending))
                   continue;
               if (triangles && nativeGetParameter.call(gl, gl.CULL_FACE) &&
                   nativeGetParameter.call(gl, gl.CULL_FACE_MODE) === gl.FRONT_AND_BACK)
@@ -148,7 +219,10 @@ function WebXRPolyfillInjection() {
               if (blit && (!overlapsBlitSource(args[0], args[2], args[4], args[6], left, right, source === null || source === void 0 ? void 0 : source.width) ||
                   !overlapsBlitSource(args[1], args[3], args[5], args[7], bottom, top, source === null || source === void 0 ? void 0 : source.height)))
                   continue;
-              target.dirty = true;
+              if (draw)
+                  target.beforeDraw();
+              else
+                  target.dirty = true;
           }
       };
       const wrap = (name, guard, fallback, writes = false) => {
@@ -181,7 +255,7 @@ function WebXRPolyfillInjection() {
                   if (target) {
                       if (!colors)
                           targets.set(framebuffer, colors = new Map());
-                      colors.set(index, target);
+                      colors.set(index, args[3]);
                   }
                   else
                       colors === null || colors === void 0 ? void 0 : colors.delete(index);
@@ -2627,6 +2701,9 @@ function WebXRPolyfillInjection() {
               this.clear(layer);
               layer._needsClear = false;
               layer._lastClearFrame = frame;
+              const image = projectionImages.get(layer._color);
+              if (image)
+                  image.writes.dirty = true;
           }
       }
       allocate(layer) {
@@ -2708,10 +2785,9 @@ function WebXRPolyfillInjection() {
                   const image = projectionImages.get(layer._color);
                   if (!image)
                       continue;
-                  if (image.writes.dirty || layer._lastClearFrame === frame) {
+                  if (image.writes.consume()) {
                       const world = this._session._device.getBasePoseMatrix(this._session._id);
                       image.view = { world, projection: projectionData(pose.views[0]) };
-                      image.writes.dirty = false;
                   }
                   if (layer.opacity > 0 && image.view)
                       submitted = image.view;

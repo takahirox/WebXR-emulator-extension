@@ -112,17 +112,23 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
       gl.shaderSource(shader, '#version 300 es\n' + source);
       gl.compileShader(shader); gl.attachShader(program, shader); gl.deleteShader(shader);
     };
-    attach(gl.VERTEX_SHADER, `void main() {
+    attach(gl.VERTEX_SHADER, `uniform bool offscreen; void main() {
       gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0, 1);
+      if (offscreen) gl_Position.x += 4.0;
     }`);
-    attach(gl.FRAGMENT_SHADER, 'precision mediump float; out vec4 color; void main() { color = vec4(0, 1, 0, 1); }');
+    attach(gl.FRAGMENT_SHADER, `precision mediump float; uniform bool drop; out vec4 color;
+      void main() { if (drop) discard; color = vec4(0, 1, 0, 1); }`);
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program)!);
-    t.drawTriangle = (x: number, y: number) => {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    t.drawTriangle = (x: number, y: number, rejection?: string) => {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer);
       gl.useProgram(program);
+      gl.uniform1i(gl.getUniformLocation(program, 'offscreen'), Number(rejection === 'offscreen'));
+      gl.uniform1i(gl.getUniformLocation(program, 'drop'), Number(rejection === 'discard'));
       gl.viewport(x, y, layer.textureWidth, layer.textureHeight);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      if (rejection === 'depth') { gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.NEVER); }
+      gl.drawArrays(gl.TRIANGLES, 0, rejection === 'incomplete' ? 2 : 3);
+      if (rejection === 'depth') { gl.disable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); }
       gl.useProgram(null);
     };
     t.writeProjection = (operation: string, empty: boolean) => {
@@ -203,6 +209,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null, projection: b
         gl.clearColor(1, 0, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
         hidden.opacity = 0;
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image.colorTexture, 0);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, image.depthStencilTexture, 0);
       } else if (!t.draw) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
         gl.colorMask(false, false, false, false);
@@ -349,7 +356,7 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
   await run("t.command({kind:'reset',target:'observer'})");
   await checkPick('scene');
   const checkFrozenImage = async (quad = false) => {
-    if (quad) await run(`t.command({kind:'pose',target:'device',pose:{position:[0.05,1.6,-0.2],quaternion:[0,0,0,1]}});
+    if (quad) await run(`t.command({kind:'pose',target:'device',pose:{position:[-0.15,1.6,-0.2],quaternion:[0,0,0,1]}});
       t.s.updateRenderState({depthNear:0.15});
       await t.next()`);
     const frozen = await run('t.pattern=t.freeze=true;await t.next();return t.pose');
@@ -360,6 +367,29 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), frozen, 'camera follows the visible projection');
     await run(`t.command({kind:'pose',target:'device',pose:{position:[0.1,1.6,-0.2],quaternion:[0,0,0,1]}});
       t.s.updateRenderState({depthNear:0.2})`);
+    if (quad) {
+      await view('device');
+      await run(`t.reuse=true;
+        const gl=t.gl;
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER,null);
+        t.pack=gl.createBuffer();gl.bindBuffer(gl.PIXEL_PACK_BUFFER,t.pack);
+        gl.pixelStorei(gl.PACK_ROW_LENGTH,7);gl.pixelStorei(gl.PACK_SKIP_ROWS,1)`);
+      for (const rejection of ['offscreen', 'discard', 'depth', 'incomplete']) {
+        const pixel = await run(`t.s.requestAnimationFrame(() => t.drawTriangle(0,0,'${rejection}'));
+          return (await t.pixels())[0]`);
+        assert.equal(await run('return t.gl.getError()'), 0, rejection + ' draw is valid');
+        assert.deepEqual(pixel, [255, 0, 0, 255], rejection + ' retains the red marker');
+        assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), frozen, rejection + ' retains the pose');
+        assert.deepEqual(await run('return t.ar.tabletCamera.projectionMatrix.elements'), await run('return t.frozenProjection'),
+          rejection + ' retains the projection');
+      }
+      assert(await run(`const gl=t.gl;
+        const restored=gl.getParameter(gl.READ_FRAMEBUFFER_BINDING)===null &&
+          gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING)===t.pack &&
+          gl.getParameter(gl.PACK_ROW_LENGTH)===7 && gl.getParameter(gl.PACK_SKIP_ROWS)===1;
+        gl.deleteBuffer(t.pack);gl.pixelStorei(gl.PACK_ROW_LENGTH,0);gl.pixelStorei(gl.PACK_SKIP_ROWS,0);
+        t.reuse=false;return restored`), 'draw tracking preserves the application read framebuffer and pack state');
+    }
     for (const name of ['scene', 'device']) {
       if (name === 'device') await run('t.reuse=true');
       await checkPick(name, quad);
@@ -377,7 +407,7 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     } else await run('t.draw=true;t.frozenViewer=t.frozenProjection=null;await t.next()');
     assert(await run(`return t.pose.every((v,i)=>v===t.ar.tabletCamera.matrix.elements[i]) &&
       t.projection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])`), 'drawing again updates the submission');
-    if (quad) await checkPick('device');
+    if (quad) { await checkPick('scene'); await checkPick('device'); }
   };
   await checkFrozenImage();
   await run("t.command({kind:'reset',target:'device'})");
