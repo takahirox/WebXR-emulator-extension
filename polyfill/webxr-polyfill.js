@@ -7,6 +7,21 @@ function WebXRPolyfillInjection() {
 })(this, (function () { 'use strict';
 
   const owners = new WeakMap();
+  const projections = new WeakMap();
+  const targets = new WeakMap();
+  function trackProjection(gl, texture) {
+      let textures = projections.get(gl);
+      if (!textures)
+          projections.set(gl, textures = new Map());
+      const writes = { dirty: false };
+      textures.set(texture, writes);
+      return writes;
+  }
+  function releaseProjection(gl, texture) {
+      const textures = projections.get(gl);
+      if ((textures === null || textures === void 0 ? void 0 : textures.delete(texture)) && !textures.size)
+          projections.delete(gl);
+  }
   const errors = new WeakMap();
   let privileged = 0;
   function compositorOperation(action) {
@@ -44,8 +59,35 @@ function WebXRPolyfillInjection() {
           }
           return nativeGetError.call(this);
       };
-      const bound = (gl, read = false) => owners.get(nativeGetParameter.call(gl, read && gl instanceof WebGL2RenderingContext ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING));
+      const binding = (gl, read = false) => nativeGetParameter.call(gl, read && gl instanceof WebGL2RenderingContext ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING);
+      const bound = (gl, read = false) => owners.get(binding(gl, read));
       const targetRead = (gl, target) => gl instanceof WebGL2RenderingContext && target === gl.READ_FRAMEBUFFER;
+      const markDraw = (gl, name, args) => {
+          const framebuffer = binding(gl);
+          const owner = owners.get(framebuffer);
+          if (owner) {
+              owner.dirty = true;
+              return;
+          }
+          const colors = targets.get(framebuffer);
+          if (!colors || !(gl instanceof WebGL2RenderingContext))
+              return;
+          if (name === 'clear' && !(args[0] & gl.COLOR_BUFFER_BIT))
+              return;
+          if (name === 'blitFramebuffer' && !(args[8] & gl.COLOR_BUFFER_BIT))
+              return;
+          for (const [index, target] of colors) {
+              if (target.dirty)
+                  continue;
+              if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index))
+                  continue;
+              if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE)
+                  continue;
+              if (name !== 'blitFramebuffer' && !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean))
+                  continue;
+              target.dirty = true;
+          }
+      };
       const wrap = (name, guard, fallback, writes = false) => {
           const original = prototype[name];
           if (!original)
@@ -56,16 +98,32 @@ function WebXRPolyfillInjection() {
                   queueError(this, error);
                   return fallback;
               }
-              if (!privileged && writes) {
-                  const owner = bound(this);
-                  if (owner)
-                      owner.dirty = true;
-              }
+              if (!privileged && writes)
+                  markDraw(this, name, args);
               return original.apply(this, args);
           };
       };
       for (const name of ['framebufferTexture2D', 'framebufferRenderbuffer', 'framebufferTextureLayer', 'getFramebufferAttachmentParameter']) {
-          wrap(name, (gl, args) => bound(gl, targetRead(gl, args[0])) ? gl.INVALID_OPERATION : undefined, name === 'getFramebufferAttachmentParameter' ? null : undefined);
+          wrap(name, (gl, args) => {
+              var _a;
+              const framebuffer = binding(gl, targetRead(gl, args[0]));
+              if (owners.has(framebuffer))
+                  return gl.INVALID_OPERATION;
+              if (framebuffer && name !== 'getFramebufferAttachmentParameter' && projections.has(gl) && gl instanceof WebGL2RenderingContext) {
+                  if (args[1] < gl.COLOR_ATTACHMENT0 || args[1] > gl.COLOR_ATTACHMENT15)
+                      return;
+                  const index = args[1] - gl.COLOR_ATTACHMENT0;
+                  const target = name === 'framebufferTexture2D' && args[4] === 0 && ((_a = projections.get(gl)) === null || _a === void 0 ? void 0 : _a.get(args[3]));
+                  let colors = targets.get(framebuffer);
+                  if (target) {
+                      if (!colors)
+                          targets.set(framebuffer, colors = new Map());
+                      colors.set(index, target);
+                  }
+                  else
+                      colors === null || colors === void 0 ? void 0 : colors.delete(index);
+              }
+          }, name === 'getFramebufferAttachmentParameter' ? null : undefined);
       }
       wrap('deleteFramebuffer', (gl, args) => owners.has(args[0]) ? gl.INVALID_OPERATION : undefined);
       const originalStatus = prototype.checkFramebufferStatus;
@@ -79,8 +137,17 @@ function WebXRPolyfillInjection() {
       for (const name of ['clear', 'drawArrays', 'drawElements', 'drawRangeElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clearBufferfv', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfi']) {
           wrap(name, gl => unavailable(bound(gl)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
       }
-      for (const name of ['readPixels', 'copyTexImage2D', 'copyTexSubImage2D', 'copyTexSubImage3D']) {
-          wrap(name, gl => unavailable(bound(gl, true)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined);
+      for (const name of ['readPixels', 'copyTexImage2D', 'copyTexSubImage2D', 'copyTexSubImage3D', 'texImage2D', 'texSubImage2D']) {
+          wrap(name, (gl, args) => {
+              var _a;
+              if (!name.startsWith('tex') && unavailable(bound(gl, true)))
+                  return gl.INVALID_FRAMEBUFFER_OPERATION;
+              if (name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0) {
+                  const target = (_a = projections.get(gl)) === null || _a === void 0 ? void 0 : _a.get(nativeGetParameter.call(gl, gl.TEXTURE_BINDING_2D));
+                  if (target)
+                      target.dirty = true;
+              }
+          });
       }
       wrap('blitFramebuffer', gl => unavailable(bound(gl)) || unavailable(bound(gl, true)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
       const getExtension = prototype.getExtension;
@@ -106,11 +173,8 @@ function WebXRPolyfillInjection() {
                           queueError(gl, gl.INVALID_FRAMEBUFFER_OPERATION);
                           return;
                       }
-                      if (!privileged && !attachment) {
-                          const owner = bound(gl);
-                          if (owner)
-                              owner.dirty = true;
-                      }
+                      if (!privileged && !attachment)
+                          markDraw(gl, key, args);
                       return original.apply(extension, args);
                   };
               }
@@ -2264,6 +2328,7 @@ function WebXRPolyfillInjection() {
       return space;
   }
   const projectionAllocation = Symbol();
+  const projectionImages = new WeakMap();
   class XRCompositionLayer extends XRLayer {
       constructor(binding, init, allocation) {
           super();
@@ -2280,6 +2345,8 @@ function WebXRPolyfillInjection() {
               return;
           this._destroyed = true;
           const gl = this._binding._gl2();
+          if (projectionImages.delete(this._color))
+              releaseProjection(gl, this._color);
           gl.deleteTexture(this._color);
           gl.deleteTexture(this._depth);
           this._binding._session._removeLayer(this);
@@ -2415,6 +2482,8 @@ function WebXRPolyfillInjection() {
               throw new TypeError('scaleFactor must be positive.');
           const layer = new XRProjectionLayer(this, { ...init, layout: this._session._device.handheld ? 'mono' : 'stereo-left-right' });
           this.initialize(layer);
+          if (this._session._device.handheld)
+              projectionImages.set(layer._color, { writes: trackProjection(this._gl2(), layer._color) });
           return layer;
       }
       createQuadLayer(init) {
@@ -2536,6 +2605,7 @@ function WebXRPolyfillInjection() {
       }
       _compose(frame, layers) {
           const gl = this._gl2();
+          let submitted;
           webglStorage.get(this._presentation).dirty = true;
           this.preserve(() => {
               this.setupProgram();
@@ -2568,6 +2638,15 @@ function WebXRPolyfillInjection() {
                           let matrix = create$3();
                           let uv = [0, 1];
                           if (layer instanceof XRProjectionLayer) {
+                              const image = projectionImages.get(layer._color);
+                              if (image) {
+                                  if (image.writes.dirty || layer._lastClearFrame === frame) {
+                                      const world = this._session._device.getBasePoseMatrix(this._session._id);
+                                      image.view = { world, projection: projectionData(view) };
+                                      image.writes.dirty = false;
+                                  }
+                                  submitted !== null && submitted !== void 0 ? submitted : (submitted = image.view);
+                              }
                               gl.disable(gl.CULL_FACE);
                               if (view.eye !== 'none') {
                                   const left = eyeViewport('left', layer._width, layer._height).width / layer._width;
@@ -2607,6 +2686,7 @@ function WebXRPolyfillInjection() {
               gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
               gl.drawBuffers([output]);
           });
+          return submitted;
       }
       setupProgram() {
           if (this.program)
@@ -27957,6 +28037,9 @@ void main() {
               return;
           const { camera, screen, tablet } = this.ar;
           this.picker.setFromCamera(new Vector2(2 * p.u - 1, 1 - 2 * p.v), camera);
+          const forward = this.picker.ray.direction.dot(camera.getWorldDirection(new Vector3()));
+          this.picker.near = camera.near / forward;
+          this.picker.far = camera.far / forward;
           const [hit] = this.picker.intersectObjects([screen, tablet], false);
           if (!hit)
               return;
@@ -31693,15 +31776,16 @@ void main() {
           if (this.handheld)
               this._hitTest(sessionId, this.hitTestSourcesForTransientInput, this.hitTestResultsForTransientInput);
       }
-      presentAR(sessionId, submitted) {
-          var _a, _b, _c;
+      presentAR(sessionId, submitted, projectionView) {
+          var _a, _b, _c, _d, _e;
           const session = this.sessions.get(sessionId);
           if (!(session === null || session === void 0 ? void 0 : session.ar) || session.ended)
               return;
-          const world = session.matrices.world, projection = (_b = (_a = session.frame) === null || _a === void 0 ? void 0 : _a.projections.none) === null || _b === void 0 ? void 0 : _b.matrix;
+          const world = (_a = projectionView === null || projectionView === void 0 ? void 0 : projectionView.world) !== null && _a !== void 0 ? _a : session.matrices.world;
+          const projection = (_b = projectionView === null || projectionView === void 0 ? void 0 : projectionView.projection) !== null && _b !== void 0 ? _b : (_d = (_c = session.frame) === null || _c === void 0 ? void 0 : _c.projections.none) === null || _d === void 0 ? void 0 : _d.matrix;
           if (submitted && projection)
               session.submitted = { world, projection };
-          (_c = this.arScene) === null || _c === void 0 ? void 0 : _c.present(submitted, world, projection);
+          (_e = this.arScene) === null || _e === void 0 ? void 0 : _e.present(submitted, world, projection);
       }
       onFrameEnd(sessionId) {
           var _a;
@@ -32928,12 +33012,11 @@ void main() {
                           }
                       }
                       if (!this.ended && !this.presentation.context.isContextLost()) {
-                          if (layers === null || layers === void 0 ? void 0 : layers.length)
-                              layers[0]._binding._compose(frame, layers);
+                          const projectionView = (layers === null || layers === void 0 ? void 0 : layers.length) ? layers[0]._binding._compose(frame, layers) : undefined;
                           const submitted = this.presentation._present(this.presentationChanged);
                           this.presentationChanged = false;
                           if (this._mode === 'immersive-ar')
-                              this._device.presentAR(this._id, !!submitted);
+                              this._device.presentAR(this._id, !!submitted, projectionView);
                       }
                   }
                   finally {

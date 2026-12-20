@@ -5,7 +5,7 @@ import type {launchFirefox} from './firefox-driver';
 
 // Serialized into the inspected page in both installed-extension runners.
 // Observe the actual final render before the browser discards its back buffer.
-async function startViewTest(overlay: 'projected' | 'flat' | null) {
+async function startViewTest(overlay: 'projected' | 'flat' | null, projection: boolean) {
   const w = window as any;
   const app = document.createElement('canvas');
   app.width = 127; app.height = 73; document.body.append(app);
@@ -37,7 +37,10 @@ async function startViewTest(overlay: 'projected' | 'flat' | null) {
     {requiredFeatures: ['dom-overlay', 'local-floor'], domOverlay: {root}} : {requiredFeatures: ['hit-test', 'local-floor', 'anchors']});
   const ar = s._device.arScene, renderer = ar.renderer, canvas = renderer.domElement;
   const context = renderer.getContext();
-  const layer = new w.XRWebGLLayer(s, gl, {framebufferScaleFactor: 0.5, antialias: false});
+  const binding = projection && new w.XRWebGLBinding(s, gl);
+  const layer = binding ? binding.createProjectionLayer({scaleFactor: 0.5, clearOnAccess: false}) :
+    new w.XRWebGLLayer(s, gl, {framebufferScaleFactor: 0.5, antialias: false});
+  let framebuffer: WebGLFramebuffer | null = null;
   const viewer = await s.requestReferenceSpace('viewer'), local = await s.requestReferenceSpace('local-floor');
   const transient = !overlay && await s.requestHitTestSourceForTransientInput({profile: 'generic-touchscreen', entityTypes: ['mesh']});
   const command = (command: unknown) => window.dispatchEvent(new CustomEvent('webxr-session-command', {detail: {sessionId: s._id, command}}));
@@ -53,7 +56,8 @@ async function startViewTest(overlay: 'projected' | 'flat' | null) {
   const t: any = w.viewTest = {command, point, s, ar, canvas, app, gl, root, input, checkbox, scroll, trace,
     frames: 0, ends: 0, changes: 0, disposed: 0, draw: true, pattern: false, identity: true,
     next: () => new Promise(resolve => s.requestAnimationFrame(() => resolve(true))),
-    stable: () => s.renderState.baseLayer === layer && s.interactionMode === 'screen-space' && s._device.arScene === ar &&
+    stable: () => (binding ? s.renderState.layers[0] : s.renderState.baseLayer) === layer &&
+      s.interactionMode === 'screen-space' && s._device.arScene === ar &&
       ar.renderer === renderer && contexts.size === 1 && contexts.has(context) && renderers.size === 1 && renderers.has(renderer) &&
       canvas.isConnected && app.parentNode === document.body && app.width === 127 && app.height === 73 && !t.ends};
   checkbox.onchange = () => t.changes++;
@@ -122,13 +126,27 @@ async function startViewTest(overlay: 'projected' | 'flat' | null) {
         }));
       }
     }
+    if (binding && !t.reuse) {
+      // Access alone preserves the previous color image with clearOnAccess disabled.
+      const image = binding.getViewSubImage(layer, pose.views[0]);
+      if (!framebuffer) {
+        framebuffer = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image.colorTexture, 0);
+      } else if (!t.draw) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        gl.colorMask(false, false, false, false);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.colorMask(true, true, true, true);
+      }
+    }
     if (t.draw) {
       if (t.freeze) {
         t.frozenViewer = local.getOffsetReferenceSpace(pose.transform);
         t.frozenProjection = t.projection;
         t.draw = t.freeze = false;
       }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer ?? layer.framebuffer);
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       if (t.pattern) {
         gl.enable(gl.SCISSOR_TEST);
@@ -142,7 +160,7 @@ async function startViewTest(overlay: 'projected' | 'flat' | null) {
     }
     s.requestAnimationFrame(frame);
   };
-  s.updateRenderState({baseLayer: layer});
+  s.updateRenderState(binding ? {layers: [layer]} : {baseLayer: layer});
   s.requestAnimationFrame(frame);
   const deadline = Date.now() + 15000;
   do {
@@ -162,8 +180,8 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     const body = 'const __name=x=>x, t=window.viewTest; return (async()=>{' + expr + '})()';
     return firefox ? browser.evaluate(body) : browser.evaluate('(()=>{' + body + '})()');
   };
-  const start = async (overlay: 'projected' | 'flat' | null) => {
-    const expr = 'return (' + startViewTest.toString() + ')(' + JSON.stringify(overlay) + ')';
+  const start = async (overlay: 'projected' | 'flat' | null, projection = false) => {
+    const expr = 'return (' + startViewTest.toString() + ')(' + JSON.stringify(overlay) + ',' + projection + ')';
     assert.equal(firefox ? await activate(browser, 'const __name=x=>x;' + expr) : await run(expr), 'scene');
   };
   const mouse = async (action: 'move' | 'down' | 'up', p?: Point, button = 0) => {
@@ -229,15 +247,31 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     assert(await run('return t.identity && t.tracked && t.stable()'));
   };
   await checkPick('device');
+  await view('scene');
+  await run(`t.command({kind:'pose',target:'observer',pose:{position:[0,1.6,-0.1954],quaternion:[0,0,0,1]}});
+    await t.next()`);
+  await mouse('move', await run('return t.point(0.5,0.5)'));
+  await mouse('down', undefined, 2); await mouse('up', undefined, 2);
+  assert.deepEqual(await trace(), [], 'screen inside the observer near plane cannot receive a touch');
+  await run("t.command({kind:'reset',target:'observer'})");
   await checkPick('scene');
-  await run('t.freeze=true;await t.next()');
-  await run("t.command({kind:'pose',target:'device',pose:{position:[0.02,1.6,-0.2],quaternion:[0,0,0,1]}})");
-  for (const name of ['scene', 'device']) {
-    await checkPick(name);
-    assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), initial, 'picks use the unchanged submission');
-    assert(await run('return Math.abs(t.pose[12]-0.02)<1e-6 && t.stable()'));
-  }
-  await run('t.draw=true;t.frozenViewer=t.frozenProjection=null');
+  const checkFrozenImage = async () => {
+    const frozen = await run('t.pattern=t.freeze=true;await t.next();return t.pose');
+    await run(`t.command({kind:'pose',target:'device',pose:{position:[0.02,1.6,-0.2],quaternion:[0,0,0,1]}});
+      t.s.updateRenderState({depthNear:0.2})`);
+    for (const name of ['scene', 'device']) {
+      if (name === 'device') await run('t.reuse=true');
+      await checkPick(name);
+      assert.deepEqual(await run('return t.ar.tabletCamera.matrix.elements'), frozen, 'picks use the unchanged submission');
+      assert(await run(`return Math.abs(t.pose[12]-0.02)<1e-6 && t.stable() &&
+        t.projection[14]!==t.frozenProjection[14] &&
+        t.frozenProjection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])`));
+    }
+    await run('t.draw=true;t.frozenViewer=t.frozenProjection=null;await t.next()');
+    assert(await run(`return t.pose.every((v,i)=>v===t.ar.tabletCamera.matrix.elements[i]) &&
+      t.projection.every((v,i)=>v===t.ar.tabletCamera.projectionMatrix.elements[i])`), 'drawing again updates the submission');
+  };
+  await checkFrozenImage();
   await run("t.command({kind:'reset',target:'device'})");
   await view('scene');
   await run("t.command({kind:'scene-tool',tool:'translate'});await t.next()");
@@ -319,8 +353,10 @@ export async function handheldViews(browser: Page | Awaited<ReturnType<typeof la
     assert.deepEqual(await trace(), []);
     await end();
   }
-  await start(null);
+  await start(null, true);
   assert(await run('return t.s.inputSources.length===0 && t.ar.controls.deviceTool==="touch"'));
+  await run("t.command({kind:'scene-tool',tool:'disabled'})");
+  await checkFrozenImage();
   assert(await run(`return new Promise(resolve => {
     t.s.addEventListener('end', () => resolve(!t.canvas.isConnected && !t.gl.isContextLost() && t.disposed===1));
     t.ar.renderer.getContext().getExtension('WEBGL_lose_context').loseContext();

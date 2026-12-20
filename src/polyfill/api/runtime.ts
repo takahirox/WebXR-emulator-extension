@@ -554,10 +554,10 @@ class XRSession extends SessionBase {
         finally { this._inAnimationCallback = false; for (const layer of this._webglLayers) layer._activate(false); }
       }
       if (!this.ended && !this.presentation.context.isContextLost()) {
-        if (layers?.length) layers[0]._binding._compose(frame, layers);
+        const projectionView = layers?.length ? layers[0]._binding._compose(frame, layers) : undefined;
         const submitted = this.presentation._present(this.presentationChanged);
         this.presentationChanged = false;
-        if (this._mode === 'immersive-ar') this._device.presentAR(this._id, !!submitted);
+        if (this._mode === 'immersive-ar') this._device.presentAR(this._id, !!submitted, projectionView);
       }
     } finally { frame._active = false; this.animationFrame = null; this.currentCallbacks = null; if (!this.ended) this._device.onFrameEnd(this._id); }
   };

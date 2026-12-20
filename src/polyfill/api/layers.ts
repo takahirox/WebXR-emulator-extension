@@ -1,5 +1,5 @@
 import {XRFramebuffer, convertWebGLLayerOptions} from '../xr-framebuffer';
-import {compositorOperation} from '../opaque-framebuffer';
+import {compositorOperation, releaseProjection, trackProjection} from '../opaque-framebuffer';
 import {mat4} from 'gl-matrix';
 import {eyeViewport, quadProjection} from '../math/views';
 import {XRSpace, XRRigidTransform, transformMatrix, transformObjects, XRView, XRViewport, viewState, projectionData, geometryAllocation, enumerableMembers, sessionObjects, frameObjects, compatibleContexts, invalidState, unsupported} from './geometry';
@@ -96,6 +96,8 @@ function validateLayerSpace(session: XRSession, space: XRSpace) {
   return space;
 }
 const projectionAllocation = Symbol();
+type SubmittedView = {world: mat4; projection: mat4};
+const projectionImages = new WeakMap<WebGLTexture, {writes: ReturnType<typeof trackProjection>; view?: SubmittedView}>();
 export class XRCompositionLayer extends XRLayer {
   declare readonly layout: string;
   declare blendTextureSourceAlpha: boolean;
@@ -129,7 +131,9 @@ export class XRCompositionLayer extends XRLayer {
   destroy() {
     if (this._destroyed) return;
     this._destroyed = true;
-    const gl = this._binding._gl2(); gl.deleteTexture(this._color); gl.deleteTexture(this._depth);
+    const gl = this._binding._gl2();
+    if (projectionImages.delete(this._color)) releaseProjection(gl, this._color);
+    gl.deleteTexture(this._color); gl.deleteTexture(this._depth);
     this._binding._session._removeLayer(this);
   }
   _allocate(width: number, height: number) {
@@ -232,7 +236,9 @@ export class XRWebGLBinding {
     this.validate(init);
     if (init.scaleFactor !== undefined && (!Number.isFinite(init.scaleFactor) || init.scaleFactor <= 0)) throw new TypeError('scaleFactor must be positive.');
     const layer = new XRProjectionLayer(this, {...init, layout: this._session._device.handheld ? 'mono' : 'stereo-left-right'});
-    this.initialize(layer); return layer;
+    this.initialize(layer);
+    if (this._session._device.handheld) projectionImages.set(layer._color, {writes: trackProjection(this._gl2(), layer._color)});
+    return layer;
   }
   createQuadLayer(init: LayerInit & {space: XRSpace}) {
     // XRLayerInit has a nullable depthFormat with no default depth texture.
@@ -314,6 +320,7 @@ export class XRWebGLBinding {
   }
   _compose(frame: XRFrame, layers: readonly XRCompositionLayer[]) {
     const gl = this._gl2();
+    let submitted: SubmittedView | undefined;
     webglStorage.get(this._presentation)!.dirty = true;
     this.preserve(() => {
       this.setupProgram(); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._presentation.framebuffer);
@@ -334,6 +341,17 @@ export class XRWebGLBinding {
             gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
             let matrix = mat4.create(); let uv = [0, 1];
             if (layer instanceof XRProjectionLayer) {
+              // Recomposition (including quad changes) writes the output every
+              // frame, but only a new color image changes the projection pose.
+              const image = projectionImages.get(layer._color);
+              if (image) {
+                if (image.writes.dirty || layer._lastClearFrame === frame) {
+                  const world = this._session._device.getBasePoseMatrix(this._session._id);
+                  image.view = {world, projection: projectionData(view)};
+                  image.writes.dirty = false;
+                }
+                submitted ??= image.view;
+              }
               gl.disable(gl.CULL_FACE);
               if (view.eye !== 'none') {
                 const left = eyeViewport('left', layer._width, layer._height).width / layer._width;
@@ -364,6 +382,7 @@ export class XRWebGLBinding {
       gl.uniform2f(gl.getUniformLocation(this.program!, 'alphaOptions'), 1, 1);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); gl.drawBuffers([output]);
     });
+    return submitted;
   }
   private setupProgram() {
     if (this.program) return; const gl = this._gl2();

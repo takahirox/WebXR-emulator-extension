@@ -1,6 +1,22 @@
 type GL = WebGLRenderingContext | WebGL2RenderingContext;
 export interface OpaqueFramebuffer { active: boolean; alive: boolean; dirty: boolean }
 const owners = new WeakMap<WebGLFramebuffer, OpaqueFramebuffer>();
+// Projection textures are written through ordinary app framebuffers. Track the
+// attachment without giving those framebuffers opaque XR access restrictions.
+type ColorWrites = {dirty: boolean};
+const projections = new WeakMap<GL, Map<WebGLTexture, ColorWrites>>();
+const targets = new WeakMap<WebGLFramebuffer, Map<number, ColorWrites>>();
+export function trackProjection(gl: GL, texture: WebGLTexture) {
+  let textures = projections.get(gl);
+  if (!textures) projections.set(gl, textures = new Map());
+  const writes = {dirty: false};
+  textures.set(texture, writes);
+  return writes;
+}
+export function releaseProjection(gl: GL, texture: WebGLTexture) {
+  const textures = projections.get(gl);
+  if (textures?.delete(texture) && !textures.size) projections.delete(gl);
+}
 const errors = new WeakMap<GL, Set<number>>();
 let privileged = 0;
 /** Only packaged compositor operations may bypass the ordinary WebGL guards. */
@@ -26,19 +42,49 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
     if (pending?.size) { const first = pending.values().next().value!; pending.delete(first); return first; }
     return nativeGetError.call(this);
   };
-  const bound = (gl: GL, read = false) => owners.get(nativeGetParameter.call(gl, read && gl instanceof WebGL2RenderingContext ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING));
+  const binding = (gl: GL, read = false) => nativeGetParameter.call(gl, read && gl instanceof WebGL2RenderingContext ? gl.READ_FRAMEBUFFER_BINDING : gl.FRAMEBUFFER_BINDING);
+  const bound = (gl: GL, read = false) => owners.get(binding(gl, read));
   const targetRead = (gl: GL, target: number) => gl instanceof WebGL2RenderingContext && target === gl.READ_FRAMEBUFFER;
+  const markDraw = (gl: GL, name: string, args: any[]) => {
+    const framebuffer = binding(gl);
+    const owner = owners.get(framebuffer);
+    if (owner) { owner.dirty = true; return; }
+    const colors = targets.get(framebuffer);
+    if (!colors || !(gl instanceof WebGL2RenderingContext)) return;
+    if (name === 'clear' && !(args[0] & gl.COLOR_BUFFER_BIT)) return;
+    if (name === 'blitFramebuffer' && !(args[8] & gl.COLOR_BUFFER_BIT)) return;
+    for (const [index, target] of colors) {
+      if (target.dirty) continue;
+      if (name.startsWith('clearBuffer') && (args[0] !== gl.COLOR || args[1] !== index)) continue;
+      if (nativeGetParameter.call(gl, gl.DRAW_BUFFER0 + index) === gl.NONE) continue;
+      if (name !== 'blitFramebuffer' && !nativeGetParameter.call(gl, gl.COLOR_WRITEMASK).some(Boolean)) continue;
+      target.dirty = true;
+    }
+  };
   const wrap = (name: string, guard: (gl: GL, args: any[]) => number | undefined, fallback?: unknown, writes = false) => {
     const original = prototype[name]; if (!original) return;
     prototype[name] = function(this: GL, ...args: any[]) {
       const error = privileged ? undefined : guard(this, args);
       if (error !== undefined) { queueError(this, error); return fallback; }
-      if (!privileged && writes) { const owner = bound(this); if (owner) owner.dirty = true; }
+      if (!privileged && writes) markDraw(this, name, args);
       return original.apply(this, args);
     };
   };
   for (const name of ['framebufferTexture2D', 'framebufferRenderbuffer', 'framebufferTextureLayer', 'getFramebufferAttachmentParameter']) {
-    wrap(name, (gl, args) => bound(gl, targetRead(gl, args[0])) ? gl.INVALID_OPERATION : undefined, name === 'getFramebufferAttachmentParameter' ? null : undefined);
+    wrap(name, (gl, args) => {
+      const framebuffer = binding(gl, targetRead(gl, args[0]));
+      if (owners.has(framebuffer)) return gl.INVALID_OPERATION;
+      if (framebuffer && name !== 'getFramebufferAttachmentParameter' && projections.has(gl) && gl instanceof WebGL2RenderingContext) {
+        if (args[1] < gl.COLOR_ATTACHMENT0 || args[1] > gl.COLOR_ATTACHMENT15) return;
+        const index = args[1] - gl.COLOR_ATTACHMENT0;
+        const target = name === 'framebufferTexture2D' && args[4] === 0 && projections.get(gl)?.get(args[3]);
+        let colors = targets.get(framebuffer);
+        if (target) {
+          if (!colors) targets.set(framebuffer, colors = new Map());
+          colors.set(index, target);
+        } else colors?.delete(index);
+      }
+    }, name === 'getFramebufferAttachmentParameter' ? null : undefined);
   }
   wrap('deleteFramebuffer', (gl, args) => owners.has(args[0]) ? gl.INVALID_OPERATION : undefined);
   const originalStatus = prototype.checkFramebufferStatus;
@@ -51,8 +97,14 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
   for (const name of ['clear', 'drawArrays', 'drawElements', 'drawRangeElements', 'drawArraysInstanced', 'drawElementsInstanced', 'clearBufferfv', 'clearBufferiv', 'clearBufferuiv', 'clearBufferfi']) {
     wrap(name, gl => unavailable(bound(gl)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
   }
-  for (const name of ['readPixels', 'copyTexImage2D', 'copyTexSubImage2D', 'copyTexSubImage3D']) {
-    wrap(name, gl => unavailable(bound(gl, true)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined);
+  for (const name of ['readPixels', 'copyTexImage2D', 'copyTexSubImage2D', 'copyTexSubImage3D', 'texImage2D', 'texSubImage2D']) {
+    wrap(name, (gl, args) => {
+      if (!name.startsWith('tex') && unavailable(bound(gl, true))) return gl.INVALID_FRAMEBUFFER_OPERATION;
+      if (name !== 'readPixels' && args[0] === gl.TEXTURE_2D && args[1] === 0) {
+        const target = projections.get(gl)?.get(nativeGetParameter.call(gl, gl.TEXTURE_BINDING_2D));
+        if (target) target.dirty = true;
+      }
+    });
   }
   wrap('blitFramebuffer', gl => unavailable(bound(gl)) || unavailable(bound(gl, true)) ? gl.INVALID_FRAMEBUFFER_OPERATION : undefined, undefined, true);
   const getExtension = prototype.getExtension;
@@ -69,7 +121,7 @@ export function installOpaqueFramebufferGuards(Context: typeof WebGLRenderingCon
         extension[key] = function(...args: any[]) {
           if (!privileged && attachment && bound(gl, targetRead(gl, args[0]))) { queueError(gl, gl.INVALID_OPERATION); return; }
           if (!privileged && !attachment && unavailable(bound(gl))) { queueError(gl, gl.INVALID_FRAMEBUFFER_OPERATION); return; }
-          if (!privileged && !attachment) { const owner = bound(gl); if (owner) owner.dirty = true; }
+          if (!privileged && !attachment) markDraw(gl, key, args);
           return original.apply(extension, args);
         };
       }

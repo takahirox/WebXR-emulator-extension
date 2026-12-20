@@ -341,10 +341,11 @@ export default class EmulatedXRDevice extends XRDevice {
     if (this.handheld) this._hitTest(sessionId, this.hitTestSourcesForTransientInput, this.hitTestResultsForTransientInput);
   }
 
-  presentAR(sessionId: number, submitted: boolean) {
+  presentAR(sessionId: number, submitted: boolean, projectionView?: Session['submitted']) {
     const session = this.sessions.get(sessionId);
     if (!session?.ar || session.ended) return;
-    const world = session.matrices.world, projection = session.frame?.projections.none?.matrix;
+    const world = projectionView?.world ?? session.matrices.world;
+    const projection = projectionView?.projection ?? session.frame?.projections.none?.matrix;
     if (submitted && projection) session.submitted = {world, projection};
     this.arScene?.present(submitted, world, projection);
   }

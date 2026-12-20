@@ -1,4 +1,4 @@
-import {Raycaster, Vector2} from 'three';
+import {Raycaster, Vector2, Vector3} from 'three';
 import type {TransformControls} from 'three/addons/controls/TransformControls.js';
 import type {DeviceTool, SceneTool, View} from '../types/session-bridge';
 import type ARScene from './ARScene';
@@ -107,6 +107,10 @@ export default class HandheldControls {
     if (!p) return;
     const {camera, screen, tablet} = this.ar;
     this.picker.setFromCamera(new Vector2(2 * p.u - 1, 1 - 2 * p.v), camera);
+    // Camera clip planes measure forward depth, Raycaster measures distance along the ray.
+    const forward = this.picker.ray.direction.dot(camera.getWorldDirection(new Vector3()));
+    this.picker.near = camera.near / forward;
+    this.picker.far = camera.far / forward;
     // Only the closest physical surface accepts a press. Ignore editor helpers.
     const [hit] = this.picker.intersectObjects([screen, tablet], false);
     if (!hit) return;
