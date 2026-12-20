@@ -28565,7 +28565,7 @@ void main() {
 	    const { x, y, z } = new Euler().setFromQuaternion(new Quaternion().fromArray(pose.quaternion));
 	    return [...Array.from(pose.position), x, y, z];
 	}
-	function sessionControls(tabId, setButtons) {
+	function sessionControls(tabId, setButtons, onSession) {
 	    const frames = element('frameSelect');
 	    const target = element('poseTarget');
 	    const inspector = element('inspector');
@@ -28581,20 +28581,23 @@ void main() {
 	        element('axes').append(label);
 	        return input;
 	    });
-	    let phone = false;
 	    let draft = false;
 	    let displayedSession = '';
 	    const sessions = new SessionBridge(tabId, update);
 	    function update() {
-	        var _a, _b, _c;
-	        const state = sessions.current;
-	        const live = (state === null || state === void 0 ? void 0 : state.handheld) === phone ? state : undefined;
+	        var _a, _b, _c, _d;
+	        const live = sessions.current;
+	        const phone = (_a = live === null || live === void 0 ? void 0 : live.handheld) !== null && _a !== void 0 ? _a : false;
 	        const ids = sessions.activeFrames;
 	        const identity = live ? sessions.frameId + '/' + live.sessionId : '';
 	        if (identity !== displayedSession) {
 	            draft = false;
 	            target.value = 'device';
 	            displayedSession = identity;
+	            if (live) {
+	                configure(live.handheld, live.mode === 'immersive-ar');
+	                onSession();
+	            }
 	        }
 	        const choose = ids.length > 0 && sessions.frameId === undefined;
 	        const options = ids.map(String);
@@ -28603,9 +28606,9 @@ void main() {
 	        if (Array.from(frames.options, o => o.value).join() !== options.join()) {
 	            frames.replaceChildren(...options.map(id => new Option(id === '0' ? 'Top' : id || 'Select frame', id)));
 	        }
-	        frames.value = String((_a = sessions.frameId) !== null && _a !== void 0 ? _a : '');
+	        frames.value = String((_b = sessions.frameId) !== null && _b !== void 0 ? _b : '');
 	        element('frameLabel').hidden = !choose && ids.length < 2;
-	        element('exitButton').disabled = !state;
+	        element('exitButton').disabled = !live;
 	        element('inspect').disabled = !live;
 	        element('trackedInputs').disabled = !live || phone;
 	        element('handheld').disabled = !live || !phone;
@@ -28616,7 +28619,7 @@ void main() {
 	        const scene = (handheld === null || handheld === void 0 ? void 0 : handheld.view) === 'scene';
 	        const move = (handheld === null || handheld === void 0 ? void 0 : handheld.deviceTool) === 'move';
 	        const description = scene ? 'Scene · ' + handheld.sceneTool : 'Device · ' + (move ? 'Move device' : 'Touch');
-	        show('sessionStatus', state ? state.mode + (handheld ? ' · ' + description : '') :
+	        show('sessionStatus', live ? live.mode + (handheld ? ' · ' + description : '') :
 	            choose ? 'Select an active frame' : sessions.connected ? 'No immersive session' : 'Disconnected');
 	        element('sceneTools').hidden = !scene;
 	        element('sceneTools').disabled = !scene;
@@ -28643,7 +28646,7 @@ void main() {
 	            });
 	        }
 	        const info = live === null || live === void 0 ? void 0 : live.diagnostics;
-	        show('hall', 'Hall · ' + ((_b = info === null || info === void 0 ? void 0 : info.hall) !== null && _b !== void 0 ? _b : 'waiting for AR'));
+	        show('hall', 'Hall · ' + ((_c = info === null || info === void 0 ? void 0 : info.hall) !== null && _c !== void 0 ? _c : 'waiting for AR'));
 	        const sensing = info === null || info === void 0 ? void 0 : info.features.filter(name => ['hit-test', 'plane-detection', 'mesh-detection',
 	            'depth-sensing', 'light-estimation', 'anchors'].includes(name));
 	        show('sensing', 'Sensing · ' + ((sensing === null || sensing === void 0 ? void 0 : sensing.join(', ')) || 'none enabled'));
@@ -28651,7 +28654,7 @@ void main() {
 	        show('features', info ? 'Features · ' + info.features.join(', ') : '');
 	        show('inputInfo', info ? 'Active inputs · ' + info.inputs + (phone ? ' screen' :
 	            info.features.includes('hand-tracking') ? ' hands' : ' controllers') : '');
-	        setButtons((_c = info === null || info === void 0 ? void 0 : info.buttons) !== null && _c !== void 0 ? _c : 0);
+	        setButtons((_d = info === null || info === void 0 ? void 0 : info.buttons) !== null && _d !== void 0 ? _d : 0);
 	        if (live && inspector.open) {
 	            const describe = (label, pose) => {
 	                const values = components(pose).map(n => n.toFixed(3));
@@ -28695,17 +28698,17 @@ void main() {
 	    element('inspect').onclick = () => sessions.send({ kind: 'inspect' });
 	    inspector.ontoggle = () => { if (inspector.open)
 	        sessions.send({ kind: 'inspect' }); };
-	    function configure(handheld, ar) {
-	        phone = handheld;
+	    function configure(phone, ar) {
 	        element('environment').hidden = !ar;
 	        element('layoutLabel').hidden = !phone;
 	        element('handheld').hidden = !phone;
+	        element('questModeLabel').hidden = phone;
+	        element('stereoEffectLabel').hidden = phone;
 	        element('trackedInputs').hidden = phone;
 	        element('haptics').hidden = phone;
 	        target.options[0].text = phone ? 'Phone' : 'Headset';
 	        target.options[1].hidden = !phone;
 	        target.options[1].disabled = !phone;
-	        update();
 	    }
 	    return { sessions, configure };
 	}
@@ -28746,7 +28749,8 @@ void main() {
 	    }
 	    renderHaptics();
 	}
-	const { sessions, configure } = sessionControls(tabId, syncButtons);
+	let reconcileProfile;
+	const { sessions, configure } = sessionControls(tabId, syncButtons, () => reconcileProfile === null || reconcileProfile === void 0 ? void 0 : reconcileProfile());
 	const panelPoses = new WeakMap();
 	function rememberPose(node, startup) {
 	    const displayed = { position: node.position.clone(), quaternion: node.quaternion.clone() };
@@ -28907,11 +28911,7 @@ void main() {
 	    handheld: false
 	};
 	states.buttonPressed[DEVICE.RIGHT_CONTROLLER] = {};
-	states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SELECT] = false;
-	states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SQUEEZE] = false;
 	states.buttonPressed[DEVICE.LEFT_CONTROLLER] = {};
-	states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SELECT] = false;
-	states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SQUEEZE] = false;
 	const deviceCapabilities = {};
 	deviceCapabilities[DEVICE.HEADSET] = {
 	    hasPosition: false,
@@ -29170,18 +29170,7 @@ void main() {
 	    document.getElementById('headsetTitle').textContent = handheld ? 'Observer camera' : 'Headset';
 	    document.getElementById('rightControllerTitle').textContent = handheld ? 'Touch pointer (virtual)' : 'Right controller';
 	    document.getElementById('leftControllerTitle').textContent = handheld ? 'Phone' : 'Left controller';
-	    document.getElementById('questModeLabel').style.display = handheld ? 'none' : '';
 	    configure(handheld, handheld || deviceDefinition.emulationMode === 'immersive-ar');
-	    if (assetNodes[DEVICE.RIGHT_CONTROLLER]) {
-	        states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SELECT] = false;
-	        states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SQUEEZE] = false;
-	        updateControllerColor(DEVICE.RIGHT_CONTROLLER);
-	    }
-	    if (assetNodes[DEVICE.LEFT_CONTROLLER]) {
-	        states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SELECT] = false;
-	        states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SQUEEZE] = false;
-	        updateControllerColor(DEVICE.LEFT_CONTROLLER);
-	    }
 	    for (const key in assetNodes) {
 	        const node = assetNodes[key];
 	        const controls = transformControls[key];
@@ -29202,7 +29191,6 @@ void main() {
 	    deviceCapabilities[DEVICE.CONTROLLER].hasPosition = false;
 	    deviceCapabilities[DEVICE.CONTROLLER].hasRotation = false;
 	    deviceCapabilities[DEVICE.CONTROLLER].hasSqueezeButton = false;
-	    document.getElementById('stereoEffectLabel').style.display = 'none';
 	    document.getElementById('headsetComponent').style.display = 'none';
 	    document.getElementById('rightControllerComponent').style.display = 'none';
 	    document.getElementById('leftControllerComponent').style.display = 'none';
@@ -29212,10 +29200,6 @@ void main() {
 	    document.getElementById('leftSelectButton').style.display = 'none';
 	    document.getElementById('rightSqueezeButton').style.display = 'none';
 	    document.getElementById('leftSqueezeButton').style.display = 'none';
-	    updateTriggerButtonColor(DEVICE.RIGHT_CONTROLLER, BUTTON.SELECT, false);
-	    updateTriggerButtonColor(DEVICE.RIGHT_CONTROLLER, BUTTON.SQUEEZE, false);
-	    updateTriggerButtonColor(DEVICE.LEFT_CONTROLLER, BUTTON.SELECT, false);
-	    updateTriggerButtonColor(DEVICE.LEFT_CONTROLLER, BUTTON.SQUEEZE, false);
 	    const hasTrackedControllers = !handheld;
 	    const hasHeadset = !!deviceDefinition.headset;
 	    const hasRightController = !!deviceDefinition.controllers && deviceDefinition.controllers.length > 0;
@@ -29227,9 +29211,6 @@ void main() {
 	    deviceCapabilities[DEVICE.CONTROLLER].hasSqueezeButton = hasRightController && deviceDefinition.controllers[0].hasSqueezeButton;
 	    deviceCapabilities[DEVICE.HEADSET].hasPosition ||
 	        deviceCapabilities[DEVICE.CONTROLLER].hasPosition;
-	    if (hasTrackedControllers) {
-	        document.getElementById('stereoEffectLabel').style.display = '';
-	    }
 	    if (hasHeadset) {
 	        loadHeadsetAsset(handheld);
 	        document.getElementById('headsetComponent').style.display = 'flex';
@@ -29502,21 +29483,28 @@ void main() {
 	    stereoCheckbox.addEventListener('change', onChange);
 	    overlayCheckbox.addEventListener('change', onChange);
 	    overlayLayout.addEventListener('change', onChange);
-	    manager.loadFromStorage().then(result => {
-	        const deviceKey = manager.deviceKey;
-	        const stereoEffect = manager.stereoEffect;
-	        for (let index = 0; index < deviceSelect.children.length; index++) {
-	            const option = deviceSelect.options[index];
-	            if (option.value === deviceKey) {
-	                deviceSelect.selectedIndex = index;
-	                break;
-	            }
-	        }
+	    manager.loadFromStorage().then(() => {
 	        overlayCheckbox.checked = manager.domOverlayPreview;
 	        overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
-	        questModeSelect.value = manager.questMode;
-	        stereoCheckbox.checked = stereoEffect;
-	        updateAssetNodes(manager.deviceDefinition);
+	        stereoCheckbox.checked = manager.stereoEffect;
+	        reconcileProfile = () => {
+	            const live = sessions.current;
+	            const previousKey = manager.deviceKey;
+	            if (live) {
+	                const formFactor = live.handheld ? 'handheld' : 'headset';
+	                const key = deviceKeys.find(key => devices[key].formFactor === formFactor);
+	                if (key)
+	                    manager.updateDeviceKey(key);
+	                if (!live.handheld)
+	                    manager.updateQuestMode(live.mode);
+	            }
+	            deviceSelect.value = manager.deviceKey;
+	            questModeSelect.value = manager.questMode;
+	            if (!assetGeneration || previousKey !== manager.deviceKey) {
+	                updateAssetNodes(manager.deviceDefinition);
+	            }
+	        };
+	        reconcileProfile();
 	    });
 	}).catch(error => {
 	    console.error(error);

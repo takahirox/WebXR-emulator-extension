@@ -49,7 +49,8 @@ function updateHaptics(message: HapticState, frameId: number) {
   }
   renderHaptics();
 }
-const {sessions, configure} = sessionControls(tabId, syncButtons);
+let reconcileProfile: (() => void) | undefined;
+const {sessions, configure} = sessionControls(tabId, syncButtons, () => reconcileProfile?.());
 type Transform = Pick<THREE.Object3D, 'position' | 'quaternion'>;
 // A restored node displays one frame's pose. Keep its previous transform for
 // startup handshakes until a legacy edit or reset replaces the shared pose.
@@ -222,12 +223,9 @@ const states = {
   buttonPressed: {} as Record<string, Record<number, boolean>>,
   handheld: false
 };
+// The first session snapshot initializes both the bits and their accessible feedback.
 states.buttonPressed[DEVICE.RIGHT_CONTROLLER] = {};
-states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SELECT] = false;
-states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SQUEEZE] = false;
 states.buttonPressed[DEVICE.LEFT_CONTROLLER] = {};
-states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SELECT] = false;
-states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SQUEEZE] = false;
 
 const deviceCapabilities: Record<string, Capabilities> = {};
 deviceCapabilities[DEVICE.HEADSET] = {
@@ -541,20 +539,7 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
   document.getElementById('headsetTitle')!.textContent = handheld ? 'Observer camera' : 'Headset';
   document.getElementById('rightControllerTitle')!.textContent = handheld ? 'Touch pointer (virtual)' : 'Right controller';
   document.getElementById('leftControllerTitle')!.textContent = handheld ? 'Phone' : 'Left controller';
-  document.getElementById('questModeLabel')!.style.display = handheld ? 'none' : '';
   configure(handheld, handheld || deviceDefinition.emulationMode === 'immersive-ar');
-
-  // Reset input feedback before replacing device assets.
-  if (assetNodes[DEVICE.RIGHT_CONTROLLER]) {
-    states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SELECT] = false;
-    states.buttonPressed[DEVICE.RIGHT_CONTROLLER][BUTTON.SQUEEZE] = false;
-    updateControllerColor(DEVICE.RIGHT_CONTROLLER);
-  }
-  if (assetNodes[DEVICE.LEFT_CONTROLLER]) {
-    states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SELECT] = false;
-    states.buttonPressed[DEVICE.LEFT_CONTROLLER][BUTTON.SQUEEZE] = false;
-    updateControllerColor(DEVICE.LEFT_CONTROLLER);
-  }
 
   // firstly remove all existing resources and disable all panel controls
 
@@ -583,7 +568,6 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
   deviceCapabilities[DEVICE.CONTROLLER].hasPosition = false;
   deviceCapabilities[DEVICE.CONTROLLER].hasRotation = false;
   deviceCapabilities[DEVICE.CONTROLLER].hasSqueezeButton = false;
-  document.getElementById('stereoEffectLabel')!.style.display = 'none';
   document.getElementById('headsetComponent')!.style.display = 'none';
   document.getElementById('rightControllerComponent')!.style.display = 'none';
   document.getElementById('leftControllerComponent')!.style.display = 'none';
@@ -593,10 +577,6 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
   document.getElementById('leftSelectButton')!.style.display = 'none';
   document.getElementById('rightSqueezeButton')!.style.display = 'none';
   document.getElementById('leftSqueezeButton')!.style.display = 'none';
-  updateTriggerButtonColor(DEVICE.RIGHT_CONTROLLER, BUTTON.SELECT, false);
-  updateTriggerButtonColor(DEVICE.RIGHT_CONTROLLER, BUTTON.SQUEEZE, false);
-  updateTriggerButtonColor(DEVICE.LEFT_CONTROLLER, BUTTON.SELECT, false);
-  updateTriggerButtonColor(DEVICE.LEFT_CONTROLLER, BUTTON.SQUEEZE, false);
 
   // secondly load new assets and enable necessary panel controls
 
@@ -613,10 +593,6 @@ const updateAssetNodes = (deviceDefinition: DeviceDefinition) => {
 
   const hasPosition = deviceCapabilities[DEVICE.HEADSET].hasPosition ||
     deviceCapabilities[DEVICE.CONTROLLER].hasPosition;
-
-  if (hasTrackedControllers) {
-    document.getElementById('stereoEffectLabel')!.style.display = '';
-  }
 
   if (hasHeadset) {
     loadHeadsetAsset(handheld);
@@ -957,23 +933,29 @@ ConfigurationManager.createFromJsonFile('src/devices.json').then(manager => {
 
   // load configuration and then load assets
 
-  manager.loadFromStorage().then(result => {
-    const deviceKey = manager.deviceKey;
-    const stereoEffect = manager.stereoEffect;
-
-    for (let index = 0; index < deviceSelect.children.length; index++) {
-      const option = deviceSelect.options[index];
-      if (option.value === deviceKey) {
-        deviceSelect.selectedIndex = index;
-        break;
-      }
-    }
-
+  manager.loadFromStorage().then(() => {
     overlayCheckbox.checked = manager.domOverlayPreview;
     overlayLayout.value = manager.domOverlayPreviewFlat ? 'screen' : 'auto';
-    questModeSelect.value = manager.questMode;
-    stereoCheckbox.checked = stereoEffect;
-    updateAssetNodes(manager.deviceDefinition);
+    stereoCheckbox.checked = manager.stereoEffect;
+
+    // Storage is shared across tabs. Reconcile this panel's local selection
+    // in either discovery order, without persisting it or reconfiguring the page.
+    reconcileProfile = () => {
+      const live = sessions.current;
+      const previousKey = manager.deviceKey;
+      if (live) {
+        const formFactor = live.handheld ? 'handheld' : 'headset';
+        const key = deviceKeys.find(key => devices[key].formFactor === formFactor);
+        if (key) manager.updateDeviceKey(key);
+        if (!live.handheld) manager.updateQuestMode(live.mode);
+      }
+      deviceSelect.value = manager.deviceKey;
+      questModeSelect.value = manager.questMode;
+      if (!assetGeneration || previousKey !== manager.deviceKey) {
+        updateAssetNodes(manager.deviceDefinition);
+      }
+    };
+    reconcileProfile();
   });
 }).catch(error => {
   console.error(error);
