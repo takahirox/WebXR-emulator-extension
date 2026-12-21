@@ -1,0 +1,449 @@
+{
+  "issue": 79,
+  "dev": "2280201ee6341c42237a63d4427f69b094dbbdd3",
+  "algorithm": "SHA-256",
+  "files": {
+    "package-lock.json": "05d71baebad47ac078b5d724fc1810be30690d5ad0bbf3faf3c125f89495e307",
+    "manifest.json": "1540d94df185c2e13437f56f517bd19f69e796fa3655c51178be723e60782712",
+    "build/firefox/manifest.json": "bd83eba1e3f9005cc829ccf171e8f2dc9e6abdd1c039b2746053330955b10264",
+    "assets/hall_empty.glb": "6015b860cbe8fc2cf777bc3a20bc1ce69a2f639b84aa9b3de2c0039dc6a29e40",
+    "polyfill/webxr-polyfill.js": "525c9bd95f91399e78ce073ba85e55eb5d2354815d48ca960620d5f0319f0216",
+    "dist/app/panel.js": "7841560c2fd5d3b98bf77ec959dae665c50de318a7eacabc2e11c3c9564cedeb",
+    "dist/extension/background.js": "7462f462e8685f59f1ea755e4bd895a53dced2e4be6f502bf139522081c6372d",
+    "dist/extension/content-script.js": "392cf24814c38fb1d4faa8fad51b4ba1138d00281597996076b6d3a34d1f9f88",
+    "dist/extension/main-world.js": "389287952b0c0f884d1726c387dd36276c850ee59df51d357d2ff7d004b56ab2",
+    "dist/extension/devtools.js": "f2b55f48936235bcec083b53c78fb6c901599463dd334ff41c2e57ee8d883ec6",
+    "tests/handheld-views.ts": "5c3cd99c74739ec34471df10fed75f9a337547ded6942d938f35bf83ad574a6f",
+    "tests/view-math.ts": "f5a3ec64c76a4e53be4c87f079e613ef976a3634e236b135f20eb610cc34605b",
+    "tests/hit-test-applications.ts": "21920b16a03c3468754d70b26cd3b5f5181011e53ae50e8b8dda8d21d96baccb",
+    "tests/hit-test-sample-observer.js": "dab82d4e7efd2d7030a53996bc07a3549e9494faa78b1619aee280cafaa9abde",
+    "tests/firefox-upstream.ts": "a1f3933ef809d72573f40f6c838bce9b7581ae36ef76f6fecd8f83169caab12e"
+  },
+  "served": {
+    "https://raw.githubusercontent.com/immersive-web/webxr-samples/fb41c3416496974672e2c766a41c6febcba2d07e/": {
+      "css/common.css": "c48cb825f38c76a91059f64307dba35baa2447da724906d0bdbbd2ae6f75543f",
+      "favicon-32x32.png": "fc48a339fe368a190776128ea224deee9f8614c7be976067fc4eb095621818fc",
+      "favicon-96x96.png": "b03d633ab6757819148165756379869b1ba3962e9c9d49ed315efcff0f067b96",
+      "hit-test.html": "a9cc4b49b9b5e31dde1a84957fded74580d1ea9578212b062f87b1ea9fefcfaa",
+      "js/render/core/material.js": "5826a3b57e0be4cafe871d17893ebdaa9539000160280ed7a74f95c487d7d121",
+      "js/render/core/node.js": "db2bf44eec53a054c84633858597446e4536cca0e91c084ce90d875874f3414b",
+      "js/render/core/primitive.js": "bb29fce08b2587a16da4d9558ebb1860f2ac1b4e70d0348f738cfe1d9becfd98",
+      "js/render/core/program.js": "e03b5fb22c773001d20411ace5c1efa3322e8874fea269fcea1c9ccde4e9307b",
+      "js/render/core/renderer.js": "32bd0e86ff60255154092d033f0d1ae204711356e7dc3a0020e5875d04aed7a7",
+      "js/render/core/texture.js": "2de9a0609b542e2a99c2008c9a839b7eade0983f0aa1630d8c3191d79201e76d",
+      "js/render/geometry/primitive-stream.js": "dab4b181bebca431c4592bda18de6c5eaaa5f4c3eb0c9166399ae95f47d50607",
+      "js/render/loaders/gltf2.js": "ed82ed03853a8bb4b2fcb6aa9ac7db21a01bc8163b6f136c1e471d3984b7da4b",
+      "js/render/materials/pbr.js": "24ff40accb92ce643d4b4615ae0571c64ecd5fb880480d4650ac0f531596f772",
+      "js/render/math/gl-matrix.js": "46d208aaefac9f7a6318069d5e8ad45cc04261b1e1b82b06a3c4a0baf1b427f1",
+      "js/render/math/ray.js": "bfee42564036c994734fb54a7315a4d6f52a7a0f7153a8fe24cbc506a3cda0d4",
+      "js/render/nodes/drop-shadow.js": "c7732ef4be3b850e48955682671e369c091f4b288ab77fc9899a0648687b3440",
+      "js/render/nodes/gltf2.js": "c2b0465b27c4b0fefeb5a84f32e3f7915963d42d135506db6f59288992a1ddc9",
+      "js/render/nodes/input-renderer.js": "ebae97ac3269e0a6c8c52668e67be46176f6d106b33628fc6ad094c9d4fd24be",
+      "js/render/nodes/seven-segment-text.js": "371e89192f2ee967110b983afbd846cd8e782e3fcba09bef70bb1dda550f8697",
+      "js/render/nodes/stats-viewer.js": "cef054a235391fda1b232b04b4032c913120c7e368070c9d2b3df87b9149fb31",
+      "js/render/scenes/scene.js": "c4301324f3e3048746f2601c8d9fb239945e0d5503cf1e3d2958ba5bd2457dc0",
+      "js/third-party/gl-matrix/src/gl-matrix/common.js": "b0f9bb0bc31f427496460755e3e31b3d4646e86a0db92f45b25cdef03bf385f0",
+      "js/third-party/gl-matrix/src/gl-matrix/mat2.js": "29bf449c52c4e26f7ed79034a078c2d609d945a8eb209c0d7630754e58e91aac",
+      "js/third-party/gl-matrix/src/gl-matrix/mat2d.js": "41a55e96c03ca2dc3e48f00b7365992289a77cb42838e7725c8955404cee848a",
+      "js/third-party/gl-matrix/src/gl-matrix/mat3.js": "c710530d89bc3b4575ae390f191612ef1134e3196541f857997d7196b4a9da0c",
+      "js/third-party/gl-matrix/src/gl-matrix/mat4.js": "07366167394e53cd7e445c951d1dedc8b0cfed1aae1ef487c6c5455d6bddb7fa",
+      "js/third-party/gl-matrix/src/gl-matrix/quat.js": "2233a07eb77a1badf378e9c1a828084a63c5d0003bbaba74be6a27841303bd01",
+      "js/third-party/gl-matrix/src/gl-matrix/quat2.js": "43a7eee9928b0a10ceba9cddce47259ab11617bc6007d342ab3941fd62c07ad7",
+      "js/third-party/gl-matrix/src/gl-matrix/vec2.js": "8338dd76a3cd05a62893b5aad5487c544c4e07d19deddafa300490b675227d34",
+      "js/third-party/gl-matrix/src/gl-matrix/vec3.js": "75f3bf3fb8086611bd8713b46edcf9e469de010a6f5a0816ee466ff9e5554388",
+      "js/third-party/gl-matrix/src/gl-matrix/vec4.js": "0755ef3edc3a924ded08714c4e8b540e6a5a684bf46c4edad0a2afc8a12293fe",
+      "js/util/webxr-button.js": "dde97b7c00937a5b006e39d33d657aadc9ab8d4e1188d6275e3ba33a99d9bffa",
+      "media/gltf/reticle/reticle.bin": "e75e72160bec85b8ed4918a493128a669b4b992fe6621b9fb9b8bc84c18bd022",
+      "media/gltf/reticle/reticle.gltf": "65c94ff4ab478b4222728e0eff4321f422b5a6693ca0ce9caf9b3f8c330600b6",
+      "media/gltf/sunflower/PUSHILIN_sunflower.png": "c24d604944d888414071163527fdbb1ae3730a3c60c32648acf3b2f52aec7c75",
+      "media/gltf/sunflower/sunflower.bin": "abce43943ead1e3a939911dac5d6d8fafbb5a848809f2fd5b0ebe6bbc31d70b7",
+      "media/gltf/sunflower/sunflower.gltf": "bbeb23685fba75904fcad8169c07a694bd70044b6f446242659bf54b915f8240"
+    },
+    "https://raw.githubusercontent.com/mrdoob/three.js/9b4a2ac29c63ccb43fd51c5661f2f873ac2c39b8/": {
+      "build/three.core.js": "9edde002b066a9a05676a6127f67735b62baf399bdea529f2f7e31657da769e6",
+      "build/three.module.js": "9052042d676cb0fdc1ddfefe193053f34b7ac0513a616fdac4535d49987812ea",
+      "examples/jsm/webxr/ARButton.js": "ee83c9c0ee1add5f4ebe14fb192fa31e603e98de6cce83a246fbf81407387401",
+      "examples/main.css": "57bbd270f4befef0dc767537cd803c30cab549f84aac1bbe86c748520bdfc3fe",
+      "examples/webxr_ar_hittest.html": "27dce6b4854c673e4ee2c794b7567383058b504a6b43fce3377d38a28a536351"
+    }
+  },
+  "browserCacheRereads": {
+    "https://cdn.jsdelivr.net/npm/@webxr-input-profiles/motion-controllers@1.0/dist/motion-controllers.module.js": "c2d631f67ff39ef82abccb21f680e1f64337b63ebe744d2b39d779e27c28c7bb",
+    "https://fonts.gstatic.com/s/karla/v5/Zi_e6rBgGqv33BWF8WTq8g.woff2": "7a42c4a99bde59e3e96a55119ed3a4a97ef97fd6b1f944cebfbed98f3478a002"
+  },
+  "runs": {
+    "chromium": {
+      "command": "npm run test:hit-test-applications:chromium",
+      "version": "156.0.8078.4",
+      "status": "passed",
+      "servedFiles": 41,
+      "failures": [],
+      "skips": [],
+      "runtimeErrors": [],
+      "scenarios": [
+        {
+          "profile": "quest",
+          "app": "sample",
+          "layer": "base",
+          "framesBeforeEnd": 105,
+          "foregroundContrast": [
+            130,
+            104
+          ],
+          "firstSelectionHitErrorMetres": 1.9380347267468935e-7,
+          "firstEnd": {
+            "frames": 106,
+            "ends": 1,
+            "sources": 0,
+            "transient": 0,
+            "backend": 0,
+            "maps": 0,
+            "callbacks": 0,
+            "layers": 0,
+            "connected": false
+          },
+          "restarted": true,
+          "oldSourcesAbsent": true,
+          "freshInputs": true,
+          "secondEnd": {
+            "ends": 2,
+            "backend": 0,
+            "maps": 0,
+            "callbacks": 0,
+            "layers": 0
+          }
+        },
+        {
+          "profile": "quest",
+          "app": "three",
+          "layer": "projection",
+          "framesBeforeEnd": 122,
+          "foregroundContrast": [
+            52,
+            52
+          ],
+          "firstSelectionHitErrorMetres": 1.9380347267468935e-7,
+          "firstEnd": {
+            "frames": 123,
+            "ends": 1,
+            "sources": 0,
+            "transient": 0,
+            "backend": 0,
+            "maps": 0,
+            "callbacks": 0,
+            "layers": 0,
+            "connected": false
+          },
+          "restarted": true,
+          "oldSourcesAbsent": true,
+          "freshInputs": true,
+          "secondEnd": {
+            "ends": 2,
+            "backend": 0,
+            "maps": 0,
+            "callbacks": 0,
+            "layers": 0
+          }
+        },
+        {
+          "profile": "android",
+          "app": "sample",
+          "layer": "base",
+          "framesBeforeEnd": 287,
+          "foregroundContrast": [
+            118
+          ],
+          "firstSelectionHitErrorMetres": 8.640248087255663e-8,
+          "transientAssertions": 1085,
+          "deviceTouch": {
+            "view": "device",
+            "tool": "touch",
+            "point": {
+              "x": 640,
+              "y": 360
+            },
+            "events": [
+              "selectstart",
+              "select",
+              "selectend"
+            ],
+            "markersBefore": 4,
+            "markersAfter": 5,
+            "hitErrorMetres": 8.640248087255663e-8,
+            "framesDeviceSceneDevice": [
+              350,
+              352,
+              354
+            ]
+          },
+          "firstEnd": {
+            "frames": 288,
+            "ends": 1,
+            "sources": 0,
+            "transient": 0,
+            "backend": 0,
+            "maps": 0,
+            "callbacks": 0,
+            "layers": 0,
+            "connected": false
+          },
+          "restarted": true,
+          "oldSourcesAbsent": true,
+          "freshInputs": true,
+          "secondEnd": {
+            "ends": 2,
+            "backend": 0,
+            "maps": 0,
+            "callbacks": 0,
+            "layers": 0
+          }
+        },
+        {
+          "profile": "android",
+          "app": "three",
+          "layer": "projection",
+          "framesBeforeEnd": 270,
+          "foregroundContrast": [
+            33
+          ],
+          "firstSelectionHitErrorMetres": 8.640248087255663e-8,
+          "transientAssertions": 993,
+          "deviceTouch": {
+            "view": "device",
+            "tool": "touch",
+            "point": {
+              "x": 640,
+              "y": 360
+            },
+            "events": [
+              "selectstart",
+              "select",
+              "selectend"
+            ],
+            "markersBefore": 4,
+            "markersAfter": 5,
+            "hitErrorMetres": 8.640248087255663e-8,
+            "framesDeviceSceneDevice": [
+              316,
+              318,
+              320
+            ]
+          },
+          "firstEnd": {
+            "frames": 271,
+            "ends": 1,
+            "sources": 0,
+            "transient": 0,
+            "backend": 0,
+            "maps": 0,
+            "callbacks": 0,
+            "layers": 0,
+            "connected": false
+          },
+          "restarted": true,
+          "oldSourcesAbsent": true,
+          "freshInputs": true,
+          "secondEnd": {
+            "ends": 2,
+            "backend": 0,
+            "maps": 0,
+            "callbacks": 0,
+            "layers": 0
+          }
+        }
+      ],
+      "cleanup": {
+        "contextClosed": true,
+        "profileRemoved": true
+      }
+    },
+    "firefox": {
+      "command": "npm run test:hit-test-applications:firefox",
+      "version": "157.0",
+      "status": "passed",
+      "servedFiles": 42,
+      "failures": [],
+      "skips": [],
+      "runtimeErrors": [],
+      "scenarios": [
+        {
+          "profile": "quest",
+          "app": "sample",
+          "layer": "base",
+          "framesBeforeEnd": 83,
+          "foregroundContrast": [
+            210,
+            209
+          ],
+          "firstSelectionHitErrorMetres": 1.9380347267468937e-7,
+          "firstEnd": {
+            "backend": 0,
+            "callbacks": 0,
+            "connected": false,
+            "ends": 1,
+            "frames": 84,
+            "layers": 0,
+            "maps": 0,
+            "sources": 0,
+            "transient": 0
+          },
+          "restarted": true,
+          "oldSourcesAbsent": true,
+          "freshInputs": true,
+          "secondEnd": {
+            "backend": 0,
+            "callbacks": 0,
+            "ends": 2,
+            "layers": 0,
+            "maps": 0
+          }
+        },
+        {
+          "profile": "quest",
+          "app": "three",
+          "layer": "projection",
+          "framesBeforeEnd": 79,
+          "foregroundContrast": [
+            52,
+            52
+          ],
+          "firstSelectionHitErrorMetres": 1.9380347267468937e-7,
+          "firstEnd": {
+            "backend": 0,
+            "callbacks": 0,
+            "connected": false,
+            "ends": 1,
+            "frames": 80,
+            "layers": 0,
+            "maps": 0,
+            "sources": 0,
+            "transient": 0
+          },
+          "restarted": true,
+          "oldSourcesAbsent": true,
+          "freshInputs": true,
+          "secondEnd": {
+            "backend": 0,
+            "callbacks": 0,
+            "ends": 2,
+            "layers": 0,
+            "maps": 0
+          }
+        },
+        {
+          "profile": "android",
+          "app": "sample",
+          "layer": "base",
+          "framesBeforeEnd": 348,
+          "foregroundContrast": [
+            124
+          ],
+          "firstSelectionHitErrorMetres": 8.640248087255663e-8,
+          "transientAssertions": 1509,
+          "deviceTouch": {
+            "view": "device",
+            "tool": "touch",
+            "point": {
+              "x": 640,
+              "y": 405
+            },
+            "events": [
+              "selectstart",
+              "select",
+              "selectend"
+            ],
+            "markersBefore": 4,
+            "markersAfter": 5,
+            "hitErrorMetres": 8.640248087255663e-8,
+            "framesDeviceSceneDevice": [
+              400,
+              402,
+              404
+            ]
+          },
+          "firstEnd": {
+            "backend": 0,
+            "callbacks": 0,
+            "connected": false,
+            "ends": 1,
+            "frames": 350,
+            "layers": 0,
+            "maps": 0,
+            "sources": 0,
+            "transient": 0
+          },
+          "restarted": true,
+          "oldSourcesAbsent": true,
+          "freshInputs": true,
+          "secondEnd": {
+            "backend": 0,
+            "callbacks": 0,
+            "ends": 2,
+            "layers": 0,
+            "maps": 0
+          }
+        },
+        {
+          "profile": "android",
+          "app": "three",
+          "layer": "projection",
+          "framesBeforeEnd": 316,
+          "foregroundContrast": [
+            54
+          ],
+          "firstSelectionHitErrorMetres": 8.640248087255663e-8,
+          "transientAssertions": 1263,
+          "deviceTouch": {
+            "view": "device",
+            "tool": "touch",
+            "point": {
+              "x": 640,
+              "y": 405
+            },
+            "events": [
+              "selectstart",
+              "select",
+              "selectend"
+            ],
+            "markersBefore": 4,
+            "markersAfter": 5,
+            "hitErrorMetres": 8.640248087255663e-8,
+            "framesDeviceSceneDevice": [
+              367,
+              369,
+              371
+            ]
+          },
+          "firstEnd": {
+            "backend": 0,
+            "callbacks": 0,
+            "connected": false,
+            "ends": 1,
+            "frames": 317,
+            "layers": 0,
+            "maps": 0,
+            "sources": 0,
+            "transient": 0
+          },
+          "restarted": true,
+          "oldSourcesAbsent": true,
+          "freshInputs": true,
+          "secondEnd": {
+            "backend": 0,
+            "callbacks": 0,
+            "ends": 2,
+            "layers": 0,
+            "maps": 0
+          }
+        }
+      ],
+      "cleanup": {
+        "temporaryAddonRemoved": true,
+        "sessionDeleted": true,
+        "browserStopped": true,
+        "driverStopped": true,
+        "profileRemoved": true
+      }
+    }
+  }
+}

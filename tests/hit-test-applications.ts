@@ -125,6 +125,56 @@ async function observeTransient() {
   t.pending = session.requestAnimationFrame(callback);
 }
 
+// The first session exercises right-button picks on the model. On restart the
+// same application must accept a primary click without any panel setup.
+async function checkDeviceTouch(driver: Driver, app: string) {
+  const initial = await driver.evaluate(`
+    const s = window.firefoxSession, ar = s._device.arScene, p = window.hitProbe;
+    const rect = ar.renderer.domElement.getBoundingClientRect();
+    const layer = s.renderState.baseLayer ?? s.renderState.layers[0];
+    const source = p.sources.find(r => r.session === s).source;
+    const renderer = ar.renderer, context = renderer.getContext();
+    p.samePresentation = () => window.firefoxSession === s && s._device.arScene === ar &&
+      renderer === ar.renderer && context === renderer.getContext() && !context.isContextLost() &&
+      layer === (s.renderState.baseLayer ?? s.renderState.layers[0]) && s._hitSources.has(source);
+    return {view: ar.controls.view, tool: ar.controls.deviceTool, events: window.firefoxXR.events.length,
+      count: p.placements.length, point: {x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2)}};
+  `);
+  assert.equal(initial.view, 'device');
+  assert.equal(initial.tool, 'touch');
+  await driver.phoneSelect(initial.point, undefined, 'left');
+  const read = () => driver.evaluate(`
+    const p = window.hitProbe, xr = window.firefoxXR, device = window.firefoxSession._device;
+    return {frames: p.frames, placements: p.placements, select: p.select, pose: Array.from(device.getBasePoseMatrix()),
+      events: xr.events.slice(arguments[0]), modes: xr.inputModes.slice(arguments[0]), ends: xr.ends,
+      view: device.arScene.controls.view, stable: p.samePresentation(), errors: p.errors};
+  `, [initial.events]);
+  // The sample attaches the flower and its shadow asynchronously. Three's
+  // cylinder is itself a mesh and never needs child nodes.
+  const placed = await eventually(read, v => v.placements.length > initial.count &&
+    (app !== 'sample' || v.placements.at(-1).renderables === 2), 'primary touch placement');
+  assert.equal(placed.placements.length, initial.count + 1);
+  const marker = placed.placements.at(-1);
+  assert(marker.visible && placed.select.last.room && placed.select.last.error < 1e-4);
+  assert(Math.hypot(...marker.position.map((v: number, i: number) => v - placed.select.reticle[i])) < 1e-4);
+  assert(Math.hypot(...marker.position.map((v: number, i: number) => v - placed.select.last.local[i])) < 1e-4);
+  const frames = [placed.frames];
+  for (const view of ['scene', 'device']) {
+    await driver.panel(`document.querySelector('#${view}View').click()`);
+    const switched = await eventually(read, v => v.view === view, view + ' switch');
+    const current = await eventually(read, v => v.view === view && v.frames > switched.frames, view + ' redraw');
+    assert(current.stable);
+    assert.deepEqual(current.errors, []);
+    assert.equal(current.ends, 1); // Only the first session has ended.
+    assert.deepEqual(current.events, ['selectstart', 'select', 'selectend']);
+    assert.deepEqual(current.modes, ['screen', 'screen', 'screen']);
+    assert.deepEqual(current.placements, placed.placements);
+    assert.deepEqual(current.pose, placed.pose);
+    frames.push(current.frames);
+  }
+  return {initial, placed, frames};
+}
+
 export async function runHitTestApplications(driver: Driver) {
   const results: any[] = [];
   await mkdir('test-results', {recursive: true});
@@ -179,6 +229,7 @@ export async function runHitTestApplications(driver: Driver) {
     }
     await capture('placed');
     const pixels = await driver.evaluate(`return (${applicationPixels.toString()})()`);
+    assert.equal(pixels.layer, app === 'sample' ? 'base' : 'projection');
     assert.equal(pixels.regions.length, profile === 'quest' ? 2 : 1);
     for (const eye of pixels.regions) assert(eye.colored > 100 && eye.colors > 5 && eye.transparent > 0, 'visible object pixels with transparent AR environment');
     const presented = await driver.evaluate(`const __name=value=>value;return (${presentedPixels.toString()})()`);
@@ -222,15 +273,17 @@ export async function runHitTestApplications(driver: Driver) {
     const shutdown = await eventually(() => driver.evaluate(`const s=window.hitOld,d=s._device;return {frames:window.firefoxXR.frames,ends:window.firefoxXR.ends,sources:s._hitSources.size,transient:s._transientSources.size,backend:d.hitTestSources.length+d.hitTestSourcesForTransientInput.length,maps:d.hitTestResults.size+d.hitTestResultsForTransientInput.size,callbacks:s.callbacks.size,layers:s._webglLayers.size,connected:window.hitOldLayer._presentationCanvas.isConnected}`), v => v.ends === 1, 'end notification');
     assert.equal(shutdown.frames, stopped); for (const name of ['sources', 'transient', 'backend', 'maps', 'callbacks', 'layers']) assert.equal(shutdown[name], 0); assert(!shutdown.connected);
     await eventually(() => driver.evaluate(`return [...document.querySelectorAll('button')].some(b=>/START|ENTER/.test(b.textContent)&&!b.disabled)`), Boolean, 'unchanged application restart entry');
+    await driver.evaluate('Object.assign(window.hitProbe, {last: null, reticle: null, select: null})');
     await driver.clickEntry();
     await eventually(() => driver.evaluate('return {frames:window.firefoxXR.frames,session:window.firefoxSession!==window.hitOld,reticle:window.hitProbe.reticle,sources:window.hitProbe.sources.filter(r=>r.session===window.firefoxSession).length}'), v => v.frames > stopped + 30 && v.session && v.reticle && v.sources > 0, 'fresh restarted application hit-test reticle', 60000);
     const restart = await driver.evaluate(`const s=window.firefoxSession;return {fresh:s!==window.hitOld,oldAbsent:window.hitOldSources.every(r=>!s._hitSources.has(r)),freshInputs:[...s.inputSources].every(i=>!i.gamepad||i.gamepad.buttons.every(b=>!b.pressed)),last:window.hitProbe.last,reticle:window.hitProbe.reticle,errors:window.hitProbe.errors}`);
     assert(restart.fresh && restart.oldAbsent && restart.freshInputs && restart.last.error < 1e-4); assert.deepEqual(restart.errors, []); await capture('restart');
+    const deviceTouch = profile === 'android' ? await checkDeviceTouch(driver, app) : null;
     await driver.evaluate('return window.firefoxSession.end()');
     const cleanup = await eventually(() => driver.evaluate(`const s=window.firefoxSession,d=s._device;return {ends:window.firefoxXR.ends,backend:d.hitTestSources.length+d.hitTestSourcesForTransientInput.length,maps:d.hitTestResults.size+d.hitTestResultsForTransientInput.size,callbacks:s.callbacks.size,layers:s._webglLayers.size}`), v => v.ends === 2, 'final end notification');
     for (const name of ['backend', 'maps', 'callbacks', 'layers']) assert.equal(cleanup[name], 0);
     const dependencies = await driver.evaluate(`return Promise.all([...new Set(performance.getEntriesByType('resource').map(e=>e.name).filter(url=>url.startsWith('https://cdn.jsdelivr.net/')||url.startsWith('https://fonts.gstatic.com/')))].map(async url=>{const response=await fetch(url,{cache:'force-cache'}),bytes=await response.arrayBuffer(),hash=await crypto.subtle.digest('SHA-256',bytes);return {url,status:response.status,bytes:bytes.byteLength,sha256:[...new Uint8Array(hash)].map(b=>b.toString(16).padStart(2,'0')).join(''),evidence:'browser force-cache reread of dependency requested by the unchanged pinned application'};}));`);
-    results.push({profile, device, app, dependencies, before, moved, placement, pixels, presented, transient, state, shutdown, restart, cleanup, captures});
+    results.push({profile, device, app, dependencies, before, moved, placement, pixels, presented, transient, state, shutdown, restart, deviceTouch, cleanup, captures});
     await writeFile(`test-results/hit-test-applications-${driver.browser}-progress.json`, JSON.stringify(results, null, 2));
   }
   return results;
