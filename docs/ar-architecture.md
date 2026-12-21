@@ -116,6 +116,8 @@ These are **local child issue drafts** for [#71](https://github.com/takahirox/We
 
 ### View contract
 
+See the [integrated Chromium and Firefox results for #79](ar-integration.md) for the final Device / Touch default, application runs and package comparison.
+
 Use the unpacked Chromium and [temporary Firefox extension](firefox-runtime.md#reproduce) with their genuine panels. Extend the existing [Chromium smoke](../tests/browser-smoke.ts) and [Firefox scenarios](../tests/firefox.ts) and the pinned [hit-test application checks](webxr-hit-test.md#reproduce). Run Immersive Web Hit Test and Three.js `webxr_ar_hittest` unchanged to cover base and projection layers. Use a deterministic colored fixture for exact pixels.
 
 1. Sample final output during a natural render. Assert top/bottom orientation, opaque foreground, transparent room and alpha mix, aspect and bars. At center and near each corner, reproject a known plane intersection to within one output pixel. Cover both letterbox directions, a rotated phone, nonzero canvas offset, DPR 1 and 2, odd sizes, layer scale changes and outside taps with numeric tests. Use representative browser cases for CSS/GL conversion.
